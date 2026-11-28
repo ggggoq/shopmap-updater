@@ -20,7 +20,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-NAME = "商品对照表自动更新"
+NAME = "一键分发工具"
 
 # 这些名字一旦被打进去可能带出敏感数据，明确排除
 EXCLUDES = [
@@ -30,10 +30,14 @@ EXCLUDES = [
     "multi_platform_auto_upload",
 ]
 HIDDEN = [
-    "shopmap.launcher", "shopmap.gui", "shopmap.updater", "shopmap.map_client",
-    "shopmap.catalog", "shopmap.shop_login", "shopmap.dws_client", "shopmap.settings",
+    "shopmap.launcher", "shopmap.app", "shopmap.gui", "shopmap.importer_gui",
+    "shopmap.updater", "shopmap.map_client", "shopmap.catalog",
+    "shopmap.shop_login", "shopmap.dws_client", "shopmap.settings",
+    "shopmap.material_importer",
     "patchright.async_api", "patchright.sync_api", "patchright._impl._driver",
     "openpyxl", "openpyxl.cell._writer",
+    "tkinter", "tkinter.filedialog", "tkinter.messagebox",
+    "tkinter.ttk", "tkinter.scrolledtext",
 ]
 
 
