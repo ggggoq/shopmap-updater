@@ -118,10 +118,14 @@ def build_plan(taobao: dict, catalog: dict, current: dict) -> dict:
         if len(cands) == 1:
             best = cands[0]
             if cur is None:
-                if tb_id:
-                    adds.append({"kh": code, "tb": tb_id, "dy": best["id"],
-                                 "title": best["title"], "xhc": "", "note": AUTO_NOTE})
-                # 没有淘宝ID的行不入表（光合侧会没商品可挂）
+                # 抖音有、淘宝无的款号**也要入表**：表是完整主数据，
+                # 光合那一路没有淘宝ID就发不了，由执行器按平台拦下并标
+                # 【请更新商品对照表】——这比"不入表"更清楚（表里能看见这个款存在）。
+                note = AUTO_NOTE
+                if not tb_id:
+                    note = AUTO_NOTE + "-抖店唯一命中（淘宝无对应商品，光合暂不可发）"
+                adds.append({"kh": code, "tb": tb_id, "dy": best["id"],
+                             "title": best["title"], "xhc": "", "note": note})
             elif cur["dy"] != best["id"]:
                 if cur["manual"]:
                     manual_changed.append({"kh": code, "old": cur["dy"], "new": best["id"],
