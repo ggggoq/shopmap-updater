@@ -18,6 +18,7 @@ from pathlib import Path
 # ---------- 内置默认 ----------
 DEFAULT_BASE_ID = "2Amq4vjg89ya0wz4TYp29R5483kdP0wQ"
 DEFAULT_MAP_TABLE_ID = "ogdbxPX"
+DEFAULT_MAIN_TABLE_ID = "hERWDMS"
 DEFAULT_MAP_FIELD = {
     "标题": "6FLlDpk",
     "款号": "DFpmyvl",
@@ -26,6 +27,21 @@ DEFAULT_MAP_FIELD = {
     "商品标题": "2NiJRTV",
     "小黄车标题": "0f50kgu",
     "多ID区分依据": "lMK6tZj",
+}
+# 分发主表（素材导入器写这张表）
+DEFAULT_MAIN_FIELD = {
+    "视频路径": "87a37pN",
+    "商品货号": "H6MH3qb",
+    "光合商品ID": "WLOCcvA",
+    "抖音商品编号": "eg5fbpR",
+    "抖音小黄车标题": "nrAMMvb",
+    "图片": "hzJ8Oet",
+    "标题": "LsSaxYt",
+    "正文": "I6Cq5hg",
+    "话题": "NyktetI",
+    "光合失败原因": "6brCzUF",
+    "抖音失败原因": "febmFzE",
+    "小红书失败原因": "gBrqZQQ",
 }
 
 
@@ -77,8 +93,11 @@ _SETTINGS = _load_settings()
 
 BASE_ID = _SETTINGS.get("base_id", DEFAULT_BASE_ID)
 MAP_TABLE_ID = _SETTINGS.get("map_table_id", DEFAULT_MAP_TABLE_ID)
+MAIN_TABLE_ID = _SETTINGS.get("main_table_id", DEFAULT_MAIN_TABLE_ID)
 MAP_FIELD = dict(DEFAULT_MAP_FIELD)
 MAP_FIELD.update(_SETTINGS.get("map_field", {}))
+MAIN_FIELD = dict(DEFAULT_MAIN_FIELD)
+MAIN_FIELD.update(_SETTINGS.get("main_field", {}))
 
 # 淘宝源表：可用 settings.json 指定；否则用界面里选的（存到 state.json）
 DEFAULT_TAOBAO_XLSX = _SETTINGS.get("taobao_xlsx", "")
