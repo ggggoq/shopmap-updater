@@ -41,12 +41,14 @@ def _save_state(st: dict) -> None:
         pass
 
 
-class App(tk.Tk):
-    def __init__(self) -> None:
-        super().__init__()
-        self.title("商品对照表自动更新")
-        self.geometry("960x700")
-        self.minsize(820, 560)
+class UpdaterPanel(ttk.Frame):
+    """「对照表自动更新」面板。
+
+    以前是独立窗口，现在挂在一键分发工具的第一个页签里。
+    """
+
+    def __init__(self, master) -> None:
+        super().__init__(master)
 
         self.q: "queue.Queue[tuple[str, object]]" = queue.Queue()
         self.state = _load_state()
