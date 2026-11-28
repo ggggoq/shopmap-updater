@@ -39,7 +39,9 @@
 
 ## 下载与使用
 
-**Releases** 页下载 `商品对照表自动更新.exe`（Windows，~50MB，单文件）。
+**Releases** 页下载 `ShopMapUpdater.exe`（Windows，~50MB，单文件）。
+> 文件名是 ASCII 是有原因的：GitHub 的 Release 附件名只接受 ASCII（传中文名会被静默忽略），
+> 所以中文显示名放在了附件的 label 上（Release 页面里显示为「商品对照表自动更新.exe」）。
 
 ### 首次使用
 
@@ -79,6 +81,9 @@
 商品对照表自动更新.exe --update "淘宝源表.xlsx"        # 直接更新
 商品对照表自动更新.exe --update "淘宝源表.xlsx" --dry-run   # 只算不写
 ```
+
+> 源码里的命令行名是 `商品对照表自动更新.exe`；Release 里下载到的文件名是
+> `ShopMapUpdater.exe`（GitHub 附件名限制，见上文「下载与使用」）。
 
 ## 从源码构建
 
