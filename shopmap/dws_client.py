@@ -76,6 +76,47 @@ def auth_status() -> dict:
     return run(["auth", "status"])
 
 
+def write_rows(rows: list[dict], table_id: str, *, allow_write: bool) -> dict:
+    """批量写表。rows=[{"recordId":可选, "cells":{fieldId:值}}]
+
+    有 recordId → update（改已有行）；没有 → create（新建行）。
+    统一用 --records-file（官方指定的 Windows 长 JSON 方案）。
+    """
+    from .settings import work_dir
+
+    if not rows:
+        return {"ok": True, "written": 0}
+    if not allow_write:
+        return {"ok": True, "written": 0, "dry": True, "rows": rows}
+
+    creates = [{"cells": r["cells"]} for r in rows if not r.get("recordId")]
+    updates = [{"recordId": r["recordId"], "cells": r["cells"]}
+               for r in rows if r.get("recordId")]
+    tmp_dir = work_dir()
+    written = 0
+    if creates:
+        tmp = tmp_dir / "_create_batch.json"
+        tmp.write_text(json.dumps(creates, ensure_ascii=False), encoding="utf-8")
+        run(["aitable", "record", "create", "--base-id", BASE_ID,
+             "--table-id", table_id, "--records-file", str(tmp)], allow_write=True)
+        written += len(creates)
+        tmp.unlink(missing_ok=True)
+    if updates:
+        tmp = tmp_dir / "_update_batch.json"
+        tmp.write_text(json.dumps(updates, ensure_ascii=False), encoding="utf-8")
+        run(["aitable", "record", "update", "--base-id", BASE_ID,
+             "--table-id", table_id, "--records-file", str(tmp)], allow_write=True)
+        written += len(updates)
+        tmp.unlink(missing_ok=True)
+    return {"ok": True, "written": written}
+
+
+def write_cells(record_id: str, cells: dict, table_id: str, *, allow_write: bool) -> dict:
+    """更新单条记录的若干单元格。"""
+    return write_rows([{"recordId": record_id, "cells": cells}], table_id,
+                      allow_write=allow_write)
+
+
 def read_table_rows(table_id: str, page_size: int = 100, max_pages: int = 40) -> list[dict]:
     """读任意一张表的全部记录（自动翻页）。翻页参数是 --cursor，取上一页的 nextCursor。"""
     out: list[dict] = []
