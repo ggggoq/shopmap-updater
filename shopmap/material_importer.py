@@ -181,6 +181,7 @@ def import_items(items: list[VideoItem], *, dry_run: bool = True) -> dict:
 
     created = 0
     new_ids: list[str] = []
+    new_aligned: list[str] = []
     if not dry_run:
         if plan:
             res = dws.write_rows([{"cells": _cells_with_note(it)} for it in plan],
@@ -188,22 +189,22 @@ def import_items(items: list[VideoItem], *, dry_run: bool = True) -> dict:
             created = res.get("written", len(plan))
         # 不依赖 create 回执的 recordId 格式：按视频路径回读匹配，稳
         path2rid = existing_paths()
-        new_ids = [r for r in (path2rid.get(it.abs_path, "") for it in plan) if r]
+        # new_aligned 与 plan **一一对齐**（缺失的用空串占位），
+        # 调用方要按位置配对，不能用过滤后的 new_ids 去 zip plan（会错位）。
+        new_aligned = [path2rid.get(it.abs_path, "") for it in plan]
+        new_ids = [r for r in new_aligned if r]
         for rid, it in updates:
             dws.write_cells(rid, _cells_with_note(it), MAIN_TABLE_ID, allow_write=True)
     return {"planned": len(plan), "updated": len(updates),
             "created": created, "dry_run": dry_run,
-            "plan": plan, "updates": updates, "new_ids": new_ids}
+            "plan": plan, "updates": updates,
+            "new_ids": new_ids, "new_aligned": new_aligned}
 
 
 # ---------------- 主图（抖店主图） ----------------
 
-def catalog_pics(auto_fetch: bool = True) -> dict:
-    """款号 → 抖店主图 URL（读本地抖店目录快照）。
-
-    快照不存在时**自动抓一次**——否则 exe 首次运行时没有主图可传，
-    上传主图会静默失败（这正是实测踩到的坑）。
-    """
+def _read_catalog_csv() -> dict:
+    """读本地抖店目录快照 → {款号: 主图URL}。"""
     out: dict[str, str] = {}
     p = work_dir() / "shop_catalog_api.csv"
     if p.is_file():
@@ -212,16 +213,38 @@ def catalog_pics(auto_fetch: bool = True) -> dict:
                 kh = (r.get("outer_id") or "").strip().upper()
                 if kh and kh not in out and (r.get("pic") or "").strip():
                     out[kh] = r["pic"].strip()
-    if not out and auto_fetch:
-        # 没有快照 → 抓一次（只读抖店商品列表）
-        refresh_catalog()
-        if p.is_file():
-            with p.open(encoding="utf-8-sig") as fp:
-                for r in csv.DictReader(fp):
-                    kh = (r.get("outer_id") or "").strip().upper()
-                    if kh and kh not in out and (r.get("pic") or "").strip():
-                        out[kh] = r["pic"].strip()
     return out
+
+
+def catalog_pics(auto_fetch: bool = True, log=None, progress=None) -> dict:
+    """款号 → 抖店主图 URL（读本地抖店目录快照）。
+
+    快照不存在时**自动抓一次**——否则 exe 首次运行时没有主图可传，
+    上传主图会静默失败（这正是实测踩到的坑）。
+    """
+    out = _read_catalog_csv()
+    if not out and auto_fetch:
+        if log:
+            log("没有本地抖店目录快照，正在登录抖店抓取一次（可能要扫码，最多几分钟）…")
+        if progress:
+            progress(2, "抓取抖店目录…")
+        refresh_catalog(progress=progress, log=log)
+        out = _read_catalog_csv()
+    return out
+
+
+def shim_status() -> tuple[bool, str]:
+    """附件上传 / AI 生成需要 **dws shim**（dws.cmd）。
+
+    AppData 里那个 v1.0.60 的 dws.exe 没有 +attachment-put / +field-run-ai 这两个
+    shortcut，只有 shim 有。找不到 shim 时上面两步会**静默失败**，
+    所以要能在界面上明确告诉用户去装最新版「千问办公」。
+    """
+    p = _shim_binary()
+    if p:
+        return True, p
+    return False, ("找不到 dws.cmd（支持附件上传 / AI 生成的 shim 版）。"
+                   "请安装最新版「千问办公」客户端，或把 dws.cmd 所在目录加入 PATH。")
 
 
 def refresh_catalog(progress=None, log=None) -> int:
