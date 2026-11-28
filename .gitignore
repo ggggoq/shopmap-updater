@@ -1,0 +1,30 @@
+# 运行时产物与敏感数据（绝不入库）
+data/
+logs/
+dist/
+build/
+*.spec
+selftest.log
+crash.log
+
+# 凭据 / 登录态（双重保险，data/ 已被忽略，这里再显式列一遍）
+cookies/
+shop_cookies/
+*.storage_state.json
+*_login.json
+settings.json
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+updater_venv/
+.venv/
+venv/
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
