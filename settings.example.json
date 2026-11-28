@@ -1,0 +1,20 @@
+{
+  "_说明": "把这个文件放在 exe 旁边即可覆盖内置默认。删掉则用内置值。",
+
+  "base_id": "2Amq4vjg89ya0wz4TYp29R5483kdP0wQ",
+  "map_table_id": "ogdbxPX",
+
+  "_说明2": "淘宝源表（xlsx）默认路径；留空则每次在界面上选。",
+  "taobao_xlsx": "",
+
+  "_说明3": "对应表的字段 ID。只有换了表结构才需要改。",
+  "map_field": {
+    "标题": "6FLlDpk",
+    "款号": "DFpmyvl",
+    "光合商品ID": "vordqo8",
+    "抖音商品ID": "S61vw3q",
+    "商品标题": "2NiJRTV",
+    "小黄车标题": "0f50kgu",
+    "多ID区分依据": "lMK6tZj"
+  }
+}
