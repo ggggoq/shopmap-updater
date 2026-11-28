@@ -1,0 +1,7 @@
+# 运行时依赖（Python 3.10 - 3.12）
+# patchright：隐身版 Playwright，用于抓抖店后台（它自带 node 驱动）
+patchright==1.64.4
+# playwright：patchright 的运行前置，需要它提供 chromium 下载器
+playwright==1.65.2
+# openpyxl：读淘宝源表 xlsx
+openpyxl>=3.1
