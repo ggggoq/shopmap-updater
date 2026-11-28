@@ -57,8 +57,11 @@ def _selftest() -> int:
         say(f"分发主表: 可读，记录数 = {len(rows)}")
         try:
             from . import material_importer as mi
-            pics = mi.catalog_pics()
+            # auto_fetch=False：自检要快，不要在这里开浏览器抓目录
+            pics = mi.catalog_pics(auto_fetch=False)
             say(f"抖店主图缓存: {len(pics)} 个款号")
+            ok, msg = mi.shim_status()
+            say(f"dws shim（附件上传/AI 生成）: {'可用 ' + msg if ok else '缺失 ' + msg}")
         except Exception as exc:
             say(f"导入器检查失败: {exc}")
         say(f"chromium = {chromium_path()}")
@@ -198,24 +201,37 @@ def _cli_import(argv: list[str]) -> int:
         res = mi.import_items(items, dry_run=False)
         log(f"已新建 {res['created']} 行，更新 {len(res['updates'])} 行")
         if with_image:
-            pics = mi.catalog_pics()
-            need = {rid: it.kuanhao for rid, it in res["updates"]}
-            for rid, it in zip(res["new_ids"], res["plan"]):
-                need[rid] = it.kuanhao
-            cache = {}
-            ok = 0
-            for rid, kh in need.items():
-                if kh not in cache:
-                    cache[kh] = mi.download_pic(kh, pics.get(kh, ""))
-                p = cache[kh]
-                if p and mi.attach_pic(rid, p):
-                    ok += 1
-                else:
-                    log(f"  ! 图片失败 recordId={rid} 款号={kh}")
-            log(f"主图已上传 {ok}/{len(need)} 行")
+            shim_ok, shim_msg = mi.shim_status()
+            if not shim_ok:
+                log(f"⚠ 跳过主图上传：{shim_msg}")
+            pics = mi.catalog_pics(log=log)
+            if not pics:
+                log("⚠ 没有拿到抖店目录（主图一个都没有）。请先登录抖店并刷新目录。")
+            elif shim_ok:
+                need = {rid: it.kuanhao for rid, it in res["updates"]}
+                for rid, it in zip(res.get("new_aligned", []), res["plan"]):
+                    if rid:
+                        need[rid] = it.kuanhao
+                cache = {}
+                ok = 0
+                for rid, kh in need.items():
+                    if kh not in cache:
+                        cache[kh] = mi.download_pic(kh, pics.get(kh, ""))
+                    p = cache[kh]
+                    if p is None:
+                        log(f"  ! 款号 {kh} 在抖店目录里没有主图（跳过）")
+                    elif mi.attach_pic(rid, p):
+                        ok += 1
+                    else:
+                        log(f"  ! 上传失败 recordId={rid} 款号={kh}")
+                log(f"主图已上传 {ok}/{len(need)} 行")
         if with_ai:
-            ids = list(res["new_ids"]) + [rid for rid, _ in res["updates"]]
-            log("跑 AI 生成…" + ("OK" if mi.run_ai(ids) else "失败"))
+            shim_ok, shim_msg = mi.shim_status()
+            if not shim_ok:
+                log(f"⚠ 跳过 AI 生成：{shim_msg}")
+            else:
+                ids = list(res["new_ids"]) + [rid for rid, _ in res["updates"]]
+                log("跑 AI 生成…" + ("OK" if mi.run_ai(ids) else "失败"))
         _write_cli_log(out)
         return 0
     except Exception as exc:  # noqa: BLE001
