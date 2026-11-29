@@ -13,6 +13,7 @@ from tkinter import filedialog, messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
 
 from . import material_importer as mi
+from . import ui_mode as ui
 from .settings import chromium_path, install_chromium, work_dir
 
 STATE = work_dir() / "importer_state.json"
@@ -181,14 +182,14 @@ class ImporterPanel(ttk.Frame):
     def _scan(self):
         folder = self.folder_var.get().strip()
         if not Path(folder).is_dir():
-            messagebox.showwarning("文件夹不可达", folder)
+            ui.warn(self, "文件夹不可达", folder)
             return
         try:
             items = mi.scan_folder(Path(folder))
             goods = mi.resolve_goods(items)
             mi.annotate(items, goods)
         except Exception as exc:  # noqa: BLE001
-            messagebox.showerror("扫描失败", str(exc))
+            ui.error(self, "扫描失败", str(exc))
             return
         self.items = items
         self.tree.delete(*self.tree.get_children())
@@ -232,19 +233,24 @@ class ImporterPanel(ttk.Frame):
         picked = [it for row, it in zip(self.tree.get_children(), self.items)
                   if self.checked.get(row)]
         if not picked:
-            messagebox.showwarning("没选", "请至少勾选一个视频")
+            ui.warn(self, "没选", "请至少勾选一个视频")
             return
         self.running = True
         self.btn_run.state(["disabled"])
         self.progress["value"] = 0
-        threading.Thread(target=self._worker, args=(picked,), daemon=True).start()
+        # Tk 变量必须在**主线程**读。工作线程里读 BooleanVar 会抛
+        # "RuntimeError: main thread is not in main loop"（无头演练时必现）。
+        with_image = bool(self.img_var.get())
+        with_ai = bool(self.ai_var.get())
+        threading.Thread(target=self._worker, args=(picked, with_image, with_ai),
+                         daemon=True).start()
 
-    def _worker(self, items):
+    def _worker(self, items, with_image: bool, with_ai: bool):
         try:
             self.q.put(("log", f"开始导入 {len(items)} 行…"))
             res = mi.import_items(items, dry_run=False)
             self.q.put(("log", f"新建 {res['created']} 行，更新 {len(res['updates'])} 行"))
-            if self.img_var.get():
+            if with_image:
                 need = {rid: it.kuanhao for rid, it in res["updates"]}
                 for rid, it in zip(res.get("new_aligned", []), res["plan"]):
                     if rid:
@@ -278,7 +284,7 @@ class ImporterPanel(ttk.Frame):
                                                 f"上传主图 {i}/{len(need)}")))
                     self.q.put(("log", f"主图已上传 {ok}/{len(need)} 行"
                                       + (f"（{no_pic} 行款号在抖店目录里没主图）" if no_pic else "")))
-            if self.ai_var.get():
+            if with_ai:
                 ids = list(res["new_ids"]) + [rid for rid, _ in res["updates"]]
                 shim_ok, shim_msg = mi.shim_status()
                 if not shim_ok:
@@ -314,7 +320,7 @@ class ImporterPanel(ttk.Frame):
                 elif kind == "error":
                     self.running = False
                     self.btn_run.state(["!disabled"])
-                    messagebox.showerror("操作失败", str(payload))
+                    ui.error(self, "操作失败", str(payload))
         except queue.Empty:
             pass
         self.after(120, self._poll)
