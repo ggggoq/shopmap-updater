@@ -34,6 +34,12 @@ HIDDEN = [
     "shopmap.updater", "shopmap.map_client", "shopmap.catalog",
     "shopmap.shop_login", "shopmap.dws_client", "shopmap.settings",
     "shopmap.material_importer",
+    # 发布执行（③ 页签）
+    "shopmap.publish_gui",
+    "shopmap.publish.executor", "shopmap.publish.platforms",
+    "shopmap.publish.mpau_runner", "shopmap.publish.guanghe_lookup",
+    "shopmap.publish.goods_resolver", "shopmap.publish.doudian_hangche",
+    "shopmap.publish.rowstore", "shopmap.publish.login",
     "patchright.async_api", "patchright.sync_api", "patchright._impl._driver",
     "openpyxl", "openpyxl.cell._writer",
     "tkinter", "tkinter.filedialog", "tkinter.messagebox",
