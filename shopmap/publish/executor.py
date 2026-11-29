@@ -223,6 +223,11 @@ def _doudian_publish_time(row: dict) -> str:
 # 这种情况的修复动作就是更新商品对应表 → 表格里标【请更新商品对应表】。
 _DOUYIN_GOODS_MARKERS = ("筛选后没有商品卡片", "没找到商品勾选控件", "商品编号可能不存在")
 _TMALL_GOODS_MARKERS = ("搜索未返回有效商品卡片", "商品ID", "未找到商品")
+# mpau 的 cookie 失效提示。光合的会话令牌实测只活几天，过期后 mpau 只说这一句，
+# 不翻译成人话的话，用户会去查视频/编码，方向完全错。
+_COOKIE_MARKERS = ("cookie is missing or expired",)
+_COOKIE_HINT = ("平台登录态已过期（mpau: cookie is missing or expired）。"
+                "请在「③ 发布执行」页签点【登录光合（扫码）】重新登录后再发布。")
 
 
 def _log_fail_detail(log_path, markers) -> dict:
@@ -240,6 +245,22 @@ def _log_fail_detail(log_path, markers) -> dict:
         return {"text": text[:220], "goods_issue": goods_issue}
     except Exception:
         return {"text": "", "goods_issue": False}
+
+
+def _log_has(log_path, markers) -> bool:
+    """日志尾部有没有命中任一标记（原始文本，不限行首）。
+
+    mpau 的 cookie 失效提示不是 ❌ 开头的，只有原始文本才搜得到。
+    """
+    try:
+        p = Path(str(log_path))
+        if not p.is_file():
+            return False
+        raw = p.read_text(encoding="utf-8", errors="replace")
+        lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+        return any(m in ln for ln in lines[-80:] for m in markers)
+    except Exception:
+        return False
 
 
 def _execute_douyin_doudian(row: dict, plan: dict, *, dry_run: bool, commit: bool) -> dict:
@@ -262,6 +283,13 @@ def _execute_douyin_doudian(row: dict, plan: dict, *, dry_run: bool, commit: boo
     entry = plan.get("商品") or {}
     xhc_title = (dws.row_value(row, "抖音小黄车标题") or "").strip() \
         or (entry.get("小黄车标题") or "").strip()
+    if not xhc_title:
+        # 抖店选了商品就必填小黄车标题（≤12 字）。表里没有就直接中止，
+        # 并把修复动作说清楚 —— 报错要指向「商品对应表」，不是抖店页面。
+        raise PlatformError(
+            f"{MAP_FIX_HINT} 抖店挂车必须有小黄车标题（≤12字），但主表「抖音小黄车标题」"
+            f"和商品对应表里款号 {plan.get('款号') or '-'} 都没有填；"
+            f"请先在「商品对应表」补上这个小黄车标题")
 
     # 闸2（可选，默认关）：发前用抖店实时数据回验这个商品ID 还在、货号仍对得上。
     if VERIFY_SHOP:
@@ -449,11 +477,14 @@ def execute_platform(row: dict, platform: str, *, mode: str, commit: bool,
         reason = (f"失败，现场截图 {result['screenshot']}" if result.get("screenshot")
                   else f"mpau 退出码 {result['exit']}，日志 {result['log']}")
         note = ("[dry-run] " if dry_run else "") + reason
+        detail = _log_fail_detail(result.get("log"), _TMALL_GOODS_MARKERS) if platform == "tmall" \
+            else {"text": "", "goods_issue": False}
         if platform == "tmall":
             # 光合挂的是对应表里的淘宝商品ID；平台侧搜不到这张商品卡片 = 表里的ID失效了
-            detail = _log_fail_detail(result.get("log"), _TMALL_GOODS_MARKERS)
             if detail.get("goods_issue"):
                 note = f"{MAP_FIX_HINT} {note}｜{detail.get('text')}"
+            elif _log_has(result.get("log"), _COOKIE_MARKERS):
+                note = f"{_COOKIE_HINT}｜{note}"
         if commit:
             write_platform(row, platform, "失败", note=note)
         print(f"[{rid}][{pf['label']}] 命令失败：{note}")
