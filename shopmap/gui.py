@@ -18,6 +18,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
 
+from . import ui_mode as ui
 from .settings import (DEFAULT_TAOBAO_XLSX, app_dir, chromium_path, install_chromium,
                        log_dir, work_dir)
 
@@ -106,6 +107,8 @@ class UpdaterPanel(ttk.Frame):
                 if kind == "log":
                     self.log.insert("end", str(payload) + "\n")
                     self.log.see("end")
+                elif kind == "summary":
+                    self.summary_var.set(str(payload))
                 elif kind == "progress":
                     pct, msg = payload  # type: ignore[misc]
                     self.progress["value"] = pct
@@ -117,7 +120,7 @@ class UpdaterPanel(ttk.Frame):
                 elif kind == "error":
                     self.running = False
                     self.btn_run.state(["!disabled"])
-                    messagebox.showerror("更新失败", str(payload))
+                    ui.error(self, "更新失败", str(payload))
         except queue.Empty:
             pass
         self.after(120, self._poll)
@@ -136,7 +139,7 @@ class UpdaterPanel(ttk.Frame):
         try:
             os.startfile(MAP_TABLE_URL)  # noqa: S606
         except Exception as exc:
-            messagebox.showerror("打不开", str(exc))
+            ui.error(self, "打不开", str(exc))
 
     def _login_shop(self) -> None:
         self._log("正在打开抖店登录窗口，请在窗口里扫码登录（最多 30 分钟）…")
@@ -187,7 +190,7 @@ class UpdaterPanel(ttk.Frame):
             return
         xlsx = Path(self.taobao_var.get().strip())
         if not xlsx.is_file():
-            messagebox.showwarning("找不到淘宝源表", f"请先选一个 xlsx：\n{xlsx}")
+            ui.warn(self, "找不到淘宝源表", f"请先选一个 xlsx：\n{xlsx}")
             return
         self.running = True
         self.btn_run.state(["disabled"])
@@ -217,9 +220,9 @@ class UpdaterPanel(ttk.Frame):
                 ids = "、".join(c["id"] for c in pm["cands"])
                 self.q.put(("log", f"  需人工指定 {pm['kh']} → 候选 {ids}"))
             self.q.put(("log", f"明细日志：{log_dir() / 'product_map_update.log'}"))
+            self.q.put(("summary", summary))
             self.q.put(("progress", (100, "完成")))
             self.q.put(("done", None))
-            self.after(0, lambda: setattr(self, "summary_var", summary))
         except Exception as exc:  # noqa: BLE001
             self.q.put(("log", f"❌ {type(exc).__name__}: {exc}"))
             self.q.put(("error", exc))
