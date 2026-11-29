@@ -253,6 +253,25 @@ def _cli_import(argv: list[str]) -> int:
         return 1
 
 
+def _arg_join(argv: list[str], name: str) -> str:
+    """取 --name 的值。
+
+    Windows 上带空格的路径传进来会被拆成好几个 argv 片段
+    （实测 exe 里 --taobao "F:\\桌面 历史资料\\...\\源表.xlsx" 被截成 "F:\\桌面"），
+    所以把后面直到下一个 -- 开关的片段全部拼回来。
+    """
+    try:
+        i = argv.index(name)
+    except ValueError:
+        return ""
+    parts: list[str] = []
+    for a in argv[i + 1:]:
+        if a.startswith("--"):
+            break
+        parts.append(a)
+    return " ".join(parts).strip()
+
+
 def _cli_publish(argv: list[str]) -> int:
     """命令行发布。
 
@@ -284,10 +303,10 @@ def _cli_publish(argv: list[str]) -> int:
 
     confirm = flag("--confirm-public")
     commit = flag("--commit")
-    kh_filter = value("--kh").strip().upper()
-    rec_filter = value("--record").strip()
-    limit = int(value("--limit") or 0)
-    plat_arg = value("--platform").strip()
+    kh_filter = _arg_join(argv, "--kh").strip().upper()
+    rec_filter = _arg_join(argv, "--record").strip()
+    limit = int(_arg_join(argv, "--limit") or 0)
+    plat_arg = _arg_join(argv, "--platform").strip()
     plats = [p.strip() for p in plat_arg.replace("，", ",").split(",") if p.strip()] or None
 
     try:
@@ -339,6 +358,264 @@ def _cli_publish(argv: list[str]) -> int:
         return 1
 
 
+def _gui_run(argv: list[str]) -> int:
+    """在冻结后的 exe 里把三个页签**完整跑一遍**（等价于人在 GUI 里点一遍）。
+
+    --selftest 只验依赖连通性，走不到页签代码（读表、扫描、导入、发布调度、控件刷新）。
+    这个模式专门跑那些路径，用来抓自检抓不到的错。
+
+        一键分发工具.exe --gui-run --taobao "<源表.xlsx>" --kh KF95497432 \
+                          --record <recordId> --platform tmall,douyin
+
+    默认全部按**演练模式**跑（不真发布）。结果写到 exe 旁的 selftest.log。
+    """
+    import threading
+    import time
+
+    from .settings import app_dir
+
+    out: list[str] = []
+    state = {"t": time.time()}
+
+    def log(m: str = "") -> None:
+        out.append(str(m))
+        state["t"] = time.time()
+        try:
+            (app_dir() / "selftest.log").write_text("\n".join(out), encoding="utf-8")
+        except Exception:
+            pass
+
+    def arg(name: str, default: str = "") -> str:
+        for i, a in enumerate(argv):
+            if a == name and i + 1 < len(argv):
+                return argv[i + 1]
+        return default
+
+    def has(name: str) -> bool:
+        return name in argv
+
+    taobao = _arg_join(argv, "--taobao")
+    folder = _arg_join(argv, "--folder")
+    kh = _arg_join(argv, "--kh").strip().upper()
+    rid = _arg_join(argv, "--record").strip()
+    plat_arg = _arg_join(argv, "--platform") or "tmall,douyin"
+    plats = [p.strip() for p in plat_arg.replace("，", ",").split(",") if p.strip()]
+    import_limit = int(arg("--import-limit") or 1)
+    pub_limit = int(arg("--publish-limit") or 1)
+
+    # 挂起看门狗：面板卡死时（多半是弹了模态框）把线程栈dump到文件。
+    # 没有它，headless 跑一遍卡住就是纯等，超时也看不出卡在哪。
+    hang_dump = int(arg("--hang-dump") or 0)
+    if hang_dump > 0:
+        import faulthandler
+
+        def watchdog() -> None:
+            while True:
+                time.sleep(5)
+                idle = time.time() - state["t"]
+                if idle > hang_dump:
+                    try:
+                        p = app_dir() / "hangdump.txt"
+                        with p.open("a", encoding="utf-8") as fh:
+                            fh.write(f"\n===== 挂起 {int(idle)}s =====\n")
+                            faulthandler.dump_traceback(file=fh)
+                        log(f"❌ 看门狗：挂起超过 {hang_dump}s，线程栈已写入 {p}")
+                    except Exception:
+                        pass
+                    import os
+                    os._exit(3)
+
+        threading.Thread(target=watchdog, daemon=True).start()
+
+    try:
+        from .app import App
+    except Exception as exc:  # noqa: BLE001
+        log(f"❌ GUI 初始化失败：{exc}")
+        _write_cli_log(out)
+        return 1
+
+    # 无头模式：出错不弹模态框（模态框会卡死整个事件循环）
+    from . import ui_mode
+    ui_mode.set_headless(True)
+
+    app = App()
+    app.withdraw()
+    crashed = 0
+    dumps: dict[int, int] = {}
+
+    def drain(panel, tag: str) -> None:
+        """把面板日志的新增部分实时写进 selftest.log（不然步骤没结束就看不到）。"""
+        try:
+            txt = panel.log.get("1.0", "end")
+        except Exception:
+            return
+        key = id(panel)
+        pos = dumps.get(key, 0)
+        if len(txt) < pos:      # 面板日志被清空了，从头再来
+            pos = 0
+        new = txt[pos:]
+        cut = new.rfind("\\n")
+        if cut < 0:          # 还没成形的一行，等下次
+            dumps[key] = pos
+            return
+        dumps[key] = pos + cut + 1
+        new = new[:cut + 1]
+        if not new.strip():
+            return
+        for line in new.splitlines():
+            if line.strip():
+                log(f"[{tag}] {line}")
+
+    def pump(panel, timeout: float = 3600.0, step: str = "", tag: str = ""):
+        """跑 Tk 事件循环，直到该面板的 running 归零。"""
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            state["t"] = time.time()   # 看门狗的"有进展"信号
+            try:
+                app.update()
+                if tag:
+                    drain(panel, tag)
+            except Exception as exc:  # noqa: BLE001
+                log(f"❌ 事件循环异常：{exc}")
+                crashed += 1
+                break
+            if not getattr(panel, "running", False):
+                time.sleep(0.4)
+                try:
+                    app.update()
+                except Exception:
+                    pass
+                return
+            time.sleep(0.05)
+        log(f"❌ 超时：{step} 等待超过 {timeout}s")
+
+    def text_of(panel) -> str:
+        try:
+            return panel.log.get("1.0", "end").strip()
+        except Exception:
+            return "(取不到日志)"
+
+    # ---------------- ① 对照表自动更新 ----------------
+    log("################ ① 对照表自动更新（演练模式）################")
+    try:
+        t1 = app.tab_map
+        if taobao:
+            t1.taobao_var.set(taobao)
+        t1.dry_var.set(True)
+        log("→ ① 环境自检")
+        t1._env_check()
+        pump(t1, 30, "①环境自检", "①")
+        if taobao:
+            log("→ ① 开始更新（演练，不写表）")
+            t1._start()
+            pump(t1, 2400, "①对照表更新", "①")
+        else:
+            log("（未给 --taobao，跳过实际更新；只做了环境自检）")
+        log("--- ① 日志 ---")
+        log(text_of(t1))
+    except Exception as exc:  # noqa: BLE001
+        crashed += 1
+        import traceback
+        log(f"❌ ① 异常：{type(exc).__name__}: {exc}")
+        log(traceback.format_exc()[-1200:])
+
+    # ---------------- ② 素材批量导入 ----------------
+    log("")
+    log("################ ② 素材批量导入 ################")
+    try:
+        t2 = app.tab_import
+        if folder:
+            t2.folder_var.set(folder)
+        t2.img_var.set(True)
+        t2.ai_var.set(True)
+        log(f"→ ② 扫描文件夹：{t2.folder_var.get()}")
+        t2._scan()
+        pump(t2, 30, "②扫描", "②")
+        log(f"→ ② 扫描到 {len(t2.items)} 个视频")
+        # 只勾前 N 个（默认 1 个），避免一次灌几十行
+        keep = 0
+        for iid in t2.tree.get_children():
+            vals = t2.tree.item(iid, "values")
+            k = str(vals[2]).upper() if len(vals) > 2 else ""
+            if (not kh or k == kh) and keep < import_limit:
+                t2.checked[iid] = True
+                keep += 1
+            else:
+                t2.checked[iid] = False
+        log(f"→ ② 勾选 {keep} 个视频（款号筛选={kh or '不限'}），开始导入")
+        t2._start()
+        pump(t2, 2400, "②素材导入", "②")
+        log("--- ② 日志 ---")
+        log(text_of(t2))
+    except Exception as exc:  # noqa: BLE001
+        crashed += 1
+        import traceback
+        log(f"❌ ② 异常：{type(exc).__name__}: {exc}")
+        log(traceback.format_exc()[-1200:])
+
+    # ---------------- ③ 发布执行 ----------------
+    log("")
+    log("################ ③ 发布执行（演练模式）################")
+    try:
+        t3 = app.tab_publish
+        t3.dry_var.set(True)
+        t3.writeback_var.set(has("--commit"))
+        log("→ ③ 读取主表待发布行")
+        t3._load_rows()
+        pump(t3, 60, "③读表", "③")
+        picked = 0
+        for iid in t3.tree.get_children():
+            r = t3.rows[t3.tree.index(iid)]
+            r_id = r.get("recordId", "")
+            vals = t3.tree.item(iid, "values")
+            k = str(vals[2]).upper() if len(vals) > 2 else ""
+            if rid:
+                hit = (r_id == rid)
+            elif kh:
+                hit = (k == kh)
+            else:
+                hit = (picked == 0)
+            if hit and picked >= pub_limit:
+                hit = False
+            t3.checked[r_id] = bool(hit)
+            if hit:
+                picked += 1
+                for pkey in plats:
+                    t3.plat_on[r_id][pkey] = True
+            t3._refresh_row(iid)
+        log(f"→ ③ 勾选 {picked} 行，目标平台={'/'.join(plats)}，开始发布（演练）")
+        t3._start()
+        pump(t3, 3600, "③发布", "③")
+        log("--- ③ 结果表 ---")
+        for iid in t3.rtree.get_children():
+            log("  " + " | ".join(str(x) for x in t3.rtree.item(iid, "values")))
+        log("--- ③ 日志 ---")
+        log(text_of(t3))
+    except Exception as exc:  # noqa: BLE001
+        crashed += 1
+        import traceback
+        log(f"❌ ③ 异常：{type(exc).__name__}: {exc}")
+        log(traceback.format_exc()[-1200:])
+
+    # ---------------- 汇总 ----------------
+    log("")
+    log("################ 汇总 ################")
+    blob = "\n".join(out)
+    import re
+    bad = [ln for ln in out
+           if re.search(r"❌|Traceback|TimeoutExpired", ln)]
+    log(f"Python 异常数 = {crashed}")
+    log(f"日志里的错误标记行 = {len(bad)}")
+    for ln in bad[:40]:
+        log("  " + ln[:300])
+    try:
+        app.destroy()
+    except Exception:
+        pass
+    _write_cli_log(out)
+    return 1 if crashed else 0
+
+
 def _write_cli_log(lines: list[str]) -> None:
     from .settings import app_dir
     try:
@@ -357,6 +634,8 @@ def main() -> int:
             return _cli_import(sys.argv)
         if "--publish" in sys.argv:
             return _cli_publish(sys.argv)
+        if "--gui-run" in sys.argv:
+            return _gui_run(sys.argv)
         from .settings import app_dir, chromium_path, work_dir
         work_dir().mkdir(parents=True, exist_ok=True)
         from .app import App
