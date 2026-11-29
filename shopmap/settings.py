@@ -42,6 +42,33 @@ DEFAULT_MAIN_FIELD = {
     "光合失败原因": "6brCzUF",
     "抖音失败原因": "febmFzE",
     "小红书失败原因": "gBrqZQQ",
+    # ---- 以下为发布侧要用的列（2026-11-26 实测回执）----
+    "排序": "01ZM8y7",
+    "活动关键词": "Lm1I41q",
+    "定时发布": "uT7P18n",
+    "发布状态": "9kTdPxl",      # = 光合的状态列
+    "款号": "qGY11xs",          # 旧列，与「商品货号」并存，取先有值的
+    "商品名称": "fGB9iAt",
+    "抖音商品链接": "02P3QAT",
+    "抖音商品短标题": "ZQK5ugP",
+    "作品链接": "IdEaVpO",
+    "作品id": "N2gwvO2",
+    "光合账号": "AgQUJHN",
+    "抖音账号": "DK7ysd8",
+    "小红书账号": "TLyHQkO",
+    "光合AI标注": "lMQs9aa",
+    "抖音AI标注": "Fpy8SVu",
+    "小红书AI标注": "Y9GonR4",
+}
+
+# 每个平台在主表里的列：状态 / 作品id / 失败原因 / 作品链接 / AI标注
+DEFAULT_PLATFORM_FIELD = {
+    "tmall": {"label": "光合", "status": "9kTdPxl", "workid": "N2gwvO2",
+              "fail": "6brCzUF", "link": "IdEaVpO", "decl": "lMQs9aa"},
+    "douyin": {"label": "抖音", "status": "7OEEzyM", "workid": "HZMoevJ",
+               "fail": "febmFzE", "link": None, "decl": "Fpy8SVu"},
+    "xiaohongshu": {"label": "小红书", "status": "Gpy5V6T", "workid": "Fv3fGuI",
+                    "fail": "gBrqZQQ", "link": None, "decl": "Y9GonR4"},
 }
 
 
@@ -94,10 +121,14 @@ _SETTINGS = _load_settings()
 BASE_ID = _SETTINGS.get("base_id", DEFAULT_BASE_ID)
 MAP_TABLE_ID = _SETTINGS.get("map_table_id", DEFAULT_MAP_TABLE_ID)
 MAIN_TABLE_ID = _SETTINGS.get("main_table_id", DEFAULT_MAIN_TABLE_ID)
+VIEW_ID = _SETTINGS.get("view_id", "qvGDAH2")
 MAP_FIELD = dict(DEFAULT_MAP_FIELD)
 MAP_FIELD.update(_SETTINGS.get("map_field", {}))
 MAIN_FIELD = dict(DEFAULT_MAIN_FIELD)
 MAIN_FIELD.update(_SETTINGS.get("main_field", {}))
+PLATFORM_FIELD = {k: dict(v) for k, v in DEFAULT_PLATFORM_FIELD.items()}
+for _k, _v in (_SETTINGS.get("platform_field") or {}).items():
+    PLATFORM_FIELD.setdefault(_k, {}).update(_v)
 
 # 淘宝源表：可用 settings.json 指定；否则用界面里选的（存到 state.json）
 DEFAULT_TAOBAO_XLSX = _SETTINGS.get("taobao_xlsx", "")
@@ -157,3 +188,56 @@ def install_chromium(log=print) -> bool:
     except Exception as exc:  # noqa: BLE001
         log(f"自动安装浏览器失败：{exc}")
         return False
+
+
+# ---------- 发布侧的外部依赖（mpau / ffmpeg / cookie） ----------
+# 这些都**不在** exe 里：mpau 是 Node CLI（带各平台账号 cookie），
+# ffmpeg 用来把大视频压成 1080p。所以 exe 只是调用方，依赖必须先装好。
+
+def _first_existing(cands: list[Path]) -> Path:
+    for c in cands:
+        if c.exists():
+            return c
+    return cands[0]
+
+
+def mpau_dir() -> Path:
+    """mpau（multi-platform-auto-upload）所在目录。
+
+    候选顺序：settings.json → 环境变量 → exe 旁 → exe 的上级目录。
+    最后一条覆盖"exe 放在 03 项目根目录、mpau 是它的兄弟目录"这种部署。
+    """
+    cands: list[Path] = []
+    if _SETTINGS.get("mpau_dir"):
+        cands.append(Path(_SETTINGS["mpau_dir"]))
+    if os.environ.get("MPAU_DIR"):
+        cands.append(Path(os.environ["MPAU_DIR"]))
+    cands.append(app_dir() / "multi-platform-auto-upload")
+    cands.append(app_dir().parent / "multi-platform-auto-upload")
+    return _first_existing(cands)
+
+
+def mpau_exe() -> Path:
+    return mpau_dir() / ".venv" / "Scripts" / "mpau.exe"
+
+
+def mpau_cookie(platform: str, account: str = "main") -> Path:
+    """mpau 的账号 cookie：cookies/<platform>_<账号名>.json。
+
+    账号名可以含中文（实测 `xiaohongshu_馋嘴狗品质童装.json` 正常落盘），
+    mpau 侧按同名规则拼路径，两边必须一致。
+    """
+    return mpau_dir() / "cookies" / f"{platform}_{account or 'main'}.json"
+
+
+def ffmpeg_exe() -> Path:
+    """ffmpeg（抖店/小红书上传大视频前压 1080p 用）。"""
+    cands = [app_dir() / "bin" / "ffmpeg.exe", app_dir().parent / "bin" / "ffmpeg.exe"]
+    if _SETTINGS.get("ffmpeg"):
+        cands.insert(0, Path(_SETTINGS["ffmpeg"]))
+    return _first_existing(cands)
+
+
+def douyin_shop_cookie() -> Path:
+    """抖店后台（挂车短视频）的登录态。"""
+    return work_dir() / "shop_cookies" / "douyin_shop.json"
