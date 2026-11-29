@@ -1,0 +1,67 @@
+"""mpau 账号登录/校验：刷新各平台 cookie。
+
+cookie 会过期（淘宝光合的会话令牌实测只活几天），过期后发布一定失败，
+而且失败信息是 mpau 的「cookie is missing or expired」，不看日志很难定位。
+所以界面上要有一键重新扫码登录的入口。
+
+登录必须**开有头浏览器**（人工扫码），程序不代替人登录。
+"""
+from __future__ import annotations
+
+import os
+import subprocess
+from pathlib import Path
+
+from ..settings import chromium_path, mpau_dir, mpau_exe
+
+
+def _env() -> dict:
+    env = dict(os.environ)
+    env.pop("HTTPS_PROXY", None)
+    env.pop("HTTP_PROXY", None)
+    env.pop("ALL_PROXY", None)
+    env["NO_PROXY"] = "*"
+    env["MPAU_CHROME_PATH"] = chromium_path()
+    return env
+
+
+def login(platform: str, account: str = "main", timeout: int = 1800) -> dict:
+    """跑 mpau <platform> login --account <account> --headed，开浏览器让人扫码。
+
+    返回 {'ok': bool, 'out': str, 'rc': int}
+    """
+    exe = mpau_exe()
+    if not exe.is_file():
+        return {"ok": False, "out": f"找不到 mpau：{exe}", "rc": -1}
+    cmd = [str(exe), platform, "login", "--account", account or "main", "--headed"]
+    try:
+        p = subprocess.run(cmd, cwd=str(mpau_dir()), capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=timeout,
+                           env=_env())
+        out = (p.stdout or "") + (p.stderr or "")
+        return {"ok": p.returncode == 0, "out": out[-3000:], "rc": p.returncode}
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "out": f"登录超时（{timeout}s），没等到扫码完成", "rc": -1}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "out": f"{type(exc).__name__}: {exc}", "rc": -1}
+
+
+def check(platform: str, account: str = "main", timeout: int = 300) -> dict:
+    """跑 mpau <platform> check --account <account>，返回 {'ok','out','rc'}。
+
+    目前只有光合（tmall）实现了 check 动作，其它平台会返回「未知命令」。
+    """
+    exe = mpau_exe()
+    if not exe.is_file():
+        return {"ok": False, "out": f"找不到 mpau：{exe}", "rc": -1}
+    cmd = [str(exe), platform, "check", "--account", account or "main"]
+    try:
+        p = subprocess.run(cmd, cwd=str(mpau_dir()), capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=timeout,
+                           env=_env())
+        out = ((p.stdout or "") + (p.stderr or "")).strip()
+        return {"ok": p.returncode == 0, "out": out[-1500:], "rc": p.returncode}
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "out": "校验超时", "rc": -1}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "out": f"{type(exc).__name__}: {exc}", "rc": -1}
