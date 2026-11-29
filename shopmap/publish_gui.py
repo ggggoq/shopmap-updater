@@ -23,6 +23,7 @@ from tkinter.scrolledtext import ScrolledText
 
 from .publish import executor as ex
 from .publish.platforms import PLATFORM_ORDER
+from . import ui_mode as ui
 from .settings import (chromium_path, douyin_shop_cookie, ffmpeg_exe,
                        mpau_cookie, mpau_exe)
 
@@ -195,7 +196,7 @@ class PublishPanel(ttk.Frame):
         try:
             rows = ex.dws.read_rows()
         except Exception as exc:  # noqa: BLE001
-            messagebox.showerror("读表失败", str(exc))
+            ui.error(self, "读表失败", str(exc))
             return
         usable = [r for r in rows if ex.dws.row_value(r, "视频路径").strip()]
         self.rows = usable
@@ -286,7 +287,7 @@ class PublishPanel(ttk.Frame):
             if plats:
                 picked.append((rid, plats))
         if not picked:
-            messagebox.showwarning("没选", "请先勾选要发布的行，并确认平台")
+            ui.warn(self, "没选", "请先勾选要发布的行，并确认平台")
             return
 
         dry = bool(self.dry_var.get())
@@ -403,7 +404,7 @@ class PublishPanel(ttk.Frame):
                     self.running = False
                     self.btn_run.state(["!disabled"])
                     self.progress.stop()
-                    messagebox.showerror("发布失败", str(payload))
+                    ui.error(self, "发布失败", str(payload))
         except queue.Empty:
             pass
         self.after(120, self._poll)
