@@ -163,10 +163,16 @@ OneClickDistributor.exe --update "淘宝源表.xlsx" [--dry-run] # 只更新对�
 OneClickDistributor.exe --import-materials "<素材文件夹>" [--only 款号] [--dry-run] [--no-image] [--no-ai]
 OneClickDistributor.exe --publish [--kh 款号] [--record recordId] [--platform tmall,douyin] [--limit N]
 OneClickDistributor.exe --publish --confirm-public [--commit]   # ★真发布（默认演练）
+OneClickDistributor.exe --gui-run --taobao "<源表.xlsx>" [--record recordId] [--platform ...] [--hang-dump 300]
 ```
 
 `--publish` **默认是演练**（只填表不提交）；真发必须同时给 `--confirm-public`。
 `--commit` 才写回表格。演练模式会跳过小红书（原因见上）。
+
+**`--gui-run` 是全流程演练模式**：在同一个 exe 里把 ①→②→③ 三个页签真实走一遍
+（读表、扫抖店目录、导入素材、发布调度、控件刷新全跑），等价于人在 GUI 里点一遍，
+但不需要人点、也不会误触发布。路径含空格要加引号（程序也会把被拆开的片段拼回来）。
+`--hang-dump N` 会在挂起超过 N 秒时把线程栈写到 `hangdump.txt`（卡死时用来定位）。
 
 窗口模式没有控制台，所以结果一律写到 **exe 同目录的 `selftest.log`**。
 
