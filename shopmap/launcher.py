@@ -65,6 +65,17 @@ def _selftest() -> int:
         except Exception as exc:
             say(f"导入器检查失败: {exc}")
         say(f"chromium = {chromium_path()}")
+        try:
+            from .settings import douyin_shop_cookie, ffmpeg_exe, mpau_cookie, mpau_exe
+            from .publish.platforms import PLATFORM_ORDER
+            say(f"mpau: {mpau_exe()} exists={mpau_exe().is_file()}")
+            say(f"ffmpeg: {ffmpeg_exe()} exists={ffmpeg_exe().is_file()}")
+            say(f"抖店登录态: {douyin_shop_cookie().is_file()}")
+            for _p in PLATFORM_ORDER:
+                _c = mpau_cookie(_p, "main")
+                say(f"  {_p} cookie: {_c.is_file()}")
+        except Exception as exc:
+            say(f"发布环境检查失败: {exc}")
         if not chromium_path():
             say("❌ 没有浏览器运行时")
             rc = 3
@@ -242,6 +253,92 @@ def _cli_import(argv: list[str]) -> int:
         return 1
 
 
+def _cli_publish(argv: list[str]) -> int:
+    """命令行发布。
+
+    默认是**演练**（只填表不提交）；真发必须同时给 --confirm-public：
+        一键分发工具.exe --publish                        # 演练，全部平台
+        一键分发工具.exe --publish --kh KF95497432        # 演练，指定款号
+        一键分发工具.exe --publish --platform tmall,douyin
+        一键分发工具.exe --publish --confirm-public --commit   # ★真发并写回表格★
+    """
+    from .settings import app_dir
+
+    out: list[str] = []
+
+    def log(m: str) -> None:
+        out.append(str(m))
+        try:
+            (app_dir() / "selftest.log").write_text("\n".join(out), encoding="utf-8")
+        except Exception:
+            pass
+
+    def flag(name: str) -> bool:
+        return name in argv
+
+    def value(name: str) -> str:
+        for i, a in enumerate(argv):
+            if a == name and i + 1 < len(argv):
+                return argv[i + 1]
+        return ""
+
+    confirm = flag("--confirm-public")
+    commit = flag("--commit")
+    kh_filter = value("--kh").strip().upper()
+    rec_filter = value("--record").strip()
+    limit = int(value("--limit") or 0)
+    plat_arg = value("--platform").strip()
+    plats = [p.strip() for p in plat_arg.replace("，", ",").split(",") if p.strip()] or None
+
+    try:
+        from .publish import executor as ex
+        from .publish.platforms import PLATFORM_ORDER
+        rows = ex.dws.read_rows()
+        log(f"读到 {len(rows)} 行")
+        mode = "publish" if confirm else "dry-run"
+        log(f"模式：{'★真发布★' if confirm else '演练（不真发）'}；写回表格：{'开' if commit else '关'}")
+
+        picked = 0
+        rc = 0
+        for r in rows:
+            if not ex.dws.row_value(r, "视频路径").strip():
+                continue
+            if rec_filter and r.get("recordId", "") != rec_filter:
+                continue
+            kh = ex.kuanhao_of(r)
+            if kh_filter and kh.upper() != kh_filter:
+                continue
+            if limit and picked >= limit:
+                break
+            want = plats or [k for k in PLATFORM_ORDER
+                             if ex.plan_for(r, k, ignore_status=True).get("action") == "run"]
+            if not want:
+                continue
+            picked += 1
+            log(f"— 款号 {kh or '-'} 标题《{ex.dws.row_value(r, '标题')[:30]}》 平台={'/'.join(want)}")
+            outs = ex.execute_row(r, mode=mode, commit=commit, confirm_public=confirm,
+                                  platforms=want, ignore_status=True)
+            for k, res in outs.items():
+                if res.get("action") == "skip":
+                    log(f"    · {k} 跳过：{res.get('reason')}")
+                elif res.get("ok"):
+                    log(f"    ✓ {k} {'演练完成（未提交）' if res.get('dry_run') else '成功'} "
+                        f"{res.get('work_id') or ''} {res.get('log') or ''}")
+                else:
+                    rc = 1
+                    log(f"    ✗ {k} 失败：{res.get('error') or res.get('reason') or ''} "
+                        f"{res.get('log') or ''}")
+        log(f"\n共处理 {picked} 行" + ("（演练：没有真正发布任何内容）" if not confirm else "（真发布已执行）"))
+        _write_cli_log(out)
+        return rc
+    except Exception as exc:  # noqa: BLE001
+        import traceback
+        log(f"❌ {type(exc).__name__}: {exc}")
+        log(traceback.format_exc()[-1500:])
+        _write_cli_log(out)
+        return 1
+
+
 def _write_cli_log(lines: list[str]) -> None:
     from .settings import app_dir
     try:
@@ -258,6 +355,8 @@ def main() -> int:
             return _cli_update(sys.argv)
         if "--import-materials" in sys.argv:
             return _cli_import(sys.argv)
+        if "--publish" in sys.argv:
+            return _cli_publish(sys.argv)
         from .settings import app_dir, chromium_path, work_dir
         work_dir().mkdir(parents=True, exist_ok=True)
         from .app import App
