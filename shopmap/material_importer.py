@@ -28,7 +28,7 @@ from pathlib import Path
 
 from . import dws_client as dws
 from . import map_client as pmc
-from .settings import BASE_ID, MAIN_FIELD, MAIN_TABLE_ID, work_dir
+from .settings import BASE_ID, MAIN_FIELD, MAIN_TABLE_ID, NO_WINDOW, work_dir
 
 # 款号：1~3 字母 + 6~9 数字
 KH_RE = re.compile(r"^([A-Z]{1,3}\d{6,9})")
@@ -303,7 +303,8 @@ def attach_pic(record_id: str, pic_path: Path) -> bool:
            "--yes", "--format", "json"]
     try:
         r = subprocess.run(cmd, capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", timeout=300)
+                           encoding="utf-8", errors="replace", timeout=300,
+                           creationflags=NO_WINDOW)
         return r.returncode == 0
     except Exception:
         return False
@@ -324,7 +325,8 @@ def run_ai(record_ids: list[str]) -> bool:
            "--yes", "--format", "json"]
     try:
         r = subprocess.run(cmd, capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", timeout=1800)
+                           encoding="utf-8", errors="replace", timeout=1800,
+                           creationflags=NO_WINDOW)
         return r.returncode == 0
     except Exception:
         return False
