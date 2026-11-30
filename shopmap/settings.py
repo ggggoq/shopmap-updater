@@ -12,8 +12,18 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
 import sys
 from pathlib import Path
+
+# Windows：子进程一律不给它开控制台窗口。
+#
+# 本程序是 --windowed 打包的（自己没有控制台）。子进程如果是控制台程序
+# （dws.exe / dws.cmd→cmd.exe / mpau.exe / ffmpeg.exe / node.exe），
+# 不显式加 CREATE_NO_WINDOW 就会各自开一个控制台窗口；
+# 用户的默认终端是 Windows Terminal 时，表现就是**每调一次 dws 就跳出一个 Terminal tab**，
+# 严重影响手头其它工作。所以这里统一带上这个标志。
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
 # ---------- 内置默认 ----------
 DEFAULT_BASE_ID = "2Amq4vjg89ya0wz4TYp29R5483kdP0wQ"
@@ -183,7 +193,8 @@ def install_chromium(log=print) -> bool:
         from patchright._impl._driver import compute_driver_executable, get_driver_env
         exe, cli = compute_driver_executable()
         log("正在下载浏览器运行时（首次约 150MB）…")
-        r = subprocess.run([exe, cli, "install", "chromium"], env=get_driver_env())
+        r = subprocess.run([exe, cli, "install", "chromium"], env=get_driver_env(),
+                          creationflags=NO_WINDOW)
         return r.returncode == 0
     except Exception as exc:  # noqa: BLE001
         log(f"自动安装浏览器失败：{exc}")
