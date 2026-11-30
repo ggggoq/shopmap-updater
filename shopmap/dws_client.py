@@ -12,7 +12,7 @@ import re
 import subprocess
 from typing import Any
 
-from .settings import BASE_ID, dws_binary
+from .settings import BASE_ID, NO_WINDOW, dws_binary
 
 
 class DwsError(RuntimeError):
@@ -50,7 +50,8 @@ def run(args: list[str], timeout: int = 180, allow_write: bool = False) -> Any:
     payload = None
     for attempt in range(1, attempts + 1):
         proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
-                              errors="replace", timeout=timeout, env=clean_env())
+                              errors="replace", timeout=timeout, env=clean_env(),
+                              creationflags=NO_WINDOW)
         text = (proc.stdout or "").strip()
         i, k = text.find("{"), text.rfind("}")
         payload = None
