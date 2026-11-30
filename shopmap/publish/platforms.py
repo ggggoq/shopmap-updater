@@ -22,8 +22,8 @@ from pathlib import Path
 
 from patchright.async_api import async_playwright
 
-from ..settings import (PLATFORM_FIELD, chromium_path, ffmpeg_exe, mpau_cookie,
-                        mpau_exe, work_dir)
+from ..settings import (NO_WINDOW, PLATFORM_FIELD, chromium_path, ffmpeg_exe,
+                        mpau_cookie, mpau_exe, work_dir)
 
 TMALL_TITLE_MAX = 30
 TMALL_DESC_MAX = 1000
@@ -169,7 +169,8 @@ def ensure_douyin_copy(video: Path, platform: str = "douyin") -> Path:
            "-c:v", "libx264", "-preset", "medium", "-crf", "23", "-pix_fmt", "yuv420p",
            "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(out)]
     print(f"   [{platform}] 源文件 {size/1048576:.1f}MB，先压缩到 1080p ...")
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1800,
+                          creationflags=NO_WINDOW)
     if proc.returncode != 0 or not out.is_file() or out.stat().st_size == 0:
         raise PlatformError(f"ffmpeg 压缩失败：{proc.stderr[-300:]}")
     print(f"   [{platform}] 压缩完成 {out.stat().st_size/1048576:.2f}MB -> {out}")
