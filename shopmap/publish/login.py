@@ -12,7 +12,7 @@ import os
 import subprocess
 from pathlib import Path
 
-from ..settings import chromium_path, mpau_dir, mpau_exe
+from ..settings import NO_WINDOW, chromium_path, mpau_dir, mpau_exe
 
 
 def _env() -> dict:
@@ -37,7 +37,7 @@ def login(platform: str, account: str = "main", timeout: int = 1800) -> dict:
     try:
         p = subprocess.run(cmd, cwd=str(mpau_dir()), capture_output=True, text=True,
                            encoding="utf-8", errors="replace", timeout=timeout,
-                           env=_env())
+                           env=_env(), creationflags=NO_WINDOW)
         out = (p.stdout or "") + (p.stderr or "")
         return {"ok": p.returncode == 0, "out": out[-3000:], "rc": p.returncode}
     except subprocess.TimeoutExpired:
@@ -58,7 +58,7 @@ def check(platform: str, account: str = "main", timeout: int = 300) -> dict:
     try:
         p = subprocess.run(cmd, cwd=str(mpau_dir()), capture_output=True, text=True,
                            encoding="utf-8", errors="replace", timeout=timeout,
-                           env=_env())
+                           env=_env(), creationflags=NO_WINDOW)
         out = ((p.stdout or "") + (p.stderr or "")).strip()
         return {"ok": p.returncode == 0, "out": out[-1500:], "rc": p.returncode}
     except subprocess.TimeoutExpired:
