@@ -193,7 +193,21 @@ def plan_for(row: dict, platform: str, *, ignore_status: bool = False) -> dict:
         plan["款号"] = kuanhao_of(row)
         plan["商品来源"] = "该平台不挂商品，商品对应表对它不生效"
 
-    plan["action"] = "run"
+    # 抖店挂车必填小黄车标题（≤12 字），缺了页面上根本不让发。
+    # 提前拦下来，而不是等发布器跑到一半才报「选了商品就必须有小黄车标题」。
+    if platform == "douyin":
+        xhc = (dws.row_value(row, "抖音小黄车标题") or "").strip() \
+            or ((plan.get("商品") or {}).get("小黄车标题") or "").strip()
+        plan["小黄车标题"] = xhc
+        if not xhc:
+            plan["action"] = "skip"
+            plan["blocker"] = True
+            plan["reason"] = (f"{MAP_FIX_HINT} 抖店挂车必须有小黄车标题（≤12字），"
+                              f"但主表的「抖音小黄车标题」列是空的；"
+                              f"在主表这一行填上才能发抖音")
+
+    if not plan.get("blocker"):
+        plan["action"] = "run"
     return plan
 
 
@@ -285,11 +299,12 @@ def _execute_douyin_doudian(row: dict, plan: dict, *, dry_run: bool, commit: boo
         or (entry.get("小黄车标题") or "").strip()
     if not xhc_title:
         # 抖店选了商品就必填小黄车标题（≤12 字）。表里没有就直接中止，
-        # 并把修复动作说清楚 —— 报错要指向「商品对应表」，不是抖店页面。
+        # 并把修复动作说清楚 —— 报错要指向「主表的抖音小黄车标题列」，
+        # 因为「商品对应表」那一列实测 363 行全空、而且①自动更新从不填它。
         raise PlatformError(
-            f"{MAP_FIX_HINT} 抖店挂车必须有小黄车标题（≤12字），但主表「抖音小黄车标题」"
+            f"{MAP_FIX_HINT} 抖店挂车必须有小黄车标题（≤12字），但主表的「抖音小黄车标题」列"
             f"和商品对应表里款号 {plan.get('款号') or '-'} 都没有填；"
-            f"请先在「商品对应表」补上这个小黄车标题")
+            f"请在主表这一行填上小黄车标题（≤12字）")
 
     # 闸2（可选，默认关）：发前用抖店实时数据回验这个商品ID 还在、货号仍对得上。
     if VERIFY_SHOP:
