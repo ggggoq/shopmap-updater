@@ -16,7 +16,7 @@ import subprocess
 from datetime import datetime
 from pathlib import Path
 
-from ..settings import chromium_path, mpau_dir, mpau_exe
+from ..settings import NO_WINDOW, chromium_path, mpau_dir, mpau_exe
 
 SUCCESS_MARK = "视频已提交发布"
 COOKIE_MARK = "cookie 更新完毕"
@@ -57,7 +57,8 @@ def run_publish(args: list[str], *, log_dir: Path, platform: str = "tmall",
 
     with log_path.open("w", encoding="utf-8", errors="replace") as fh:
         proc = subprocess.run(args, cwd=str(mpau_dir()), stdout=fh, stderr=subprocess.STDOUT,
-                              env=env, timeout=timeout, text=True)
+                              env=env, timeout=timeout, text=True,
+                              creationflags=NO_WINDOW)
     text = log_path.read_text(encoding="utf-8", errors="replace")
 
     submitted = any(m in text for m in pf["success_marks"])
