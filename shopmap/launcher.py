@@ -62,13 +62,20 @@ def _selftest() -> int:
             say(f"抖店主图缓存: {len(pics)} 个款号")
             ok, msg = mi.shim_status()
             say(f"dws shim（附件上传/AI 生成）: {'可用 ' + msg if ok else '缺失 ' + msg}")
+            # 预览窗缩略图（Pillow）：拿一个真实款号做一次，验证冻结版能出图
+            from . import thumbs
+            kh = sorted(pics)[0] if pics else ""
+            t = thumbs.thumb(kh) if kh else None
+            say(f"缩略图（预览窗用）: {'OK ' + str(t) if t else '失败（款号=' + (kh or '无') + '）'}")
         except Exception as exc:
             say(f"导入器检查失败: {exc}")
         say(f"chromium = {chromium_path()}")
         try:
-            from .settings import douyin_shop_cookie, ffmpeg_exe, mpau_cookie, mpau_exe
+            from .settings import douyin_shop_cookie, ffmpeg_exe, mpau_cookie
+            from .publish.login import runtime_status
             from .publish.platforms import PLATFORM_ORDER
-            say(f"mpau: {mpau_exe()} exists={mpau_exe().is_file()}")
+            ok, detail = runtime_status()
+            say(f"mpau: ok={ok} {detail}")
             say(f"ffmpeg: {ffmpeg_exe()} exists={ffmpeg_exe().is_file()}")
             say(f"抖店登录态: {douyin_shop_cookie().is_file()}")
             for _p in PLATFORM_ORDER:
@@ -312,10 +319,17 @@ def _cli_publish(argv: list[str]) -> int:
     try:
         from .publish import executor as ex
         from .publish.platforms import PLATFORM_ORDER
+        from .settings import DISABLED_PLATFORMS, DISABLED_REASON
         rows = ex.dws.read_rows()
         log(f"读到 {len(rows)} 行")
         mode = "publish" if confirm else "dry-run"
         log(f"模式：{'★真发布★' if confirm else '演练（不真发）'}；写回表格：{'开' if commit else '关'}")
+        # 被封禁的平台（小红书已改手动发布）直接从命令行也剔掉
+        blocked = [p for p in (plats or []) if p in DISABLED_PLATFORMS]
+        if blocked:
+            log("⚠ " + "；".join(DISABLED_REASON.get(p, f"{p} 已封禁") for p in blocked)
+                + " —— 已从本次发布中剔除")
+        plats = [p for p in (plats or []) if p not in DISABLED_PLATFORMS] or None
 
         picked = 0
         rc = 0
@@ -331,6 +345,7 @@ def _cli_publish(argv: list[str]) -> int:
                 break
             want = plats or [k for k in PLATFORM_ORDER
                              if ex.plan_for(r, k, ignore_status=True).get("action") == "run"]
+            want = [k for k in want if k not in DISABLED_PLATFORMS]
             if not want:
                 continue
             picked += 1
@@ -402,6 +417,11 @@ def _gui_run(argv: list[str]) -> int:
     plats = [p.strip() for p in plat_arg.replace("，", ",").split(",") if p.strip()]
     import_limit = int(arg("--import-limit") or 1)
     pub_limit = int(arg("--publish-limit") or 1)
+    try:
+        from .settings import DISABLED_PLATFORMS
+        plats = [p for p in plats if p not in DISABLED_PLATFORMS]
+    except Exception:
+        pass
 
     # 挂起看门狗：面板卡死时（多半是弹了模态框）把线程栈dump到文件。
     # 没有它，headless 跑一遍卡住就是纯等，超时也看不出卡在哪。
@@ -444,27 +464,24 @@ def _gui_run(argv: list[str]) -> int:
     dumps: dict[int, int] = {}
 
     def drain(panel, tag: str) -> None:
-        """把面板日志的新增部分实时写进 selftest.log（不然步骤没结束就看不到）。"""
+        """把面板日志的新增部分实时写进 selftest.log（不然步骤没结束就看不到）。
+
+        按**已输出的行数**记账，不按字符偏移 —— 字符偏移在控件追加/回退时容易差一格。
+        """
         try:
             txt = panel.log.get("1.0", "end")
         except Exception:
             return
+        # 只数**非空行**。Text 控件插入 "文字\n" 后，内容里还会多出一个隐式换行，
+        # 按行号记账会被空串顶偏（实测漏掉一半日志）。空行本来也不需要输出。
+        lines = [ln for ln in txt.split("\n") if ln.strip()]
         key = id(panel)
-        pos = dumps.get(key, 0)
-        if len(txt) < pos:      # 面板日志被清空了，从头再来
-            pos = 0
-        new = txt[pos:]
-        cut = new.rfind("\\n")
-        if cut < 0:          # 还没成形的一行，等下次
-            dumps[key] = pos
-            return
-        dumps[key] = pos + cut + 1
-        new = new[:cut + 1]
-        if not new.strip():
-            return
-        for line in new.splitlines():
-            if line.strip():
-                log(f"[{tag}] {line}")
+        seen = dumps.get(key, 0)
+        if len(lines) < seen:         # 日志被清空了，从头再来
+            seen = 0
+        for line in lines[seen:]:
+            log(f"[{tag}] {line}")
+        dumps[key] = len(lines)
 
     def pump(panel, timeout: float = 3600.0, step: str = "", tag: str = ""):
         """跑 Tk 事件循环，直到该面板的 running 归零。"""
@@ -564,11 +581,9 @@ def _gui_run(argv: list[str]) -> int:
         t3._load_rows()
         pump(t3, 60, "③读表", "③")
         picked = 0
-        for iid in t3.tree.get_children():
-            r = t3.rows[t3.tree.index(iid)]
+        for r in t3.rows:
             r_id = r.get("recordId", "")
-            vals = t3.tree.item(iid, "values")
-            k = str(vals[2]).upper() if len(vals) > 2 else ""
+            k = str(t3._row_kh.get(r_id, "")).upper()
             if rid:
                 hit = (r_id == rid)
             elif kh:
@@ -582,7 +597,7 @@ def _gui_run(argv: list[str]) -> int:
                 picked += 1
                 for pkey in plats:
                     t3.plat_on[r_id][pkey] = True
-            t3._refresh_row(iid)
+            t3._refresh_row(r_id)
         log(f"→ ③ 勾选 {picked} 行，目标平台={'/'.join(plats)}，开始发布（演练）")
         t3._start()
         pump(t3, 3600, "③发布", "③")
@@ -624,10 +639,86 @@ def _write_cli_log(lines: list[str]) -> None:
         pass
 
 
+def _cli_schedule(argv: list[str]) -> int:
+    """批量定时排期（命令行，等价于 ② 页签的【生成排期并预览】）。
+
+        --schedule-batch                                   # 预览，不写表（默认 25 条）
+        --schedule-batch --per-day 10                      # 测试用 10 条
+        --schedule-batch --per-day 10 --commit             # 写入「定时发布」列
+        --schedule-batch --folder "<文件夹>" --date 2026-12-05
+    """
+    from .publish import batch as pb
+    from .publish import schedule as ps
+    from .settings import app_dir
+
+    out: list[str] = []
+
+    def log(msg: str = "") -> None:
+        print(msg)
+        out.append(str(msg))
+        try:
+            (app_dir() / "selftest.log").write_text("\n".join(out), encoding="utf-8")
+        except Exception:
+            pass
+
+    per_day_raw = _arg_join(argv, "--per-day").strip()
+    per_day = int(per_day_raw) if per_day_raw.isdigit() else ps.PER_DAY
+    folder = _arg_join(argv, "--folder").strip()
+    if not folder:
+        try:
+            from .importer_gui import DEFAULT_FOLDER
+            folder = DEFAULT_FOLDER
+        except Exception:
+            folder = ""
+    base = _arg_join(argv, "--date").strip()
+    commit = "--commit" in argv
+
+    log(f"文件夹 = {folder}")
+    log(f"每日条数 = {per_day}（上限 {ps.MAX_PER_DAY}）；{ps.range_text(per_day)}")
+    try:
+        chk = pb.check_folder(folder, per_day)
+    except Exception as exc:  # noqa: BLE001
+        log(f"❌ {exc}")
+        return 2
+    log(f"文件夹内视频 = {chk['count']} 条")
+    log(f"校验：{chk['message']}")
+    if not chk["enough"]:
+        log("→ 拒绝排期（数量不足）")
+        return 3
+    if chk["kind"] == "over":
+        log(f"→ 自动取前 {per_day} 条（命令行无交互，按确认处理）")
+    try:
+        res = pb.build(folder, per_day, base)
+    except Exception as exc:  # noqa: BLE001
+        log(f"❌ {exc}")
+        return 4
+
+    log(f"\n=== 排期预览（首日 {res['base_date']}）===  {ps.summary(res['plan'])}")
+    for p in res["plan"]:
+        log(f"  排序{p['排序']:>3}  {p['标签'][:34]:34s}  {p['text']}")
+    if res.get("skipped"):
+        log(f"\n（另有 {len(res['skipped'])} 行在本文件夹里但发不了光合，已跳过）")
+        for s, why in res["skipped"][:5]:
+            log(f"  排序{s}: {why}")
+
+    if not commit:
+        log("\n（演练：未写入表格。加 --commit 才写入「定时发布」列）")
+        return 0
+    try:
+        r = pb.apply(res["plan"], commit=True)
+    except Exception as exc:  # noqa: BLE001
+        log(f"❌ 写入失败：{exc}")
+        return 5
+    log(f"\n✅ 已写入 {r.get('written', 0)} 行的「定时发布」列（逐行读回核对通过）")
+    return 0
+
+
 def main() -> int:
     try:
         if "--selftest" in sys.argv:
             return _selftest()
+        if "--schedule-batch" in sys.argv:
+            return _cli_schedule(sys.argv)
         if "--update" in sys.argv:
             return _cli_update(sys.argv)
         if "--import-materials" in sys.argv:

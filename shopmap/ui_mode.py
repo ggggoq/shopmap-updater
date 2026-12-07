@@ -47,3 +47,12 @@ def warn(panel, title: str, text: str) -> None:
         return
     from tkinter import messagebox
     messagebox.showwarning(title, text)
+
+
+def confirm(panel, title: str, text: str) -> bool:
+    """是/否确认：headless 直接返回 True（演练不阻塞），否则弹 askyesno。"""
+    if _HEADLESS:
+        _log_to(panel, f"{title}（headless 自动确认）", text)
+        return True
+    from tkinter import messagebox
+    return bool(messagebox.askyesno(title, text))

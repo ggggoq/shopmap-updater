@@ -13,31 +13,39 @@ from __future__ import annotations
 
 import asyncio
 import re
+from urllib.parse import urlsplit
 
 from .settings import chromium_path, work_dir
 
 TABS = [
     ("douyin_shop", "https://fxg.jinritemai.com/", {"fxg.jinritemai.com"}),
-    ("buyin", "https://buyin.jinritemai.com/", {"buyin.jinritemai.com", "buyin.jinritemai.com.cn"}),
+    # 巨量百应：开根路径会被 302 到 www.douyinec.com（营销官网页），那样 URL
+    # 永远不含 buyin 域名 → 登录判据不成立，会白等到超时。直接开登录页。
+    ("buyin", "https://buyin.jinritemai.com/index/login",
+     {"buyin.jinritemai.com", "buyin.jinritemai.com.cn"}),
 ]
 AUTH_COOKIE_RE = re.compile(r"^(sessionid|sessionid_ss|sid_guard|passport_auth_status)$", re.I)
 
 
 def is_logged_in(url: str, hosts: set[str], cookies: list) -> bool:
-    low = url.lower()
-    if "login" in low or "passport" in low or "signin" in low:
+    parts = urlsplit(url)
+    host = parts.hostname
+    if parts.scheme != "https" or host not in hosts:
         return False
-    if not any(h in low for h in hosts):
+    route = (parts.path + "#" + parts.fragment).lower()
+    if any(marker in route for marker in ("login", "passport", "signin")):
         return False
     for c in cookies or []:
-        dom = (c.get("domain") or "").lstrip(".")
-        if "jinritemai" in dom or "douyinec" in dom:
-            if AUTH_COOKIE_RE.match(c.get("name") or ""):
-                return True
+        domain = (c.get("domain") or "").lower()
+        if domain != host and not (domain.startswith(".") and
+                                   (host == domain[1:] or host.endswith(domain))):
+            continue
+        if c.get("value") and AUTH_COOKIE_RE.fullmatch(c.get("name") or ""):
+            return True
     return False
 
 
-async def login(keep_minutes: int = 30, log=print) -> None:
+async def login(keep_minutes: int = 30, log=print, *, shop_only: bool = False) -> dict:
     from patchright.async_api import async_playwright
 
     chrome = chromium_path()
@@ -53,37 +61,46 @@ async def login(keep_minutes: int = 30, log=print) -> None:
             args=["--disable-blink-features=AutomationControlled", "--no-proxy-server",
                   "--start-maximized"])
         ctx = await browser.new_context(viewport={"width": 1500, "height": 950})
-        pages = []
-        for i, (name, url, hosts) in enumerate(TABS):
+        tabs = [tab for tab in TABS if not shop_only or tab[0] == "douyin_shop"]
+        first_page = None
+        for name, url, _hosts in tabs:
             page = await ctx.new_page()
+            if first_page is None:
+                first_page = page
             try:
                 await page.goto(url, wait_until="domcontentloaded", timeout=90000)
-                log(f"{name}: {page.url}")
+                log(f"{name}: 已打开登录窗口")
             except Exception as exc:  # noqa: BLE001
                 log(f"{name}: 打开失败 {type(exc).__name__}: {str(exc)[:120]}")
-            pages.append((name, page, hosts))
-            if i == 0:
-                await page.bring_to_front()
+        if first_page and not first_page.is_closed():
+            await first_page.bring_to_front()
 
         saved: set[str] = set()
         waited = 0
+        timeout = False
         while waited < keep_minutes * 60:
-            for name, page, hosts in pages:
-                if name in saved:
-                    continue
-                try:
-                    cur = page.url
-                    cookies = await ctx.cookies()
-                except Exception:
-                    continue
-                if not is_logged_in(cur, hosts, cookies):
+            if not browser.is_connected() or not ctx.pages:
+                break
+            try:
+                cookies = await ctx.cookies()
+            except Exception:
+                if not browser.is_connected() or not ctx.pages:
+                    break
+                raise
+            # 扫码完成后可能在新标签打开后台。
+            for name, _url, hosts in tabs:
+                if name in saved or not any(is_logged_in(pg.url, hosts, cookies) for pg in ctx.pages):
                     continue
                 await ctx.storage_state(path=str(save_dir / f"{name}.json"))
                 saved.add(name)
                 log(f"{name}: 已登录，登录态已保存 -> {save_dir / (name + '.json')}")
-            if saved and len(saved) == len(TABS):
+            if len(saved) == len(tabs):
                 break
             await asyncio.sleep(5)
             waited += 5
-        await ctx.close()
-        await browser.close()
+        else:
+            timeout = True
+        if browser.is_connected():
+            await ctx.close()
+            await browser.close()
+    return {"saved": sorted(saved), "timeout": timeout, "waited_sec": waited}

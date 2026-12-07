@@ -1,53 +1,874 @@
-"""一键分发工具 —— 主窗口。
+# -*- coding: utf-8 -*-
+"""主窗口：左栏 + 页头 + 113px 大步骤条 + 逐步向导（第 1~7 步）。
 
-三个页签串起完整流程：
-    ① 对照表自动更新：抓抖店目录 + 读淘宝源表 → 增量维护「商品对应表」
-    ② 素材批量导入：扫描素材文件夹 → 按款号查对应表 → 写入分发主表（路径/商品ID/主图/AI文案）
-    ③ 发布执行：读主表 → 点名行与平台 → 直接调 mpau 发布（不再经表格按钮 + 监听器）
-
-顺序建议：先跑①把商品主数据补齐，再跑②把素材变成可发布的行，最后在③里发布。
-（②会自动跳过在①里还没补齐的款号，并在「失败原因」列标【请更新商品对照表】。）
+结构对着 ui_demo/demo_v2_wizard.html 写：
+- 左栏 212，5 个导航项（首页 / ① / ② / 检查内容 / ③）
+- 主区 padding 上 14、左右 22；底部 30px 状态条
+- 步骤条 7 格，每格 圆 + 步骤名 + 状态行；点格子可跳
+- 下面永远只显示当前步那一张卡片
 """
 from __future__ import annotations
 
-import sys
+import queue
+import threading
 import tkinter as tk
-from tkinter import ttk
+from typing import Callable
 
-from .gui import UpdaterPanel
-from .importer_gui import ImporterPanel
+from . import env_check
+from . import theme as T
+from . import ui_mode as ui
+from .gui import MapStep
+from .importer_gui import ImportStep, SchedStep
 from .publish_gui import PublishPanel
+from .review_gui import ReviewStep
+
+NAV = [("home", "首页", "⌂", None), ("map", "商品对照表", "①", 2),
+       ("import", "素材导入", "②", 3), ("review", "检查内容", "✎", 5),
+       ("publish", "发布执行", "③", None)]
+
+STEPS = ["确认环境", "更新对照表", "导入素材", "定日期和条数",
+         "检查标题正文", "核对发布内容", "点发布"]
+NAV_OF_STEP = {1: "home", 2: "map", 3: "import", 4: "import", 5: "review",
+               6: "publish", 7: "publish"}
+
+ENV_NAMES = [
+    ("钉钉登录", "钉钉登录", "已登录 · 馋嘴狗旗舰店"),
+    ("浏览器 Chromium", "浏览器", "已安装 · 驱动正常"),
+    ("dws 命令", "dws shim", "已就绪"),
+    ("抖店登录态", "抖店登录态", "已登录"),
+    ("光合登录文件", "光合登录文件", "存在"),
+    ("光合登录态", None, "待检查"),
+    ("mpau 上传器", "mpau", "已就绪"),
+    ("ffmpeg", "ffmpeg", "已就绪 · 视频压缩可用"),
+]
+
+
+class Rail(tk.Frame):
+    """左侧 212px 导航栏。"""
+
+    def __init__(self, master, on_click: Callable[[str], None], **kw):
+        super().__init__(master, bg=T.CARD, width=212, highlightthickness=0, bd=0, **kw)
+        self.pack_propagate(False)
+        self._on_click = on_click
+        self._active = "home"
+        self._badges: dict[int, tk.Label] = {}
+
+        brand = tk.Frame(self, bg=T.CARD)
+        brand.pack(fill="x", padx=6, pady=(18, 16))
+        logo = tk.Canvas(brand, width=38, height=38, bg=T.CARD, highlightthickness=0, bd=0)
+        logo.pack(side="left", padx=(6, 10))
+        self._logo(logo)
+        names = tk.Frame(brand, bg=T.CARD)
+        names.pack(side="left")
+        tk.Label(names, text="馋嘴狗", bg=T.CARD, fg=T.TEXT, font=T.f(15, "bold")
+                 ).pack(anchor="w")
+        tk.Label(names, text="一键分发工具", bg=T.CARD, fg=T.T4, font=T.f(11.5)
+                 ).pack(anchor="w", pady=(2, 0))
+
+        nav = tk.Frame(self, bg=T.CARD)
+        nav.pack(fill="x", padx=12)
+        self._nav: dict[str, tuple] = {}
+        for key, label, icon, badge in NAV:
+            self._nav_item(nav, key, label, icon, badge)
+
+        foot = tk.Frame(self, bg=T.CARD)
+        foot.pack(side="bottom", fill="x", padx=8, pady=(0, 12))
+        tk.Frame(foot, bg="#F2F3F8", height=1).pack(fill="x", pady=(0, 8))
+        tk.Label(foot, text="环境状态", bg=T.CARD, fg=T.T4, font=T.f(11)
+                 ).pack(anchor="w", padx=4, pady=(4, 5))
+        self.env_rows: dict[str, tk.Label] = {}
+        for k, txt in (("core", "钉钉 / 浏览器 / dws 就绪"),
+                       ("shop", "抖店已登录"), ("tmall", "光合登录态待检查")):
+            row = tk.Frame(foot, bg=T.CARD)
+            row.pack(fill="x", padx=4, pady=1)
+            dot = tk.Canvas(row, width=7, height=7, bg=T.CARD, highlightthickness=0, bd=0)
+            dot.pack(side="left", padx=(0, 6))
+            dot.create_oval(0, 0, 7, 7, fill=T.ORANGE if k == "tmall" else T.GREEN,
+                            outline="")
+            lbl = tk.Label(row, text=txt, bg=T.CARD, fg=T.T2, font=T.f(11.5))
+            lbl.pack(side="left")
+            self.env_rows[k] = lbl
+            row._dot = dot  # type: ignore[attr-defined]
+
+    def _logo(self, cv: tk.Canvas):
+        # CSS 是橙色渐变：Canvas 用逐行插值近似
+        import math
+        for i in range(38):
+            t = i / 37
+            c = T._mix("#FF9A4D", "#FF6A00", t)
+            cv.create_line(0, i, 38, i, fill=c)
+        cv.create_text(19, 19, text="馋", fill="#FFFFFF", font=T.f(16, "bold"))
+        # 圆角遮罩做不出来，四角补白以接近圆角观感
+        for xy in ((0, 0), (33, 0), (0, 33), (33, 33)):
+            cv.create_rectangle(xy[0], xy[1], xy[0] + 5, xy[1] + 5, fill=T.CARD, outline=T.CARD)
+
+    def _nav_item(self, parent, key, label, icon, badge):
+        row = tk.Canvas(parent, bg=T.CARD, highlightthickness=0, bd=0, height=44)
+        row.pack(fill="x", pady=(0, 3))
+        state = {"on": False}
+
+        def draw(_e=None):
+            row.delete("all")
+            w, h = row.winfo_width(), row.winfo_height()
+            if w < 10:
+                return
+            on = state["on"]
+            if on:
+                T.round_rect(row, 0, 0, w, h, 12, fill=T.PRIMARY, outline=T.PRIMARY)
+            T.round_rect(row, 10, (h - 26) / 2, 36, (h - 26) / 2 + 26, 9,
+                         fill="rgba" and ("#FFFFFF" if False else
+                                          ("#8B7BEE" if on else "#F2F3F8")),
+                         outline="")
+            row.create_text(23, h / 2, text=icon, fill="#FFFFFF" if on else "#6B7280",
+                            font=T.f(13, "bold"))
+            row.create_text(46, h / 2, text=label, anchor="w",
+                            fill="#FFFFFF" if on else T.T2,
+                            font=T.f(13, "bold" if on else ""))
+            if key in self._badges:
+                pass
+
+        row.bind("<Configure>", draw)
+        row.bind("<Button-1>", lambda e: self._on_click(key))
+        row.configure(cursor="hand2")
+        self._nav[key] = (row, draw, state)
+        if badge:
+            b = tk.Label(parent, text="待做", bg="#FFF1E4", fg="#C2610A",
+                         font=T.f(10, "bold"), padx=6, pady=0)
+            b.place(in_=row, relx=1.0, rely=0.5, anchor="e", x=-10)
+            self._badges[badge] = b
+        return row
+
+    def select(self, key: str) -> None:
+        self._active = key
+        for k, (row, draw, state) in self._nav.items():
+            state["on"] = (k == key)
+            draw()
+
+    def set_badge(self, step: int, done: bool, skip: bool) -> None:
+        b = self._badges.get(step)
+        if b is None:
+            return
+        if skip:
+            b.configure(text="已跳过", bg="#F2F3F8", fg=T.T3)
+        elif done:
+            b.configure(text="已完成", bg=T.GREEN_SOFT, fg="#12795A")
+        else:
+            b.configure(text="待做", bg="#FFF1E4", fg="#C2610A")
+
+    def set_env(self, key: str, text: str, ok: bool) -> None:
+        lbl = self.env_rows.get(key)
+        if lbl is None:
+            return
+        lbl.configure(text=text)
+        try:
+            row = lbl.master
+            dot = getattr(row, "_dot", None)
+            if dot is not None:
+                dot.delete("all")
+                dot.create_oval(0, 0, 7, 7, fill=T.GREEN if ok else T.ORANGE, outline="")
+        except Exception:
+            pass
+
+
+class StatusBar(tk.Frame):
+    """底部 30px：进度条 130×4 + 文案。"""
+
+    def __init__(self, master, **kw):
+        super().__init__(master, bg=T.CARD, height=30)
+        self.grid_propagate(False)
+        self.pack_propagate(False)
+        tk.Frame(self, bg=T.LINE, height=1).place(x=0, y=0, relwidth=1)
+        self.bar = tk.Canvas(self, bg=T.CARD, width=130, height=4, highlightthickness=0, bd=0)
+        self.bar.place(x=22, rely=0.5, anchor="w")
+        self.bar.create_rectangle(0, 0, 130, 4, fill="#EEF0F6", outline="")
+        self._fill = self.bar.create_rectangle(0, 0, 0, 4, fill=T.PRIMARY, outline="")
+        self.text = tk.Label(self, text="就绪", bg=T.CARD, fg=T.T4, font=T.f(11.5), anchor="w")
+        self.text.place(x=162, relwidth=1.0, width=-180, rely=0.5, anchor="w")
+
+    def set(self, text: str, pct: int | None = None):
+        self.text.configure(text=text, fg=T.GREEN if pct == 100 else T.T4)
+        w = int(130 * max(0, min(100, pct or 0)) / 100)
+        try:
+            self.bar.coords(self._fill, 0, 0, w, 4)
+        except Exception:
+            pass
+
+
+class EnvStep:
+    """第 1 步 · 确认环境。"""
+
+    def __init__(self, app: "App"):
+        self.app = app
+        self.card = T.Card(app.stage, pad=0, shadow=False)
+        head, act = T.panel_head(
+            self.card.body, "第 1 步", "确认环境",
+            "钉钉、浏览器、dws、抖店、光合登录态 —— 有一项没过，后面发布一定失败")
+        T.Btn(act, "重新自检", self.recheck).pack(side="left", padx=(0, 8))
+        # 新机器上最常见的两个卡点，直接放标题行，不用去卡片里找按钮
+        T.Btn(act, "登录抖店（扫码）", self.login_douyin).pack(side="left", padx=(0, 8))
+        self.btn_next = T.Btn(act, "环境没问题，下一步 →", self.next_step, kind="primary")
+        self.btn_next.pack(side="left")
+
+        body = tk.Frame(self.card.body, bg=T.CARD)
+        body.pack(fill="both", expand=True)
+        wrap = tk.Frame(body, bg=T.CARD)
+        wrap.pack(fill="x", padx=16, pady=(14, 10))
+        side = tk.Frame(wrap, bg=T.CARD, width=268)
+        side.pack(side="right", fill="y", padx=(12, 0))
+        side.pack_propagate(False)
+
+        self.list_box = tk.Frame(wrap, bg=T.CARD)
+        self.list_box.pack(side="left", fill="both", expand=True)
+        self.list_box.grid_columnconfigure(0, weight=1, uniform="e")
+        self.list_box.grid_columnconfigure(1, weight=1, uniform="e")
+        self.box = T.Card(side, fill=T.PRIMARY_SOFT, border=T.PRIMARY_LINE, radius=14,
+                          shadow=False)
+        self.box.pack(fill="x")
+        self.box_body = tk.Frame(self.box.body, bg=T.PRIMARY_SOFT)
+        self.box_body.pack(fill="x", padx=14, pady=14)
+        self.box_title = tk.Label(self.box_body, text="还有 1 项没过", bg=T.PRIMARY_SOFT,
+                                  fg=T.TEXT, font=T.f(13.5, "bold"), anchor="w")
+        self.box_title.pack(fill="x")
+        self.box_desc = tk.Label(self.box_body, text="", bg=T.PRIMARY_SOFT, fg=T.T2,
+                                 font=T.f(11.8), anchor="w", justify="left", wraplength=238)
+        self.box_desc.pack(fill="x", pady=(6, 0))
+
+        plat = T.Card(side, shadow=False, radius=12)
+        plat.pack(fill="x", pady=(10, 0))
+        pb = tk.Frame(plat.body, bg=T.CARD)
+        pb.pack(fill="x", padx=14, pady=12)
+        tk.Label(pb, text="今天发哪些平台", bg=T.CARD, fg=T.T4, font=T.f(11.5),
+                 anchor="w").pack(fill="x")
+        row = tk.Frame(pb, bg=T.CARD)
+        row.pack(fill="x", pady=(8, 8))
+        self.chip_tmall = T.Chip(row, "光合", kind="on", h=26, fs=11.5, dot=True,
+                                 command=lambda: self.app.toggle_plat("tmall"))
+        self.chip_tmall.pack(side="left")
+        self.chip_douyin = T.Chip(row, "抖音", kind="on", h=26, fs=11.5, dot=True,
+                                  command=lambda: self.app.toggle_plat("douyin"))
+        self.chip_douyin.pack(side="left", padx=(8, 0))
+        tk.Label(pb, text="不勾的平台，后面所有步骤都会跳过它（平台状态列也不会写）。",
+                 bg=T.CARD, fg=T.T4, font=T.f(11.8), anchor="w", justify="left",
+                 wraplength=232).pack(fill="x")
+
+        log_wrap = tk.Frame(body, bg=T.CARD)
+        log_wrap.pack(fill="both", expand=True, padx=16, pady=(0, 14))
+        tk.Label(log_wrap, text="自检明细", bg=T.CARD, fg=T.T4, font=T.f(11.5),
+                 anchor="w").pack(fill="x", pady=(0, 6))
+        self.log = T.LogBox(log_wrap, fs=11)
+        self.log.pack(fill="both", expand=True)
+
+        self._snap: dict | None = None
+        self._shop_ok = False
+        self._tmall_ok = False
+        self._tmall_detail = "待检查"
+        self._busy = False
+
+    # ---------- 渲染 ----------
+    def _items(self) -> list[tuple[str, bool, str, bool]]:
+        """(显示名, 是否通过, 说明, 是否必过)"""
+        snap = self._snap or {"items": []}
+        by = {name: (ok, detail) for name, ok, detail, must in snap.get("items", [])}
+        out = []
+        for label, key, fallback in ENV_NAMES:
+            if key is None:
+                out.append((label, self._tmall_ok, self._tmall_detail, True))
+                continue
+            ok, detail = by.get(key, (False, "未检查"))
+            out.append((label, ok, detail or fallback, True))
+        return out
+
+    def render(self) -> None:
+        for w in self.list_box.winfo_children():
+            w.destroy()
+        items = self._items()
+        for i, (name, ok, detail, _must) in enumerate(items):
+            r, c = divmod(i, 2)
+            self._env_item(self.list_box, name, ok, detail).grid(
+                row=r, column=c, sticky="nsew", padx=(0, 10) if c == 0 else (0, 0),
+                pady=(0, 9))
+
+        bad = sum(1 for _n, ok, _d, _m in items if not ok)
+        self.box_title.configure(text="8 项全部通过" if not bad else f"还有 {bad} 项没过")
+        if bad:
+            self.box.set_fill(T.PRIMARY_SOFT, T.PRIMARY_LINE)
+            self.box_body.configure(bg=T.PRIMARY_SOFT)
+            self.box_title.configure(bg=T.PRIMARY_SOFT)
+            names = [n for n, ok, _d, _m in items if not ok]
+            self.box_desc.configure(
+                bg=T.PRIMARY_SOFT,
+                text="、".join(names) + " 没过。按右侧按钮补一下；"
+                     "只发抖音的话可以先跳过。")
+        else:
+            self.box.set_fill(T.GREEN_SOFT, "#C9EEDF")
+            self.box_body.configure(bg=T.GREEN_SOFT)
+            self.box_title.configure(bg=T.GREEN_SOFT)
+            self.box_desc.configure(bg=T.GREEN_SOFT,
+                                    text="今天这一批可以发了。点右上角【环境没问题，下一步 →】往下走。")
+
+        self.log.delete("1.0", "end")
+        for name, ok, detail, _m in items:
+            self.log.insert("end", ("✔ " if ok else "✘ "), ("ok",) if ok else ("no",))
+            self.log.insert("end", f"{name}  " + ("ok" if ok else "失败")
+                            + (f"（{detail}）" if detail else "") + "\n")
+        self.log.insert("end", f"=== 自检结束 · {'1 项未通过' if bad == 1 else (str(bad) + ' 项未通过' if bad else '全部通过')} ===\n",
+                        ("dim",))
+        # 从第一行开始显示（超出高度时不要停在最后一行，否则第一行被截掉）
+        try:
+            self.log.text.see("1.0")
+        except Exception:
+            pass
+        snap = self._snap or {"items": []}
+        by = {name: ok for name, ok, _detail, _must in snap.get("items", [])}
+        if by:
+            core_ok = all(by.get(k, False) for k in ("钉钉登录", "浏览器", "dws shim"))
+            shop_ok = bool(by.get("抖店登录态", False))
+            self._shop_ok = shop_ok
+            self.app.rail.set_env("core",
+                                  "钉钉 / 浏览器 / dws 就绪" if core_ok else "基础环境有缺项",
+                                  core_ok)
+            self.app.rail.set_env("shop",
+                                  "抖店已登录" if shop_ok else "抖店未登录",
+                                  shop_ok)
+        self.app.rail.set_env("tmall", "光合已登录" if self._tmall_ok else "光合登录态待检查",
+                              self._tmall_ok)
+        self.app.refresh_chips()
+
+    def _env_item(self, parent, name: str, ok: bool, detail: str):
+        """单张检查卡：固定 58px（= Demo padding 12 + 内容 34），内容垂直居中。"""
+        bg = T.WARN_SOFT if not ok else "#FCFCFE"
+        card = tk.Frame(parent, bg=bg, height=58, highlightthickness=1,
+                        highlightbackground="#F5E1CC" if not ok else T.LINE, bd=0)
+        card.grid_propagate(False)
+        icon = tk.Canvas(card, width=22, height=22, bg=bg, highlightthickness=0, bd=0)
+        icon.place(x=13, rely=0.5, anchor="w")
+        icon.create_oval(0, 0, 22, 22, fill=T.GREEN if ok else T.ORANGE, outline="")
+        icon.create_text(11, 11, text="✓" if ok else "!", fill="#FFFFFF",
+                         font=T.f(11, "bold"))
+        txt = tk.Frame(card, bg=bg)
+        txt.place(x=45, rely=0.5, anchor="w")
+        tk.Label(txt, text=name, bg=bg, fg=T.TEXT, font=T.f(12.5, "bold"),
+                 anchor="w", pady=0).pack(anchor="w")
+        tk.Label(txt, text=detail, bg=bg, fg=T.T4, font=T.f(11),
+                 anchor="w", pady=0).pack(anchor="w", pady=(2, 0))
+        if not ok:
+            act = self._action_for(name)
+            if act:
+                label, fn = act
+                b = T.Btn(card, label, size="sm", bg=bg, command=fn)
+                b.place(relx=1.0, x=-13, rely=0.5, anchor="e")
+        return card
+
+    def _action_for(self, name: str):
+        """每一项没过时右侧给什么按钮、点了干什么。
+
+        新机器上最容易卡住的是「抖店未登录」和「浏览器缺失」：以前只有光合那行有按钮，
+        另外几行只能看不能用，同事就停在第 1 步不知道下一步点哪里。
+        """
+        table = {
+            "光合登录态": ("扫码登录", self.login_tmall),
+            "光合登录文件": ("扫码登录", self.login_tmall),
+            "抖店登录态": ("扫码登录", self.login_douyin),
+            "浏览器 Chromium": ("准备浏览器", self.install_browser),
+            "钉钉登录": ("怎么登录？", self.help_dingtalk),
+            "dws 命令": ("怎么登录？", self.help_dingtalk),
+            "mpau 上传器": ("怎么办？", self.help_mpau),
+            "ffmpeg": ("怎么办？", self.help_ffmpeg),
+        }
+        return table.get(name)
+
+    # ---- 失败必须看得见：只写日志等于没提示 ----
+    def _fail(self, title: str, err, what: str) -> None:
+        self.log.line(f"❌ {title}：{err}", "no")
+        m = T.Modal(self.app, 560, 300, title=title)
+        body = tk.Frame(m.body, bg=T.CARD)
+        body.pack(fill="both", expand=True, padx=18, pady=14)
+        tk.Label(body, text=str(err)[:400], bg=T.CARD, fg=T.RED, font=T.f(12),
+                 anchor="w", justify="left", wraplength=500).pack(fill="x")
+        tk.Frame(body, bg=T.WARN_SOFT).pack(fill="x", pady=(12, 0))
+        tk.Label(body, text=what, bg=T.WARN_SOFT, fg=T.WARN, font=T.f(12),
+                 anchor="w", justify="left", wraplength=500).pack(fill="x", padx=12, pady=10)
+        foot = tk.Frame(m.body, bg="#FCFCFE")
+        foot.pack(fill="x", side="bottom")
+        tk.Frame(foot, bg=T.LINE2, height=1).pack(fill="x")
+        inner = tk.Frame(foot, bg="#FCFCFE")
+        inner.pack(fill="x", padx=18, pady=12)
+        T.Btn(inner, "再试一次", lambda: (m.close(), self.recheck()),
+              kind="primary").pack(side="right")
+        T.Btn(inner, "知道了", m.close).pack(side="right", padx=(0, 8))
+        m.show()
+
+    def help_dingtalk(self) -> None:
+        self._tip("钉钉登录（dws）怎么来", [
+            "程序读写钉钉 AI 表格走 dws，登录态由**千问办公**提供。",
+            "1. 打开千问办公并登录你的钉钉账号；",
+            "2. 确认是当前这台电脑、当前这个钉钉组织；",
+            "3. 回到这里点【重新自检】。",
+            "如果只有「dws 命令」没过，请确认修复包的 bin\\dws.exe 在主程序旁的 bin 文件夹里。"])
+
+    def help_mpau(self) -> None:
+        self._tip("mpau 发布执行器缺失", [
+            "mpau 随安装包一起带，装在：<安装目录>\\multi-platform-auto-upload",
+            "自检说找不到，通常是安装第 1、2 步没跑完。",
+            "重新运行一次安装包；还不行就把 <安装目录>\\install_log.txt 发给开发的人。"])
+
+    def help_ffmpeg(self) -> None:
+        self._tip("ffmpeg 缺失的影响", [
+            "ffmpeg 只用于「大视频上传前压成 1080p」。",
+            "缺它时：小视频照常发；超过平台体积限制的大文件会上传失败。",
+            "补法：重新运行安装包，或把 bin\\ffmpeg.exe 放到安装目录的 bin 下。"])
+
+    # ---------- 动作 ----------
+    def recheck(self) -> None:
+        if self._busy:
+            return
+        self._busy = True
+        self.app.status("正在自检环境（钉钉 / 浏览器 / 登录态）…")
+        self.btn_next.set_text("自检中…")
+        self.btn_next.state(["disabled"])
+
+        def work():
+            try:
+                snap, err = env_check.snapshot(), None
+            except Exception as exc:  # noqa: BLE001
+                snap, err = None, exc
+
+            def apply_snap():
+                if err is not None:
+                    self._busy = False
+                    self.btn_next.set_text("环境没问题，下一步 →")
+                    self.btn_next.state(["!disabled"])
+                    self.app.status_done("自检失败")
+                    self.log.line(f"✘ 自检失败：{err}", "no")
+                    return
+                self._snap = snap
+                if ui.is_headless():
+                    self._busy = False
+                    self.btn_next.set_text("环境没问题，下一步 →")
+                    self.btn_next.state(["!disabled"])
+                    self.render()
+                    self.app.status_done("自检完成")
+                else:
+                    self._tmall_detail = "正在校验光合登录态…"
+                    self.render()
+                    self.app.status("正在校验光合登录态…")
+
+            self.app._ui(apply_snap)
+            if err is not None or ui.is_headless():
+                return
+
+            by = {name: ok for name, ok, _detail, _must in snap.get("items", [])}
+            if not by.get("mpau", False):
+                tmall_ok, tmall_detail = False, "mpau 无法启动，请查看「mpau 上传器」的报错"
+            elif not by.get("光合登录文件", False):
+                tmall_ok, tmall_detail = False, "缺少登录文件"
+            else:
+                try:
+                    r = env_check.check_tmall(retries=1)
+                    tmall_ok = bool(r.get("ok"))
+                    tmall_detail = ("已登录 · 校验通过" if tmall_ok
+                                    else (r.get("out") or "校验未通过，请重新扫码")[-120:])
+                except Exception as exc:  # noqa: BLE001
+                    tmall_ok, tmall_detail = False, f"校验异常：{exc}"[:60]
+
+            def apply_tmall():
+                self._busy = False
+                self._tmall_ok = tmall_ok
+                self._tmall_detail = tmall_detail
+                self.btn_next.set_text("环境没问题，下一步 →")
+                self.btn_next.state(["!disabled"])
+                self.render()
+                self.app.status_done("自检完成")
+
+            self.app._ui(apply_tmall)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def login_douyin(self) -> None:
+        self.app.status("正在打开抖店登录窗口（浏览器启动约 5~10 秒）…")
+        self.log.line("正在打开抖店登录窗口…", "dim")
+
+        def work():
+            try:
+                r = env_check.login_douyin(
+                    log=lambda m: self.app._ui(lambda msg=m: self.log.line(str(msg), "dim")))
+            except Exception as exc:  # noqa: BLE001
+                self.app._ui(lambda e=exc: self._fail(
+                    "抖店扫码登录失败", e,
+                    "先确认「浏览器 Chromium」一项已通过（没通过点它的【准备浏览器】）；"
+                    "仍不行就重新运行安装包。"))
+                return
+
+            def apply(r=r):
+                saved = (r or {}).get("saved") or []
+                if "douyin_shop" in saved:
+                    self.log.line("抖店登录态已保存", "ok")
+                    self.app.status_done("抖店登录成功")
+                    self.recheck()
+                else:
+                    reason = "等待扫码超时" if (r or {}).get("timeout") else "未检测到抖店登录完成"
+                    self.app.status_done(reason)
+                    self.log.line(reason + "，本次未保存抖店登录态", "no")
+                    self._tip("抖店登录没保存上", [
+                        reason + "，可以再点一次【登录抖店（扫码）】。",
+                        "请在弹出的抖店窗口扫码并进入后台，程序会自动保存登录态并关闭窗口。"])
+
+            self.app._ui(apply)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def install_browser(self) -> None:
+        self.app.status("正在准备浏览器运行时（Chromium）…")
+        self.log.line("正在准备浏览器运行时…", "dim")
+
+        def work():
+            try:
+                ok = env_check.install_browser(
+                    log=lambda m: self.app._ui(lambda msg=m: self.log.line(str(msg), "dim")))
+            except Exception as exc:  # noqa: BLE001
+                self.app._ui(lambda e=exc: self._fail("准备浏览器失败", e,
+                                                     "安装包已带 Chromium；若被删掉，"
+                                                     "重新运行安装包会恢复。"))
+                return
+            self.app._ui(lambda: (self.app.status_done("浏览器准备完成" if ok else "浏览器准备失败"),
+                                  self.recheck()))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def login_tmall(self) -> None:
+        self.app.status("正在打开光合登录窗口，请在浏览器里扫码…")
+        self._tmall_detail = "正在扫码登录…"
+        self.render()
+
+        def work():
+            ok, detail = False, ""
+            try:
+                r = env_check.login_tmall()
+                ok = bool(r.get("ok")) if isinstance(r, dict) else True
+                detail = "已登录 · 刚刚校验通过" if ok else str((r or {}).get("out", ""))[-120:]
+            except Exception as exc:  # noqa: BLE001
+                detail = f"{type(exc).__name__}: {exc}"
+
+            def apply():
+                self._tmall_ok = ok
+                self._tmall_detail = detail or ("已登录" if ok else "登录失败")
+                self.render()
+                self.app.status_done("光合登录成功" if ok else "光合登录失败")
+            self.app._ui(apply)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def next_step(self) -> None:
+        if self.app.plat.get("tmall") and not self._tmall_ok:
+            self._ask_tmall()
+            return
+        if self.app.plat.get("douyin") and not self._shop_ok:
+            self._ask_douyin()
+            return
+        self.app.after_env()
+
+    def _tip(self, title: str, lines: list[str]) -> None:
+        m = T.Modal(self.app, 560, 160 + 34 * len(lines), title=title)
+        body = tk.Frame(m.body, bg=T.CARD)
+        body.pack(fill="both", expand=True, padx=18, pady=14)
+        for ln in lines:
+            tk.Label(body, text=ln, bg=T.CARD, fg=T.T2, font=T.f(12.5), anchor="w",
+                     justify="left", wraplength=500).pack(fill="x", pady=4)
+        foot = tk.Frame(m.body, bg="#FCFCFE")
+        foot.pack(fill="x", side="bottom")
+        tk.Frame(foot, bg=T.LINE2, height=1).pack(fill="x")
+        inner = tk.Frame(foot, bg="#FCFCFE")
+        inner.pack(fill="x", padx=18, pady=12)
+        T.Btn(inner, "重新自检", lambda: (m.close(), self.recheck()),
+              kind="primary").pack(side="right")
+        T.Btn(inner, "知道了", m.close).pack(side="right", padx=(0, 8))
+        m.show()
+
+    def _ask_douyin(self) -> None:
+        m = T.Modal(self.app, 560, 300, title="抖店还没登录")
+        body = tk.Frame(m.body, bg=T.CARD)
+        body.pack(fill="both", expand=True, padx=18, pady=14)
+        for k, v, color in (("抖店登录态", "未登录", T.WARN),
+                            ("今天要发的平台", "光合 抖音", T.TEXT)):
+            row = tk.Frame(body, bg=T.CARD)
+            row.pack(fill="x", pady=7)
+            tk.Label(row, text=k, bg=T.CARD, fg=T.T3, font=T.f(12.5), anchor="w"
+                     ).pack(side="left")
+            tk.Label(row, text=v, bg=T.CARD, fg=color, font=T.f(12.5, "bold"),
+                     anchor="e").pack(side="right")
+            tk.Frame(body, bg="#F0F1F6", height=1).pack(fill="x")
+        note = tk.Frame(body, bg=T.WARN_SOFT)
+        note.pack(fill="x", pady=(12, 0))
+        tk.Label(note, text="不登录抖店，抖音这一路会失败（挂商品、取商品ID 都要用抖店后台）。\n"
+                            "想现在扫码就点【扫码登录】；今天只发光合就点【只发光合，继续】。",
+                 bg=T.WARN_SOFT, fg=T.WARN, font=T.f(12), justify="left", anchor="w",
+                 wraplength=500).pack(fill="x", padx=12, pady=10)
+        foot = tk.Frame(m.body, bg="#FCFCFE")
+        foot.pack(fill="x", side="bottom")
+        tk.Frame(foot, bg=T.LINE2, height=1).pack(fill="x")
+        inner = tk.Frame(foot, bg="#FCFCFE")
+        inner.pack(fill="x", padx=18, pady=12)
+        T.Btn(inner, "扫码登录", lambda: (m.close(), self.login_douyin()),
+              kind="primary").pack(side="left")
+        T.Btn(inner, "只发光合，继续",
+              lambda: (m.close(), self.app.after_env(tmall_only=True)),
+              kind="primary").pack(side="right")
+        T.Btn(inner, "取消", m.close).pack(side="right", padx=(0, 8))
+        m.show()
+
+    def _ask_tmall(self) -> None:
+        m = T.Modal(self.app, 560, 300, title="光合还没登录")
+        body = tk.Frame(m.body, bg=T.CARD)
+        body.pack(fill="both", expand=True, padx=18, pady=14)
+        for k, v, color in (("光合登录态", "已过期", T.WARN),
+                            ("今天要发的平台", "光合 抖音", T.TEXT)):
+            row = tk.Frame(body, bg=T.CARD)
+            row.pack(fill="x", pady=7)
+            tk.Label(row, text=k, bg=T.CARD, fg=T.T3, font=T.f(12.5), anchor="w"
+                     ).pack(side="left")
+            tk.Label(row, text=v, bg=T.CARD, fg=color, font=T.f(12.5, "bold"),
+                     anchor="e").pack(side="right")
+            tk.Frame(body, bg="#F0F1F6", height=1).pack(fill="x")
+        note = tk.Frame(body, bg=T.WARN_SOFT)
+        note.pack(fill="x", pady=(12, 0))
+        tk.Label(note, text="现在点发布，光合那一路会失败（报 cookie 过期），抖音那一路不受影响。\n"
+                            "想先扫个码就点【扫码登录】；只想发抖音就点【只发抖音，继续】。",
+                 bg=T.WARN_SOFT, fg=T.WARN, font=T.f(12), justify="left", anchor="w",
+                 wraplength=500).pack(fill="x", padx=12, pady=10)
+        foot = tk.Frame(m.body, bg="#FCFCFE")
+        foot.pack(fill="x", side="bottom")
+        tk.Frame(foot, bg=T.LINE2, height=1).pack(fill="x")
+        inner = tk.Frame(foot, bg="#FCFCFE")
+        inner.pack(fill="x", padx=18, pady=12)
+        T.Btn(inner, "扫码登录", lambda: (m.close(), self.login_tmall()),
+              kind="primary").pack(side="left")
+        T.Btn(inner, "只发抖音，继续", lambda: (m.close(), self.app.after_env(douyin_only=True)),
+              kind="primary").pack(side="right")
+        T.Btn(inner, "取消", m.close).pack(side="right", padx=(0, 8))
+        m.show()
 
 
 class App(tk.Tk):
+    W, H = 1280, 800
+
     def __init__(self) -> None:
         super().__init__()
-        self.title("一键分发工具 · 商品对照表 + 素材导入 + 发布")
-        self.geometry("1180x860")
-        self.minsize(980, 700)
+        self.title("馋嘴狗 · 一键分发工具")
+        self.geometry(f"{self.W}x{self.H}")
+        self.minsize(1120, 720)
+        self.configure(bg=T.BG)
+        T.apply_icon(self)
+        T.apply_ttk_style(self)
 
-        head = ttk.Label(self, text=(
-            "① 对照表自动更新 → ② 素材批量导入 → ③ 发布执行（点【发布选中的】即授权发布）"))
-        head.grid(row=0, column=0, sticky="w", padx=12, pady=(10, 4))
+        self._step = 1
+        self._done: dict[int, bool] = {}
+        self._skip: dict[int, bool] = {}
+        self.plat = {"tmall": True, "douyin": True}
+        self._uiq: "queue.Queue" = queue.Queue()
+        self._foot_busy = False
 
-        nb = ttk.Notebook(self)
-        nb.grid(row=1, column=0, sticky="nsew", padx=8, pady=4)
-        self.grid_rowconfigure(1, weight=1)
-        self.grid_columnconfigure(0, weight=1)
+        self.rail = Rail(self, self._nav_click)
+        self.rail.place(x=0, y=0, width=212, relheight=1)
 
-        self.tab_map = UpdaterPanel(nb)
-        nb.add(self.tab_map, text="① 对照表自动更新")
-        self.tab_import = ImporterPanel(nb)
-        nb.add(self.tab_import, text="② 素材批量导入")
-        self.tab_publish = PublishPanel(nb)
-        nb.add(self.tab_publish, text="③ 发布执行")
+        self.main = tk.Frame(self, bg=T.BG)
+        self.main.place(x=212, y=0, relwidth=1.0, width=-212, relheight=1)
+        self.foot = StatusBar(self.main)
+        self.foot.pack(side="bottom", fill="x")
+        self.foot.pack_propagate(False)
 
-        foot = ttk.Label(self, text=(
-            "商品ID 只认「商品对应表」，查不到就拒绝发布并在表里标【请更新商品对照表】；"
-            "视频路径、商品ID、主图、标题/正文/话题均可自动填入；发布在③页签里点按钮执行"))
-        foot.grid(row=2, column=0, sticky="w", padx=12, pady=(4, 10))
+        content = tk.Frame(self.main, bg=T.BG)
+        content.pack(fill="both", expand=True, padx=22, pady=(14, 0))
+        self.content = content
+        content.grid_columnconfigure(0, weight=1)
+        content.grid_rowconfigure(2, weight=1)
+
+        # 页头：用 Canvas 画标题（Label 的行高会比 CSS 高 8~16px，会把下面的步骤条顶下去）
+        head = tk.Frame(content, bg=T.BG, height=49)
+        head.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        head.grid_propagate(False)
+        head.pack_propagate(False)
+        title_cv = tk.Canvas(head, bg=T.BG, highlightthickness=0, bd=0)
+        title_cv.pack(side="left", fill="both", expand=True)
+        title_cv.create_text(0, 1, text="今天要发布什么？", anchor="nw", fill=T.TEXT,
+                             font=T.f(22, "bold"))
+        title_cv.create_text(0, 31, text="第一次用先在 ② 更新一次商品对照表；之后按下面 7 步走，每一步做完就往下走。",
+                             anchor="nw", fill=T.T3, font=T.f(12.5))
+        self.head_right = tk.Frame(head, bg=T.BG)
+        self.head_right.pack(side="right", anchor="n")
+        self.chip_env = T.Chip(self.head_right, "环境待确认", kind="bad", dot=True)
+        self.chip_env.pack(side="left")
+        self.chip_tmall = T.Chip(self.head_right, "光合待登录", kind="bad", dot=True)
+        self.chip_tmall.pack(side="left", padx=(8, 0))
+
+        bar_card = T.Card(content, height=T.STEP_H, shadow=True, radius=16)
+        bar_card.grid(row=1, column=0, sticky="ew", pady=(0, 12))
+        bar_card.grid_propagate(False)
+        bar_card.pack_propagate(False)
+        self.bar = T.StepBar(bar_card.body, command=self.goto)
+        self.bar.pack(fill="both", expand=True, padx=T.STEP_PAD_X, pady=T.STEP_PAD_Y)
+
+        self.stage = tk.Frame(content, bg=T.BG)
+        self.stage.grid(row=2, column=0, sticky="nsew")
+
+        # 七步卡片（下面永远只显示一张）
+        self.env_step = EnvStep(self)
+        self.tab_map = MapStep(self)
+        self.tab_import = ImportStep(self)
+        self.sched_step = SchedStep(self)
+        self.review_step = ReviewStep(self)
+        self.tab_publish = PublishPanel(self)
+        self.steps = {1: self.env_step.card, 2: self.tab_map.card,
+                      3: self.tab_import.card, 4: self.sched_step.card,
+                      5: self.review_step.card, 6: self.tab_publish.card6,
+                      7: self.tab_publish.card7}
+
+        self.after(60, self._pump_ui)
+        self.show(1)
+        self.after(300, self.env_step.recheck)
+
+    # ---------- 步骤切换 ----------
+    def show(self, n: int) -> None:
+        if n >= 5 and self.sched_step.writing:
+            self.toast("正在写入本批排期，核对完成后即可检查或发布")
+            return
+        self._step = n
+        for k, w in self.steps.items():
+            if k == n:
+                w.place(x=0, y=0, relwidth=1, relheight=1)
+            else:
+                w.place_forget()
+        self.bar.update_state(n, self._done, self._skip)
+        self.rail.select(NAV_OF_STEP[n])
+        for s in (2, 3, 5):
+            self.rail.set_badge(s, bool(self._done.get(s)), bool(self._skip.get(s)))
+        self.foot.set(f"第 {n} / 7 步 · {STEPS[n - 1]}", round((n - 1) / 7 * 100))
+        panel = {6: self.tab_publish, 7: self.tab_publish}.get(n)
+        if panel is not None:
+            panel.on_show(n)
+        if n == 5:
+            self.review_step.on_show()
+        if n == 3:
+            self.tab_import.on_show()
+
+    def goto(self, n: int) -> None:
+        self.show(n)
+
+    def mark_done(self, n: int) -> None:
+        self._done[n] = True
+        self._skip.pop(n, None)
+        self.show(self._step if self._step == n else n)
+
+    def after_step(self, n: int, go: int | None = None) -> None:
+        self._done[n] = True
+        self.show(go if go is not None else min(7, n + 1))
+
+    def mark_skip(self, n: int) -> None:
+        self._skip[n] = True
+        self.show(min(7, n + 1))
+
+    def after_env(self, douyin_only: bool = False, tmall_only: bool = False) -> None:
+        if douyin_only:
+            self.plat["tmall"] = False
+        if tmall_only:
+            self.plat["douyin"] = False
+        self._done[1] = True
+        env_check.mark_confirmed()
+        self.refresh_chips()
+        self.toast("环境已确认，进入第 2 步")
+        self.show(2)
+
+    def toggle_plat(self, key: str) -> None:
+        self.plat[key] = not self.plat.get(key, True)
+        self.refresh_chips()
+
+    def refresh_chips(self) -> None:
+        try:
+            ok = bool(getattr(self.env_step, "_tmall_ok", False))
+            txt = "光合已登录" if ok else "光合待登录"
+            if not self.plat.get("tmall"):
+                txt += "（不发）"
+            self.chip_tmall.set(txt, "ok" if ok else "bad")
+        except Exception:
+            pass
+        try:
+            self.chip_env.set("环境已确认" if self._done.get(1) else "环境待确认",
+                              "ok" if self._done.get(1) else "bad")
+        except Exception:
+            pass
+        try:
+            st = self.env_step
+            for w, key in ((st.chip_tmall, "tmall"), (st.chip_douyin, "douyin")):
+                w.set("光合" if key == "tmall" else "抖音",
+                      "on" if self.plat.get(key) else "plain")
+        except Exception:
+            pass
+        try:
+            self.tab_publish.sync_bulk()
+        except Exception:
+            pass
+
+    def _nav_click(self, key: str) -> None:
+        self.goto({"home": 1, "map": 2, "import": 3, "review": 5, "publish": 6}[key])
+
+    # 兼容旧代码（importer 写完表要跳 ③）
+    def _switch(self, key: str) -> None:
+        self._nav_click(key)
+
+    # ---------- 底部状态条 ----------
+    def status(self, text: str, pct: int | None = None) -> None:
+        def apply():
+            self._foot_busy = True
+            self.foot.set(text, pct if pct is not None else 0)
+        self._ui(apply)
+
+    def status_done(self, text: str = "完成", *, hold: int = 2500) -> None:
+        def apply():
+            self.foot.set(text, 100)
+            self._foot_busy = False
+            self.after(hold, self.status_idle)
+        self._ui(apply)
+
+    def status_idle(self) -> None:
+        if getattr(self, "_foot_busy", False):
+            return
+        try:
+            self.foot.set(f"第 {self._step} / 7 步 · {STEPS[self._step - 1]}",
+                          round((self._step - 1) / 7 * 100))
+        except Exception:
+            pass
+
+    def _ui(self, fn) -> None:
+        if threading.current_thread() is threading.main_thread():
+            try:
+                fn()
+            except Exception:
+                pass
+        else:
+            self._uiq.put(fn)
+
+    def _pump_ui(self) -> None:
+        try:
+            while True:
+                fn = self._uiq.get_nowait()
+                try:
+                    fn()
+                except Exception:
+                    pass
+        except queue.Empty:
+            pass
+        self.after(60, self._pump_ui)
+
+    # ---------- toast ----------
+    def toast(self, msg: str) -> None:
+        try:
+            lbl = tk.Label(self, text=msg, bg=T.TEXT, fg="#FFFFFF", font=T.f(12.5),
+                           padx=14, pady=9)
+            lbl.place(relx=1.0, rely=1.0, x=-18, y=-46, anchor="se")
+            lbl.lift()
+            self.after(2300, lbl.destroy)
+        except Exception:
+            pass
 
 
-
-if __name__ == "__main__":
+def main() -> None:  # pragma: no cover - 手工启动用
     App().mainloop()

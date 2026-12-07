@@ -32,10 +32,54 @@ def _norm(kh: str) -> str:
     return "".join((kh or "").split()).upper()
 
 
+_sales_cache: dict[str, int] | None = None
+
+
+def sales_index(refresh: bool = False) -> dict[str, int]:
+    """抖店目录里的「总销量」：{商品ID: sell_num}。
+
+    数据来自 ① 页『刷新抖店目录』抓下来的 data/shop_catalog_api.csv。
+    同一款号挂在多个商品上时，用它挑销量最高的那个（光合ID取同一行的）。
+    """
+    global _sales_cache
+    if _sales_cache is not None and not refresh:
+        return _sales_cache
+    out: dict[str, int] = {}
+    try:
+        import csv
+        cands = [work_dir() / "shop_catalog_api.csv",
+                 work_dir() / "data" / "shop_catalog_api.csv"]
+        p = next((c for c in cands if c.is_file()), None)
+        if p is not None:
+            with p.open(encoding="utf-8-sig") as fp:
+                for r in csv.DictReader(fp):
+                    gid = (r.get("product_id") or "").strip()
+                    if not gid:
+                        continue
+                    try:
+                        out[gid] = int(float(r.get("sell_num") or 0))
+                    except ValueError:
+                        out[gid] = 0
+    except Exception:
+        out = {}
+    _sales_cache = out
+    return out
+
+
+def _row_sales(item: dict) -> int:
+    """一行的销量：优先按它自己的抖音商品ID查，查不到再用光合ID。"""
+    idx = sales_index()
+    for key in ("抖音商品ID", "光合商品ID"):
+        gid = (item.get(key) or "").strip()
+        if gid and gid in idx:
+            return idx[gid]
+    return -1
+
+
 def _fetch_from_table() -> dict:
     rows = dws.read_table_rows(MAP_TABLE_ID, page_size=100)
     entries: dict[str, dict] = {}
-    conflicts: dict[str, list] = {}
+    dups: dict[str, list] = {}
     for row in rows:
         cells = row.get("cells") or {}
         kh = dws.cell_to_text(cells.get(MAP_FIELD["款号"])).strip()
@@ -51,13 +95,26 @@ def _fetch_from_table() -> dict:
             "多ID区分依据": dws.cell_to_text(cells.get(MAP_FIELD["多ID区分依据"])).strip(),
         }
         if key in entries:
-            conflicts.setdefault(key, [entries[key]]).append(item)
+            dups.setdefault(key, [entries[key]]).append(item)
         else:
             entries[key] = item
-    for key in conflicts:
-        entries.pop(key, None)
-    return {"entries": entries, "conflicts": conflicts, "count": len(rows),
-            "fetched_at": time.time()}
+    # 同款号多条：默认取「总销量最高」的那条（有销量数据时），
+    # 全都没有销量数据才退回原来的「有歧义，拒绝发布」。
+    picked: dict[str, dict] = {}
+    for key, group in dups.items():
+        scored = [(_row_sales(it), it) for it in group + [entries[key]]]
+        best_sell, best = max(scored, key=lambda t: t[0])
+        if best_sell < 0:
+            entries.pop(key, None)          # 没有销量可比 → 保持拒绝
+        else:
+            best = dict(best)
+            best["销量"] = best_sell
+            best["多ID数"] = len(group) + 1
+            picked[key] = best
+    entries.update(picked)
+    return {"entries": entries, "dups": dups, "conflicts":
+            {k: g for k, g in dups.items() if k not in picked},
+            "count": len(rows), "fetched_at": time.time()}
 
 
 def _read_cache() -> dict | None:
@@ -116,30 +173,66 @@ def lookup(kh: str) -> dict:
                       f"抖音ID={entry.get('抖音商品ID') or '-'}（{entry.get('多ID区分依据') or '唯一命中'}）"}
 
 
+def candidates(kh: str) -> list[dict]:
+    """这个款号在表里的所有行（同款多ID时不止一条）。"""
+    data = load_map()
+    key = _norm(kh)
+    dups = (data.get("dups") or {}).get(key) or []
+    if dups:
+        return list(dups)
+    entry = (data.get("entries") or {}).get(key)
+    return [entry] if entry else []
+
+
+def _best_for(rows: list[dict], platform: str) -> dict:
+    """同款多行时按销量挑：先看该平台ID自己的销量，查不到用这一行的销量。"""
+    if len(rows) <= 1:
+        return rows[0]
+    field = "光合商品ID" if platform == "tmall" else "抖音商品ID"
+    idx = sales_index()
+
+    def score(it: dict) -> tuple[int, int]:
+        gid = (it.get(field) or "").strip()
+        own = idx.get(gid, -1)
+        return (own, _row_sales(it))
+
+    return max(rows, key=score)
+
+
 def goods_id_for(kh: str, platform: str) -> dict:
-    """取某个平台要用的商品ID（只认对应表）。"""
-    hit = lookup(kh)
-    if not hit["ok"]:
-        return hit
-    entry = hit["entry"]
-    if platform == "tmall":
-        key, label = "光合商品ID", "光合商品ID"
-    elif platform == "douyin":
-        key, label = "抖音商品ID", "抖音商品ID"
-    else:
-        return {"ok": True, "entry": entry, "id": "", "reason": "该平台不挂商品"}
+    """取某个平台要用的商品ID（只认对应表；同款多ID默认取总销量最高的那个）。"""
+    rows = candidates(kh)
+    if not rows:
+        n = len((load_map().get("entries") or {}))
+        return {"ok": False, "entry": {}, "id": "",
+                "reason": f"款号 {kh} 不在商品对应表里（表里现有 {n} 个款号），拒绝发布；"
+                          f"请先在「商品对应表」补上这个款号的淘宝ID与抖音ID"}
+    if platform not in ("tmall", "douyin"):
+        return {"ok": True, "entry": rows[0], "id": "", "reason": "该平台不挂商品"}
+
+    key = "光合商品ID" if platform == "tmall" else "抖音商品ID"
+    label = "光合商品ID" if platform == "tmall" else "抖音商品ID"
+    entry = _best_for(rows, platform)
     gid = (entry.get(key) or "").strip()
     if not gid:
         return {"ok": False, "entry": entry, "id": "",
                 "reason": f"商品对应表里款号 {kh} 没有{label}，拒绝发布；"
                           f"请先在「商品对应表」补上这个平台的商品ID"}
-    return {"ok": True, "entry": entry, "id": gid, "reason": f"款号 {kh} → {label}={gid}"}
+    why = f"款号 {kh} → {label}={gid}"
+    if len(rows) > 1:
+        sell = _row_sales(entry)
+        why += (f"（同款 {len(rows)} 个商品ID，按总销量选"
+                + (f"，销量 {sell}" if sell >= 0 else "，但没抓到销量，按表里第一条") + "）")
+    return {"ok": True, "entry": entry, "id": gid, "reason": why}
 
 
 def stats() -> str:
     data = load_map()
+    picked = len(data.get("dups") or {}) - len(data.get("conflicts") or {})
     return (f"对应表款号 {len(data.get('entries') or {})} 个"
-            + (f"，冲突款号 {len(data.get('conflicts') or {})} 个" if data.get("conflicts") else ""))
+            + (f"，同款多ID 按销量自动选 {picked} 个" if picked > 0 else "")
+            + (f"，无销量数据无法判定 {len(data.get('conflicts') or {})} 个"
+               if data.get("conflicts") else ""))
 
 
 def read_rows_raw() -> list[dict]:

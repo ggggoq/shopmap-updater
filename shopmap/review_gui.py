@@ -1,0 +1,396 @@
+# -*- coding: utf-8 -*-
+"""第 5 步 · 检查内容标题 & 正文（图片列 124×165 + 可改的标题/正文 + 高清大图）。"""
+from __future__ import annotations
+
+import os
+import threading
+import tkinter as tk
+
+from . import batchlog
+from . import content_review
+from . import diag
+from . import theme as T
+from . import thumbs
+from . import ui_mode as ui
+
+
+class ReviewStep:
+    COLS = [("图片", 124), ("排序 / 款号 / 定时", 138), ("标题（可改）", 0)]
+
+    def __init__(self, app) -> None:
+        self.app = app
+        self._rows: list[dict] = []
+        self._widgets: list[dict] = []
+        self._refs: list[tk.PhotoImage] = []
+        self._loading = False
+        self._loaded_once = False
+
+        self.card = T.Card(app.stage, pad=0, shadow=False)
+        head, act = T.panel_head(
+            self.card.body, "第 5 步", "检查内容标题 & 正文",
+            "这里就是会发出去的原话。改完点【保存修改】写回钉钉表格（只写改过的行）")
+        T.Btn(act, "重新读取", self.reload, kind="ghost").pack(side="left", padx=(0, 8))
+        self.count_chip = T.Chip(act, "未改动", kind="plain")
+        self.count_chip.pack(side="left", padx=(0, 8))
+        self.btn_save = T.Btn(act, "保存修改 →", self.save, kind="primary")
+        self.btn_save.pack(side="left")
+
+        bar = tk.Frame(self.card.body, bg="#FCFCFE", height=42)
+        bar.pack(fill="x")
+        bar.pack_propagate(False)
+        tk.Label(bar, text="标题 & 正文", bg="#FCFCFE", fg=T.TEXT, font=T.f(12.5, "bold")
+                 ).pack(side="left", padx=(14, 0))
+        self.rows_chip = tk.Label(bar, text="0 行 · 只显示有文案的行", bg="#FCFCFE",
+                                  fg=T.T4, font=T.f(11.5))
+        self.rows_chip.pack(side="left", padx=(10, 0))
+        tk.Label(bar, text="标题建议 ≤30 字 · 正文（含话题）≤1000 字 · 点图片看高清大图",
+                 bg="#FCFCFE", fg=T.T4, font=T.f(11.5)).pack(side="right", padx=(0, 14))
+        tk.Frame(self.card.body, bg=T.LINE2, height=1).pack(fill="x")
+
+        self.head = T.ListHead(self.card.body, [(t, w) for t, w in self.COLS], h=30,
+                               padx=16, gap=14)
+        self.head.pack(fill="x", padx=(14, 23), pady=(4, 0))
+        self.rows = T.VScroll(self.card.body, bg=T.CARD)
+        self.rows.pack(fill="both", expand=True, padx=14, pady=(6, 14))
+        self._empty("正在读取主表…")
+
+        # 兼容：日志（界面不显示）
+        self.log = T.LogBox(self.card.body, h=40)
+
+    # ---------- 过滤 ----------
+    def _filter(self, rows: list[dict]) -> tuple[list[dict], int]:
+        """只留「本批刚写入 + 还没发布过」的行。
+
+        批次记录来自上一次【写入表格】（batchlog）；没有记录时退回
+        「有定时且没作品id」，总之不把历史已发布的行摆上来。
+        """
+        ids = batchlog.ids()
+        self._batch_mode = bool(ids)
+        fresh = set(ids)
+        out = []
+        dropped_pub = 0
+        for it in rows:
+            if (it.get("作品id") or "").strip() or (it.get("抖音作品id") or "").strip():
+                dropped_pub += 1
+                continue
+            if self._batch_mode:
+                if it.get("recordId") not in fresh:
+                    continue
+            elif not (it.get("定时") or "").strip():
+                continue
+            out.append(it)
+        return out, dropped_pub
+
+    # ---------- 空态 ----------
+    def _empty(self, text: str) -> None:
+        for w in self.rows.inner.winfo_children():
+            w.destroy()
+        tk.Label(self.rows.inner, text=text, bg=T.CARD, fg=T.T4, font=T.f(12.5)
+                 ).pack(pady=40)
+
+    def on_show(self) -> None:
+        if not self._loaded_once:
+            self.reload()
+
+    # ---------- 数据 ----------
+    def reload(self) -> None:
+        if self._loading:
+            return
+        self._loading = True
+        for w in self._widgets:
+            w["frame"].destroy()
+        self._widgets.clear()
+        self._empty("正在读取主表标题/正文…")
+        self.count_chip.set("读取中…", "plain")
+        self.app.status("读取主表标题/正文…")
+
+        def work():
+            try:
+                rows, err = content_review.load(), None
+            except Exception as exc:  # noqa: BLE001
+                rows, err = None, exc
+            self.app._ui(lambda: self._render_loaded(rows, err))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _render_loaded(self, rows, err) -> None:
+        self._loading = False
+        if err is not None:
+            self.app.status_done("读表失败")
+            self._empty(f"读表失败：{err}")
+            self.count_chip.set("读表失败", "bad")
+            return
+        self._rows, self._skipped = self._filter(rows or [])
+        self._loaded_once = True
+        for w in self.rows.inner.winfo_children():
+            w.destroy()
+        self._widgets.clear()
+        if not self._rows:
+            if self._skipped:
+                self._empty(f"本批 {self._skipped} 行都已经发布过了，没有要检查的内容。\n"
+                            "回第 3 步重新扫描、写入一批。")
+            else:
+                self._empty("主表里没有本批待检查的行（先在第 3、4 步扫描并写入表格）。")
+            self.rows_chip.configure(text="0 行 · 只显示有文案的行")
+            self.app.status_done("没有待检查的行")
+            return
+        for it in self._rows:
+            self._add_row(it)
+        note = "只显示刚写入的行" if self._batch_mode else "只显示未发布的行"
+        extra = f"（已发布 {self._skipped} 行不显示）" if self._skipped else ""
+        self.rows_chip.configure(text=f"{len(self._rows)} 行 · {note}{extra}")
+        self.rows.reset()
+        self.count_chip.set("未改动", "plain")
+        self.app.status_done(f"读到 {len(self._rows)} 行")
+        self._prefetch()
+
+    def _prefetch(self) -> None:
+        kuanhaos = [r.get("款号", "") for r in self._rows if r.get("款号")]
+        if not kuanhaos:
+            return
+
+        def work():
+            try:
+                m = thumbs.prepare_cover(kuanhaos, 124, 165)
+            except Exception:
+                return
+            self.app._ui(lambda: self._apply_images(m))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _apply_images(self, mapping: dict) -> None:
+        for rec in self._widgets:
+            kh = (rec["item"].get("款号") or "").strip().upper()
+            path = mapping.get(kh)
+            cell = rec.get("img")
+            if not path or cell is None:
+                continue
+            try:
+                img = tk.PhotoImage(file=str(path))
+                self._refs.append(img)
+                cell.delete("all")
+                cell.create_image(0, 0, image=img, anchor="nw")
+                cell.create_rectangle(4, 6, 40, 22, fill="#11131C", outline="")
+                cell.create_text(8, 14, text="1/1", fill="#FFFFFF", font=T.f(10), anchor="w")
+                cell.create_rectangle(56, 143, 118, 159, fill="#11131C", outline="")
+                cell.create_text(87, 151, text="🔍 高清大图", fill="#FFFFFF", font=T.f(10))
+            except Exception:
+                continue
+
+    # ---------- 行 ----------
+    def _add_row(self, it: dict) -> None:
+        frame = tk.Frame(self.rows.inner, bg=T.CARD)
+        frame.pack(fill="x")
+        # 左：图片
+        img = tk.Canvas(frame, width=124, height=165, bg="#F2F3F8", highlightthickness=0,
+                        bd=0, cursor="hand2")
+        img.pack(side="left", padx=(16, 0), pady=12)
+        img.create_text(62, 82, text="加载中", fill="#B9BDC9", font=T.f(11), tags=("ph",))
+        img.create_text(8, 14, text="1/1", fill="#FFFFFF", font=T.f(10), anchor="w",
+                        tags=("idx",))
+        img.create_rectangle(4, 6, 32, 22, fill="#11131C", outline="", tags=("idxbg",))
+        img.tag_raise("idx")
+        img.create_rectangle(56, 143, 118, 159, fill="#11131C", outline="", tags=("zbg",))
+        img.create_text(87, 151, text="🔍 高清大图", fill="#FFFFFF", font=T.f(10),
+                        tags=("zoom",))
+
+        # 中：排序 / 款号 / 定时
+        mid = tk.Frame(frame, bg=T.CARD, width=138, height=120)
+        mid.pack(side="left", padx=(14, 0), pady=12, anchor="n")
+        mid.pack_propagate(False)
+        tk.Label(mid, text=f"#{it.get('排序') or '-'}  {it.get('款号') or '-'}", bg=T.CARD,
+                 fg=T.TEXT, font=T.f(12.5, "bold"), anchor="w").pack(fill="x")
+        tk.Label(mid, text=it.get("定时") or "未排期", bg=T.CARD, fg=T.T4,
+                 font=T.f(11.5), anchor="w").pack(fill="x", pady=(3, 0))
+        tk.Label(mid, text="标题 / 正文 / 话题", bg=T.CARD, fg=T.T3, font=T.f(11),
+                 anchor="w").pack(fill="x", pady=(6, 0))
+
+        # 右：标题 + 正文 + 计数 + 话题
+        right = tk.Frame(frame, bg=T.CARD)
+        right.pack(side="left", fill="both", expand=True, padx=(14, 16), pady=12)
+        title_var = tk.StringVar(value=it.get("标题", ""))
+        ent = tk.Entry(right, textvariable=title_var, relief="flat", bg=T.CARD,
+                       fg=T.TEXT, font=T.f(12.5), highlightthickness=1,
+                       highlightbackground=T.LINE, highlightcolor=T.PRIMARY_LINE,
+                       insertbackground=T.TEXT)
+        ent.pack(fill="x", ipady=6)
+        body = tk.Text(right, height=3, wrap="word", relief="flat", bg=T.CARD, fg=T.TEXT,
+                       font=T.f(12.5), highlightthickness=1, highlightbackground=T.LINE,
+                       highlightcolor=T.PRIMARY_LINE, insertbackground=T.TEXT,
+                       padx=9, pady=7)
+        body.insert("1.0", it.get("正文", ""))
+        body.pack(fill="x", pady=(6, 0))
+
+        meta = tk.Frame(right, bg=T.CARD)
+        meta.pack(fill="x", pady=(6, 0))
+        cnt = tk.Label(meta, text="", bg=T.CARD, fg=T.T4, font=T.f(11.8))
+        cnt.pack(side="left")
+        tag = tk.Label(meta, text=f"话题：{it.get('话题', '')}" if it.get("话题") else "话题：—",
+                       bg=T.LINE2, fg="#2E3240", font=T.f(13), padx=9, pady=2)
+        tag.pack(side="left", padx=(12, 0))
+
+        rec = {"frame": frame, "item": it, "title_var": title_var, "body": body,
+               "cnt": cnt, "img": img}
+        self._widgets.append(rec)
+        img.bind("<Button-1>", lambda e, r=rec: self._lightbox(self._widgets.index(r)))
+
+        def refresh(_e=None, r=rec):
+            t = r["title_var"].get()
+            b = r["body"].get("1.0", "end-1c")
+            over = len(t) > content_review.TMALL_TITLE_MAX or len(b) > content_review.TMALL_DESC_MAX
+            r["cnt"].configure(text=f"标题 {len(t)} 字 · 正文 {len(b)} 字"
+                                    + ("  （超过 30 字）" if len(t) > 30 else ""),
+                               fg=T.RED if over else T.T4)
+            self.count_chip.set("有改动，未保存", "warn")
+            self.btn_save.set_text("保存修改 →")
+            self.btn_save.set_command(self.save)
+
+        title_var.trace_add("write", lambda *_: refresh())
+        body.bind("<KeyRelease>", refresh)
+        refresh()
+        # 首屏不要把状态改成「有改动」
+        self.count_chip.set("未改动", "plain")
+        tk.Frame(self.rows.inner, bg=T.LINE2, height=1).pack(fill="x")
+
+    # ---------- 保存 ----------
+    def _changed(self) -> list[dict]:
+        out = []
+        for r in self._widgets:
+            it = r["item"]
+            t = r["title_var"].get().strip()
+            b = r["body"].get("1.0", "end-1c").strip()
+            if t != (it.get("标题") or "") or b != (it.get("正文") or ""):
+                out.append({"recordId": it["recordId"], "标题": t, "正文": b,
+                            "_kw": it.get("款号")})
+        return out
+
+    def save(self) -> None:
+        if not self.btn_save._enabled:
+            return
+        items = self._changed()
+        if not items:
+            # 没改动也放行：按钮直接变「下一步」，不拦着用户往下走
+            self.count_chip.set("没有改动", "green")
+            self.btn_save.set_text("下一步 →")
+            self.btn_save.set_command(lambda: self.app.after_step(5, 6))
+            self.app.toast("文案没有改动，直接下一步")
+            return
+        empty = [i for i in items if not i["标题"]]
+        if empty:
+            ui.warn(self, "标题空了", "这些行的标题被清空了，标题不能为空：\n"
+                    + "、".join(i["_kw"] or i["recordId"] for i in empty[:6]))
+            return
+        self.btn_save.state(["disabled"])
+        self.count_chip.set(f"正在写回 {len(items)} 行…", "plain")
+        self.app.status(f"写回 {len(items)} 行到钉钉表格…")
+
+        def work():
+            try:
+                res, err = content_review.save(items), None
+            except Exception as exc:  # noqa: BLE001
+                res, err = None, exc
+            self.app._ui(lambda: self._after_save(res, err, items))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _after_save(self, res, err, items) -> None:
+        self.btn_save.state(["!disabled"])
+        if err is not None:
+            self.app.status_done("写回失败")
+            self.count_chip.set("写回失败", "bad")
+            ui.error(self, "写回失败", diag.body(err, "写回失败"))
+            return
+        by_rid = {i["recordId"]: i for i in items}
+        for r in self._widgets:
+            it = r["item"]
+            new = by_rid.get(it["recordId"])
+            if new:
+                it["标题"], it["正文"] = new["标题"], new["正文"]
+        self.count_chip.set("已保存", "green")
+        self.btn_save.set_text("下一步 →")
+        self.btn_save.set_command(lambda: self.app.after_step(5, 6))
+        self.app.status_done(f"已写入 {res.get('written', 0)} 行")
+
+    # ---------- 高清大图 ----------
+    def _lightbox(self, i: int) -> None:
+        if not self._widgets:
+            return
+        i = max(0, min(i, len(self._widgets) - 1))
+        it = self._widgets[i]["item"]
+        LightBox(self.app, self, i, it)
+
+
+class LightBox(tk.Toplevel):
+    """黑底高清大图：640×853，可上一张 / 下一张。"""
+
+    def __init__(self, app, step: ReviewStep, idx: int, it: dict):
+        super().__init__(app)
+        self.app, self.step, self.idx, self.it = app, step, idx, it
+        self.overrideredirect(True)
+        self.configure(bg="#0E1015")
+        try:
+            self.attributes("-alpha", 0.99)
+        except Exception:
+            pass
+        self.mask = T.Mask(app)
+
+        w, h = 640, 740
+        root = app
+        x = root.winfo_rootx() + (root.winfo_width() - w) // 2
+        y = root.winfo_rooty() + (root.winfo_height() - h) // 2
+        self.geometry(f"{w}x{h}+{max(0, x)}+{max(0, y)}")
+
+        head = tk.Frame(self, bg="#14161C", height=52)
+        head.pack(fill="x")
+        head.pack_propagate(False)
+        tk.Label(head, text="高清大图", bg="#14161C", fg="#FFFFFF", font=T.f(15.5, "bold")
+                 ).pack(side="left", padx=(18, 0))
+        tk.Label(head, text=f"{it.get('款号') or ''} · 主图 1/1 · 1080 × 1440",
+                 bg="#14161C", fg="#8A90A2", font=T.f(11.5)).pack(side="left", padx=(10, 0))
+        x_btn = tk.Label(head, text="✕", bg="#22242C", fg="#FFFFFF", font=T.f(13),
+                         width=3, pady=4, cursor="hand2")
+        x_btn.pack(side="right", padx=(0, 12))
+        x_btn.bind("<Button-1>", lambda e: self.close())
+
+        area = tk.Frame(self, bg="#0E1015")
+        area.pack(fill="both", expand=True)
+        path = thumbs.cover(it.get("款号", ""), 520, 620)
+        if path and path.is_file():
+            try:
+                self._img = tk.PhotoImage(file=str(path))
+                tk.Label(area, image=self._img, bg="#0E1015", bd=0).pack(pady=10)
+            except Exception:
+                tk.Label(area, text="图片打不开", bg="#0E1015", fg="#8A90A2").pack(pady=60)
+        else:
+            tk.Label(area, text="这个款号没有主图", bg="#0E1015", fg="#8A90A2",
+                     font=T.f(13)).pack(pady=80)
+
+        foot = tk.Frame(self, bg="#14161C", height=54)
+        foot.pack(fill="x", side="bottom")
+        foot.pack_propagate(False)
+        inner = tk.Frame(foot, bg="#14161C")
+        inner.pack(fill="x", padx=16, pady=10)
+        tk.Label(inner, text=f"第 {idx + 1} / {len(step._widgets)} 个商品 · 可左右切换",
+                 bg="#14161C", fg="#8A90A2", font=T.f(11.5)).pack(side="left")
+        T.Btn(inner, "关闭", self.close, bg="#14161C").pack(side="right")
+        T.Btn(inner, "下一张 ›", lambda: self._go(1), bg="#14161C"
+              ).pack(side="right", padx=(0, 8))
+        T.Btn(inner, "‹ 上一张", lambda: self._go(-1), bg="#14161C"
+              ).pack(side="right", padx=(0, 8))
+        try:
+            self.grab_set()
+        except Exception:
+            pass
+
+    def _go(self, d: int) -> None:
+        self.close()
+        n = len(self.step._widgets)
+        self.step._lightbox((self.idx + d) % n)
+
+    def close(self) -> None:
+        try:
+            self.grab_release()
+        except Exception:
+            pass
+        self.mask.destroy()
+        self.destroy()

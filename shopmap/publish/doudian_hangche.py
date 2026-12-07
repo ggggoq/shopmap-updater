@@ -350,6 +350,49 @@ async def wait_for_selector(page, selector: str, min_count: int = 1, timeout: in
     return None, None
 
 
+# 「选择商品」弹层里的商品编号输入框。
+# 抖店 2026-12-01 把类名前缀 auxo- 改成 aurora-，拼哈希的类名（auxo-input-borderless、
+# auxiliary...）全部失效，所以这里不认类名，走结构：
+#   ① 找文本为「查询」的按钮；② 逐级往上找 querySelectorAll('input[placeholder="请输入"]')
+#   最多的祖先 = 弹层容器；③ 取其中第 2 个可见输入框（第1个=商品名称，第2个=商品编号）；
+#   ④ 打 data-qw-gid="1" 标记，交给 Playwright 填值。
+_MARK_GID_JS = """() => {
+  const btns = [...document.querySelectorAll('button,span,div,a')]
+      .filter(e => (e.innerText || '').trim() === '查询');
+  if (!btns.length) return false;
+  let best = null, bestN = 1, node = btns[0];
+  for (let i = 0; i < 8 && node; i++) {
+    node = node.parentElement;
+    if (!node) break;
+    const ins = [...node.querySelectorAll('input[placeholder="请输入"]')]
+        .filter(e => e.offsetWidth || e.offsetHeight);
+    if (ins.length > bestN) { bestN = ins.length; best = node; }
+  }
+  if (!best) return false;
+  const ins = [...best.querySelectorAll('input[placeholder="请输入"]')]
+      .filter(e => e.offsetWidth || e.offsetHeight);
+  if (ins.length < 2) return false;
+  ins[0].removeAttribute('data-qw-gid');
+  ins[1].setAttribute('data-qw-gid', '1');
+  return true;
+}"""
+
+
+async def _mark_goods_filter(page, timeout: int = 40) -> bool:
+    """在「选择商品」弹层里标记商品编号输入框，返回是否标记成功。"""
+    waited = 0
+    while waited < timeout:
+        for fr in page.frames:
+            try:
+                if await fr.evaluate(_MARK_GID_JS):
+                    return True
+            except Exception:
+                continue
+        await asyncio.sleep(2)
+        waited += 2
+    return False
+
+
 # ---------------------------------------------------------------- 主流程
 
 async def run(video: str, goods_id: str = "", xhc_title: str = "", title: str = "",
@@ -416,26 +459,39 @@ async def run(video: str, goods_id: str = "", xhc_title: str = "", title: str = 
                 emit(f"3. 点「选择商品」-> {await click_text(page, '选择商品', exact=True)}")
                 await asyncio.sleep(6)
 
-                fr, loc = await wait_for_selector(page, "input.auxo-input-borderless", min_count=2, timeout=40)
-                if fr is None:
+                # 2026-12-01 实测：抖店把 CSS 框架类名前缀从 auxo- 换成了 aurora-，
+                # `input.auxo-input-borderless` 已经是 0 个（弹层里的筛选框也不再是 borderless）。
+                # 改成结构定位：从「查询」按钮往上找 input 最多的祖先（= 弹层），
+                # 取其中第 2 个 placeholder=请输入 的输入框（第 1 个是商品名称，第 2 个是商品编号），
+                # 打上 data-qw-gid 标记再填 —— 不依赖任何拼哈希的类名。
+                marked = await _mark_goods_filter(page, timeout=40)
+                if not marked:
                     emit("   重试点「选择商品」")
                     await click_text(page, "选择商品", exact=True)
                     await asyncio.sleep(8)
-                    fr, loc = await wait_for_selector(page, "input.auxo-input-borderless", min_count=2, timeout=30)
-                if fr is None:
-                    emit("❌ 未找到商品筛选输入框")
-                    emit("   常见成因：① 今日挂车额度已用完（页面会把发布弹层降级为非挂车模式）")
-                    emit("              ② 账号没有挂车权限 / 商品未通过审核")
+                    marked = await _mark_goods_filter(page, timeout=30)
+                if not marked:
+                    emit("❌ 未找到商品筛选输入框（抖店弹层结构可能又变了，需要重新探一次 DOM）")
+                    try:
+                        await page.screenshot(path=str(SHOT_DIR / "doudian_no_filter.png"))
+                    except Exception:
+                        pass
                     return 3
-                await loc.nth(1).scroll_into_view_if_needed(timeout=5000)
-                await loc.nth(1).fill(goods_id.strip())
+                fr, loc = await _frames_with(page, 'input[data-qw-gid="1"]', 1)
+                if fr is None:
+                    emit("❌ 商品编号输入框标记后取不到")
+                    return 3
+                await loc.first.scroll_into_view_if_needed(timeout=5000)
+                await loc.first.fill(goods_id.strip())
                 emit(f"4. 已填商品编号 {goods_id.strip()}")
                 await asyncio.sleep(1)
 
                 emit(f"5. 点「查询」-> {await click_text(page, '查询', exact=True)}")
                 await asyncio.sleep(8)
 
-                fr2, cards = await _frames_with(page, "div.activityCardBox-VompdS")
+                fr2, cards = await _frames_with(page, '[class*="activityCardBox"]')
+                if fr2 is None:
+                    fr2, cards = await _frames_with(page, "div.activityCardBox-VompdS")
                 if fr2 is None:
                     emit("❌ 筛选后没有商品卡片（商品编号可能不存在）")
                     try:
@@ -444,12 +500,21 @@ async def run(video: str, goods_id: str = "", xhc_title: str = "", title: str = 
                         pass
                     return 4
                 emit(f"6. 商品卡片命中 {await cards.count()} 个")
-                radio = fr2.locator(".auxo-radio-wrapper.checkboxItem-zhhTRs")
+                # 勾选控件：<label class="aurora-radio-wrapper checkboxItem-zhhTRs"> 里同时挂了
+                # 两个类（不是祖先-后代关系），所以不能用 `[class*=checkboxItem] [class*=radio-wrapper]`；
+                # 旧写法 .auxo-radio-wrapper.checkboxItem-zhhTRs 也失效了（前缀改 aurora-）。
+                radio = fr2.locator('label[class*="checkboxItem"]')
+                if await radio.count() == 0:
+                    radio = fr2.locator('[class*="checkboxItem"]')
                 if await radio.count() == 0:
                     emit("❌ 没找到商品勾选控件")
                     return 4
                 await radio.first.scroll_into_view_if_needed(timeout=5000)
-                await radio.first.click(timeout=15000)
+                try:
+                    await radio.first.click(timeout=15000)
+                except Exception:
+                    # 兜底：label 被遮挡时直接勾内部 radio
+                    await radio.first.locator('input[type=radio]').first.check(force=True, timeout=10000)
                 emit("7. 已勾选商品")
                 await asyncio.sleep(4)
                 body_txt = await page.locator("body").inner_text()

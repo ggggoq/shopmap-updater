@@ -26,7 +26,7 @@ from pathlib import Path
 
 from ..map_client import FIX_HINT as MAP_FIX_HINT
 from ..map_client import goods_id_for as map_goods_id
-from ..settings import log_dir
+from ..settings import DISABLED_PLATFORMS, DISABLED_REASON, log_dir
 from . import rowstore as dws
 from .guanghe_lookup import lookup_by_title
 from .mpau_runner import run_publish
@@ -147,6 +147,15 @@ def plan_for(row: dict, platform: str, *, ignore_status: bool = False) -> dict:
         "action": "skip", "reason": "",
     }
 
+    # ---- 封禁的平台：一律不发 ----
+    # 这是**唯一的入口闸**，GUI / 命令行 / 旧的监听器都走这里，
+    # 所以「点了发布不发小红书」是硬保证，不是靠界面藏起来。
+    # 注意：不设 blocker → 不会往表的「小红书-发布状态」列写任何东西，
+    # 那一列留给人工发布时自己维护。
+    if platform in DISABLED_PLATFORMS:
+        plan["reason"] = DISABLED_REASON.get(platform, f"{pf['label']} 已封禁，程序不发布")
+        return plan
+
     if not ignore_status and status != "待发布":
         plan["reason"] = f"{pf['label']}状态是「{status}」，不是「待发布」，跳过"
         return plan
@@ -241,7 +250,7 @@ _TMALL_GOODS_MARKERS = ("搜索未返回有效商品卡片", "商品ID", "未找
 # 不翻译成人话的话，用户会去查视频/编码，方向完全错。
 _COOKIE_MARKERS = ("cookie is missing or expired",)
 _COOKIE_HINT = ("平台登录态已过期（mpau: cookie is missing or expired）。"
-                "请在「③ 发布执行」页签点【登录光合（扫码）】重新登录后再发布。")
+                "请点首页或「③ 发布执行」页签的【登录光合（扫码）】重新登录后再发布。")
 
 
 def _log_fail_detail(log_path, markers) -> dict:
@@ -409,6 +418,13 @@ def execute_platform(row: dict, platform: str, *, mode: str, commit: bool,
     """
     rid = row["recordId"]
     pf = PLATFORMS[platform]
+
+    # 兜底闸：封禁的平台连执行器都不进（plan_for 已经拦了一层，这里再挡一道）
+    if platform in DISABLED_PLATFORMS:
+        reason = DISABLED_REASON.get(platform, f"{pf['label']} 已封禁，程序不发布")
+        print(f"[{rid}][{pf['label']}] 跳过：{reason}")
+        return {"recordId": rid, "平台": pf["label"], "action": "skip", "reason": reason}
+
     plan = plan_for(row, platform, ignore_status=ignore_status)
     if plan["action"] != "run":
         print(f"[{rid}][{pf['label']}] 跳过：{plan['reason']}")

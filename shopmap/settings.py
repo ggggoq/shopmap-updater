@@ -143,6 +143,12 @@ for _k, _v in (_SETTINGS.get("platform_field") or {}).items():
 # 淘宝源表：可用 settings.json 指定；否则用界面里选的（存到 state.json）
 DEFAULT_TAOBAO_XLSX = _SETTINGS.get("taobao_xlsx", "")
 
+DISABLED_PLATFORMS = {"xiaohongshu"}
+# 封禁原因会显示在发布清单和日志里，说清楚是「主动停用」而不是「出错」
+DISABLED_REASON = {
+    "xiaohongshu": "小红书自动发布已封禁（2026-11-30 起改为手动发布），程序不发小红书",
+}
+
 MANUAL_PREFIX = "人工指定"
 
 
@@ -158,7 +164,14 @@ def dws_binary() -> str | None:
         if c and Path(c).is_file():
             return c
     found = shutil.which("dws.exe") or shutil.which("dws")
-    return found
+    if found:
+        return found
+    return next((str(p) for p in bundled_dws_paths() if p.is_file()), None)
+
+
+def bundled_dws_paths() -> tuple[Path, Path]:
+    root = app_dir()
+    return root / "bin" / "dws.exe", root.parent / "bin" / "dws.exe"
 
 
 # ---------- 浏览器运行时 ----------
@@ -230,6 +243,15 @@ def mpau_dir() -> Path:
 
 def mpau_exe() -> Path:
     return mpau_dir() / ".venv" / "Scripts" / "mpau.exe"
+
+
+def mpau_prefix() -> list[str]:
+    """优先用随修复包提供的便携 Python，其次使用本地创建的虚拟环境。"""
+    root = mpau_dir()
+    for py in (root / "runtime" / "python.exe", root / ".venv" / "Scripts" / "python.exe"):
+        if py.is_file():
+            return [str(py), "-X", "utf8", "-m", "mpau_cli"]
+    return [str(mpau_exe())]
 
 
 def mpau_cookie(platform: str, account: str = "main") -> Path:

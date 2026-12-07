@@ -23,7 +23,7 @@ from pathlib import Path
 from patchright.async_api import async_playwright
 
 from ..settings import (NO_WINDOW, PLATFORM_FIELD, chromium_path, ffmpeg_exe,
-                        mpau_cookie, mpau_exe, work_dir)
+                        mpau_cookie, mpau_prefix, work_dir)
 
 TMALL_TITLE_MAX = 30
 TMALL_DESC_MAX = 1000
@@ -183,9 +183,9 @@ def build_args(platform: str, *, account: str, video: str, title: str, desc: str
                douyin_product_link: str = "", douyin_product_title: str = "",
                declaration: str | None = None) -> list[str]:
     pf = PLATFORMS[platform]
-    exe = mpau_exe()
-    if not exe.is_file():
-        raise PlatformError(f"找不到 mpau：{exe}")
+    prefix = mpau_prefix()
+    if not Path(prefix[0]).is_file():
+        raise PlatformError(f"找不到 mpau：{prefix[0]}")
     vfile = Path(video)
     if not vfile.exists():
         raise PlatformError(f"视频路径不存在或不可达：{video}")
@@ -225,7 +225,7 @@ def build_args(platform: str, *, account: str, video: str, title: str, desc: str
         _mode_flag = "--headed"
     else:
         _mode_flag = "--headed" if os.environ.get("MPAU_HEADED") == "1" else "--headless"
-    args = [str(exe), pf["cli"], "upload-video",
+    args = prefix + [pf["cli"], "upload-video",
             "--account", account or "main",
             "--file", str(vfile.resolve()),
             "--title", title, _mode_flag]

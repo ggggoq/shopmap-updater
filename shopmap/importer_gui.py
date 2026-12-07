@@ -1,23 +1,29 @@
-"""「素材批量导入」面板（ttk.Frame）。
-
-挂在一键分发工具的第二个页签里：选文件夹 → 扫描 → 勾选 → 导入（主图 + AI 文案）。
-"""
+# -*- coding: utf-8 -*-
+"""第 3 步 · 导入素材；第 4 步 · 定日期和条数（含排期预览弹窗）。"""
 from __future__ import annotations
 
 import json
+import os
 import queue
 import threading
 import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
-from tkinter.scrolledtext import ScrolledText
+from tkinter import filedialog, ttk
 
+from . import activity
+from . import diag
 from . import material_importer as mi
+from . import theme as T
+from . import thumbs
 from . import ui_mode as ui
-from .settings import chromium_path, install_chromium, work_dir
+from .publish import batch as pb
+from . import ailabel
+from . import batchlog
+from .publish import platpref
+from .publish import schedule as ps
+from .settings import work_dir
 
 STATE = work_dir() / "importer_state.json"
-
 DEFAULT_FOLDER = r"\\192.168.2.19\团队文件-历史图片空间\8-抖音剪辑视频\直播切片\11.27剪辑"
 
 
@@ -36,235 +42,319 @@ def _save_state(st: dict) -> None:
         pass
 
 
-class ImporterPanel(ttk.Frame):
-    def __init__(self, master) -> None:
-        super().__init__(master)
+def _mb(n: int) -> str:
+    try:
+        return f"{n / 1048576:.1f} MB"
+    except Exception:
+        return "-"
+
+
+class TreeShim:
+    """最小 Treeview 兼容层：只提供 --gui-run 用到的那几个方法。"""
+
+    def __init__(self) -> None:
+        self.order: list[str] = []
+        self.vals: dict[str, tuple] = {}
+
+    def clear(self) -> None:
+        self.order = []
+        self.vals = {}
+
+    def add(self, iid: str, values: tuple) -> str:
+        if iid not in self.vals:
+            self.order.append(iid)
+        self.vals[iid] = tuple(values)
+        return iid
+
+    def delete(self, *iids) -> None:
+        for iid in iids:
+            if iid in self.vals:
+                self.order.remove(iid)
+                self.vals.pop(iid, None)
+
+    def insert(self, parent="", index="end", iid=None, values=()) -> str:
+        iid = iid or f"I{len(self.order) + 1:03d}"
+        return self.add(iid, values)
+
+    def get_children(self, *a) -> tuple:
+        return tuple(self.order)
+
+    def item(self, iid, key=None, **kw):
+        if key == "values":
+            return self.vals.get(iid, ())
+        return {"values": self.vals.get(iid, ())}
+
+    def see(self, *a) -> None:
+        pass
+
+    def yview(self, *a) -> None:
+        pass
+
+
+class ImportStep:
+    """第 3 步卡片。"""
+
+    COLS = [("选", 52), ("视频文件", 0), ("款号", 112), ("光合商品ID", 150),
+            ("抖音商品ID", 150), ("状态", 176)]
+    ROW_H = 50
+
+    def __init__(self, app) -> None:
+        self.app = app
         self.items: list[mi.VideoItem] = []
         self.checked: dict[str, bool] = {}
-        self.q: "queue.Queue[tuple[str, object]]" = queue.Queue()
+        self.tree = TreeShim()
+        self.q: "queue.Queue[tuple]" = queue.Queue()
         self.running = False
+        self._scanning = False
+        self._row_widgets: dict[str, tk.Canvas] = {}
 
         st = _load_state()
         self.folder_var = tk.StringVar(value=st.get("folder") or DEFAULT_FOLDER)
         self.img_var = tk.BooleanVar(value=True)
         self.ai_var = tk.BooleanVar(value=True)
-        self.status_var = tk.StringVar(value="就绪")
 
-        self._build()
-        self.after(120, self._poll)
+        self.card = T.Card(app.stage, pad=0, shadow=False)
+        head, act = T.panel_head(
+            self.card.body, "第 3 步", "导入素材",
+            "选文件夹 → 扫描 → 勾选；写入表格时自动建行、补主图、AI 写文案")
+        self.btn_next = T.Btn(act, "下一步：定日期 →", self._next, kind="primary")
+        self.btn_next.pack(side="left")
 
-    # ---------- 界面 ----------
-    def _build(self) -> None:
-        top = ttk.LabelFrame(self, text="素材来源")
-        top.grid(row=0, column=0, sticky="ew", padx=8, pady=(8, 4))
-        top.columnconfigure(1, weight=1)
-        ttk.Label(top, text="素材文件夹：").grid(row=0, column=0, sticky="w", padx=8, pady=5)
-        ttk.Entry(top, textvariable=self.folder_var).grid(row=0, column=1, sticky="ew", padx=4, pady=5)
-        ttk.Button(top, text="选择…", command=self._pick).grid(row=0, column=2, padx=(0, 8))
-        ttk.Label(top, text="文件名以款号开头（KF95497432 (2).mp4）→ 自动查「商品对应表」拿商品ID").grid(
-            row=1, column=0, columnspan=3, sticky="w", padx=8, pady=(0, 8))
+        body = tk.Frame(self.card.body, bg=T.CARD)
+        body.pack(fill="both", expand=True)
 
-        env = ttk.LabelFrame(self, text="环境准备（第一次用先在这里过一遍）")
-        env.grid(row=1, column=0, sticky="ew", padx=8, pady=4)
-        ttk.Button(env, text="环境自检", command=self._env_check).grid(row=0, column=0, padx=(8, 6), pady=5)
-        ttk.Button(env, text="登录抖店（扫码）", command=self._login_shop).grid(row=0, column=1, padx=(0, 6), pady=5)
-        ttk.Button(env, text="准备浏览器", command=self._prepare_browser).grid(row=0, column=2, padx=(0, 8), pady=5)
-        self.env_var = tk.StringVar(value="未检查")
-        ttk.Label(env, textvariable=self.env_var).grid(row=0, column=3, sticky="w", padx=(0, 8), pady=5)
+        sec = tk.Frame(body, bg=T.CARD)
+        sec.pack(fill="x", padx=16, pady=(7, 10))
+        tk.Label(sec, text="素材文件夹", bg=T.CARD, fg=T.T4, font=T.f(11.5),
+                 anchor="w").pack(fill="x", pady=(0, 6))
+        path = tk.Frame(sec, bg=T.CARD)
+        path.pack(fill="x")
+        self.entry = tk.Entry(path, textvariable=self.folder_var, relief="flat",
+                              bg="#FCFCFE", fg=T.T2, font=T.f(12.5),
+                              highlightthickness=1, highlightbackground=T.LINE,
+                              highlightcolor=T.PRIMARY_LINE, insertbackground=T.TEXT)
+        self.entry.pack(side="left", fill="x", expand=True, ipady=4)
+        T.Btn(path, "选择…", self._pick).pack(side="left", padx=(8, 0))
+        self.btn_scan = T.Btn(path, "扫描文件夹", self._scan, kind="accent")
+        self.btn_scan.pack(side="left", padx=(8, 0))
 
-        bar = ttk.Frame(self)
-        bar.grid(row=2, column=0, sticky="ew", padx=8, pady=4)
-        ttk.Button(bar, text="扫描文件夹", command=self._scan).grid(row=0, column=0, padx=(0, 8))
-        ttk.Button(bar, text="全选", command=lambda: self._set_all(True)).grid(row=0, column=1, padx=(0, 6))
-        ttk.Button(bar, text="全不选", command=lambda: self._set_all(False)).grid(row=0, column=2, padx=(0, 8))
-        ttk.Button(bar, text="刷新抖店目录", command=self._refresh_catalog).grid(row=0, column=3, padx=(0, 10))
-        ttk.Checkbutton(bar, text="上传主图（AI 需要图片才能写文案）",
-                        variable=self.img_var).grid(row=0, column=4, padx=(0, 8))
-        ttk.Checkbutton(bar, text="跑 AI 生成标题/正文/话题",
-                        variable=self.ai_var).grid(row=0, column=5, padx=(0, 8))
-        self.btn_run = ttk.Button(bar, text="开始导入", command=self._start)
-        self.btn_run.grid(row=0, column=6, padx=(0, 8))
+        # 工具行
+        bar = tk.Frame(body, bg=T.CARD, height=44)
+        bar.pack(fill="x", padx=16)
+        bar.pack_propagate(False)
+        T.Btn(bar, "全选", lambda: self._set_all(True), size="sm").pack(side="left")
+        T.Btn(bar, "全不选", lambda: self._set_all(False), size="sm"
+              ).pack(side="left", padx=(8, 0))
+        T.Btn(bar, "刷新抖店目录", self._refresh_catalog, size="sm"
+              ).pack(side="left", padx=(8, 0))
+        tk.Frame(bar, bg=T.CARD, width=10).pack(side="left")
+        self.chk_img = T.Check(bar, "上传主图", value=True, command=self.img_var.set)
+        self.chk_img.pack(side="left")
+        self.chk_ai = T.Check(bar, "跑 AI 生成标题/正文/话题", value=True,
+                              command=self.ai_var.set)
+        self.chk_ai.pack(side="left", padx=(16, 0))
+        self.img_var.trace_add("write", lambda *_: self.chk_img.set(bool(self.img_var.get())))
+        self.ai_var.trace_add("write", lambda *_: self.chk_ai.set(bool(self.ai_var.get())))
+        self.hint = T.Chip(bar, "还没有扫描", kind="plain")
+        self.hint.pack(side="right")
 
-        cols = ("sel", "name", "kh", "tb", "dy", "note")
-        self.tree = ttk.Treeview(self, columns=cols, show="headings", height=12)
-        for cid, title, w in (("sel", "", 34), ("name", "视频文件", 230), ("kh", "款号", 110),
-                              ("tb", "光合商品ID", 120), ("dy", "抖音商品ID", 190), ("note", "状态", 300)):
-            self.tree.heading(cid, text=title)
-            self.tree.column(cid, width=w, anchor="w")
-        self.tree.grid(row=3, column=0, sticky="nsew", padx=8, pady=4)
-        self.tree.bind("<Button-1>", self._on_click)
-        self.grid_rowconfigure(3, weight=1)
-        self.grid_columnconfigure(0, weight=1)
+        # 表头 + 行
+        self.head = T.ListHead(body, [(t, w) for t, w in self.COLS], h=32)
+        self.head.pack(fill="x", padx=(14, 23), pady=(10, 0))
+        self.rows = T.VScroll(body, bg=T.CARD)
+        self.rows.pack(fill="both", expand=True, padx=14, pady=(6, 14))
+        self.empty = tk.Label(self.rows.inner, text="还没有扫描", bg=T.CARD, fg=T.T4,
+                              font=T.f(12.5))
+        self.empty.pack(pady=40)
 
-        self.progress = ttk.Progressbar(self, mode="determinate", maximum=100)
-        self.progress.grid(row=4, column=0, sticky="ew", padx=8, pady=4)
-        ttk.Label(self, textvariable=self.status_var).grid(row=5, column=0, sticky="w", padx=10)
+        # --gui-run 要读 .log；第 3 步界面不放日志框（Demo 没有），但保留控件
+        self.log = T.LogBox(self.card.body, h=40)
+        self._refresh_hint()
+        self._poll()
 
-        self.log = ScrolledText(self, height=7, font=("Consolas", 9), wrap="word")
-        self.log.grid(row=6, column=0, sticky="nsew", padx=8, pady=6)
-        self.grid_rowconfigure(6, weight=0)
+    # ---------- 提示 / 行 ----------
+    def _refresh_hint(self) -> None:
+        n = sum(1 for k, v in self.checked.items() if v)
+        if not self.items:
+            self.hint.set("还没有扫描", "plain")
+        else:
+            self.hint.set(f"{len(self.items)} 个视频 · 已勾选 {n}", "plain")
 
-    # ---------- 环境准备 ----------
-    def _env_check(self) -> None:
-        """检查能不能完整跑通导入：钉钉登录 / 浏览器 / 抖店登录态 / dws shim。"""
-        self.q.put(("log", "=== 环境自检 ==="))
-        try:
-            from . import dws_client as dws
-            st = dws.auth_status()
-            ok = st.get("authenticated")
-            self.q.put(("log", f"钉钉登录：{'正常' if ok else '未登录'}（{st.get('corp_name') or '-'} / {st.get('user_name') or '-'}）"))
-            if not ok:
-                self.q.put(("log", "  ⚠ 未登录：读表格会失败。请在命令行执行 dws auth login 后重开本程序。"))
-        except Exception as exc:
-            self.q.put(("log", f"钉钉登录检查失败：{exc}"))
-        ch = chromium_path()
-        self.q.put(("log", f"浏览器运行时：{ch or '缺失（请点【准备浏览器】下载，约 150MB）'}"))
-        shop_state = work_dir() / "shop_cookies" / "douyin_shop.json"
-        self.q.put(("log", f"抖店登录态：{'在' if shop_state.is_file() else '缺失（请点【登录抖店（扫码）】）'}"))
-        shim_ok, shim_msg = mi.shim_status()
-        self.q.put(("log", f"dws shim（附件上传/AI 生成）：{shim_msg}"))
-        self.q.put(("log", "=== 自检结束 ==="))
-        self.env_var.set(
-            f"钉钉 {'✓' if ok else '✗'} · 浏览器 {'✓' if ch else '✗'} · "
-            f"抖店登录态 {'✓' if shop_state.is_file() else '✗'} · dws shim {'✓' if shim_ok else '✗'}")
+    def _clear_rows(self) -> None:
+        for w in self.rows.inner.winfo_children():
+            w.destroy()
+        self._row_widgets = {}
 
-    def _login_shop(self) -> None:
-        self.q.put(("log", "正在打开抖店登录窗口，请在窗口里扫码登录（最多 30 分钟）…"))
-        threading.Thread(target=self._login_worker, daemon=True).start()
+    def _render_rows(self) -> None:
+        self._clear_rows()
+        if not self.items:
+            tk.Label(self.rows.inner, text="还没有扫描", bg=T.CARD, fg=T.T4,
+                     font=T.f(13, "bold")).pack(pady=(44, 6))
+            tk.Label(self.rows.inner, text="选好素材文件夹后点【扫描文件夹】，程序会按款号匹配商品",
+                     bg=T.CARD, fg=T.T4, font=T.f(12.5)).pack()
+        for it in self.items:
+            iid = getattr(it, "_iid", None)
+            row = _ScanRow(self.rows.inner, self, it, iid)
+            row.pack(fill="x")
+            self._row_widgets[iid] = row
+        self.rows.reset()
+        self._refresh_hint()
 
-    def _login_worker(self) -> None:
-        try:
-            from .shop_login import login
-            login(keep_minutes=30, log=lambda m: self.q.put(("log", m)))
-            self.q.put(("log", "登录流程结束（窗口已关闭）"))
-            self.q.put(("log", "提示：目录快照是导入时自动抓的，也可以点【刷新抖店目录】立刻抓一次。"))
-        except Exception as exc:  # noqa: BLE001
-            self.q.put(("error", exc))
-
-    def _prepare_browser(self) -> None:
-        if chromium_path():
-            self.q.put(("log", f"浏览器运行时已就绪：{chromium_path()}"))
+    def _next(self) -> None:
+        if not self.items:
+            self.app.toast("先点【扫描文件夹】")
             return
-        threading.Thread(target=self._browser_worker, daemon=True).start()
+        n = sum(1 for v in self.checked.values() if v)
+        if not n:
+            self.app.toast("一个视频都没勾选")
+            return
+        self.app.after_step(3, 4)
+        self.app.toast(f"已勾选 {n} 个视频，下一步定日期和条数")
 
-    def _browser_worker(self) -> None:
-        ok = install_chromium(log=lambda m: self.q.put(("log", m)))
-        self.q.put(("log", f"浏览器就绪：{chromium_path()}" if ok else "浏览器运行时准备失败"))
+    def on_show(self) -> None:
+        self._refresh_hint()
 
     # ---------- 动作 ----------
     def _pick(self) -> None:
         p = filedialog.askdirectory(title="选择素材文件夹", initialdir=self.folder_var.get())
         if p:
             self.folder_var.set(p)
-            self.state = {"folder": p}
-            _save_state(self.state)
+            _save_state({"folder": p})
 
-    def _on_click(self, event):
-        if self.tree.identify_region(event.x, event.y) != "cell":
-            return
-        row = self.tree.identify_row(event.y)
-        if not row:
-            return
-        if self.tree.identify_column(event.x) == "#1":
-            self.checked[row] = not self.checked.get(row, False)
-            self._refresh_row(row)
+    def _toggle(self, iid: str) -> None:
+        self.checked[iid] = not self.checked.get(iid, False)
+        w = self._row_widgets.get(iid)
+        if w is not None:
+            w.redraw()
+        self._refresh_hint()
 
-    def _set_all(self, v: bool):
-        for row in self.tree.get_children():
-            self.checked[row] = v
-            self._refresh_row(row)
+    def _set_all(self, v: bool) -> None:
+        for iid in self.tree.get_children():
+            self.checked[iid] = bool(v)
+        for w in self._row_widgets.values():
+            w.redraw()
+        self._refresh_hint()
 
-    def _refresh_row(self, row):
-        vals = list(self.tree.item(row, "values"))
-        vals[0] = "[x]" if self.checked.get(row) else "[ ]"
-        self.tree.item(row, values=vals)
-
-    def _scan(self):
+    def _scan(self) -> None:
         folder = self.folder_var.get().strip()
         if not Path(folder).is_dir():
             ui.warn(self, "文件夹不可达", folder)
             return
-        try:
-            items = mi.scan_folder(Path(folder))
-            goods = mi.resolve_goods(items)
-            mi.annotate(items, goods)
-        except Exception as exc:  # noqa: BLE001
-            ui.error(self, "扫描失败", str(exc))
+        if self._scanning:
+            return
+        self._scanning = True
+        self.running = True          # --gui-run 的 pump 靠这个判断扫描结束
+        self.btn_scan.set_text("扫描中…")
+        self.btn_scan.state(["disabled"])
+        self.app.status(f"扫描 {Path(folder).name} …")
+        self.log.line(f"扫描文件夹：{folder}")
+
+        def work():
+            try:
+                items = mi.scan_folder(Path(folder))
+                self.q.put(("log", f"扫到 {len(items)} 个视频，正在查「商品对应表」…"))
+                goods = mi.resolve_goods(
+                    items, progress=lambda i, n, kh: self.q.put(("scan_prog", (i, n, kh))))
+                mi.annotate(items, goods)
+                self.q.put(("scanned", (items, None)))
+            except Exception as exc:  # noqa: BLE001
+                self.q.put(("scanned", (None, exc)))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _apply_scan(self, payload) -> None:
+        items, err = payload
+        self._scanning = False
+        self.running = False
+        self.btn_scan.set_text("扫描文件夹")
+        self.btn_scan.state(["!disabled"])
+        if err is not None:
+            self.app.status_done("扫描失败")
+            ui.error(self, "扫描失败", diag.body(err, "扫描失败"))
             return
         self.items = items
-        self.tree.delete(*self.tree.get_children())
         self.checked = {}
-        for it in items:
+        self.tree.clear()
+        for i, it in enumerate(items):
+            iid = f"v{i}"
+            it._iid = iid  # type: ignore[attr-defined]
             e = it.goods
-            row = self.tree.insert("", "end", values=(
-                "[x]" if it.hit else "[ ]",
-                it.name, it.kuanhao or "-",
-                e.get("光合商品ID") or "-",
-                e.get("抖音商品ID") or "-",
-                ("正常" if it.hit else it.note)[:120],
-            ))
-            self.checked[row] = it.hit
+            st_txt = "就绪" if it.hit else (it.note or "缺商品主数据")
+            self.tree.add(iid, ("[x]" if it.hit else "[ ]", it.name, it.kuanhao or "-",
+                                e.get("光合商品ID") or "-", e.get("抖音商品ID") or "-",
+                                st_txt))
+            self.checked[iid] = bool(it.hit)
+        self._render_rows()
         hit = sum(1 for i in items if i.hit)
-        self._say(f"扫描到 {len(items)} 个视频，{len({i.kuanhao for i in items})} 个款号；"
-                  f"其中 {hit} 个能查到商品，{len(items) - hit} 个缺商品主数据")
+        self.log.line(f"扫描到 {len(items)} 个视频，{len({i.kuanhao for i in items})} 个款号；"
+                      f"其中 {hit} 个能查到商品，{len(items) - hit} 个缺商品主数据")
+        self.app.status_done(f"扫描完成：{len(items)} 个视频")
 
-    def _refresh_catalog(self):
+    def _refresh_catalog(self) -> None:
         if self.running:
             return
         self.running = True
-        self.btn_run.state(["disabled"])
-        self.progress["value"] = 0
+        self.btn_next.state(["disabled"])
+        self.app.status("正在刷新抖店商品目录…")
         threading.Thread(target=self._catalog_worker, daemon=True).start()
 
-    def _catalog_worker(self):
+    def _catalog_worker(self) -> None:
         try:
             n = mi.refresh_catalog(progress=lambda t: self.q.put(("progress", (0, t))),
-                                  log=lambda m: self.q.put(("log", m)))
+                                   log=lambda m: self.q.put(("log", m)))
             self.q.put(("log", f"抖店目录刷新完成，共 {n} 条"))
-            self.q.put(("progress", (100, "完成")))
         except Exception as exc:  # noqa: BLE001
             self.q.put(("error", exc))
         finally:
             self.q.put(("done", None))
 
-    def _start(self):
+    # --gui-run 入口：勾了的直接导入（Demo 第 3 步只有「下一步」，这里保留动作）
+    def _start(self) -> None:
         if self.running:
             return
-        picked = [it for row, it in zip(self.tree.get_children(), self.items)
-                  if self.checked.get(row)]
+        picked = [it for it in self.items
+                  if self.checked.get(getattr(it, "_iid", ""))]
         if not picked:
             ui.warn(self, "没选", "请至少勾选一个视频")
             return
         self.running = True
-        self.btn_run.state(["disabled"])
-        self.progress["value"] = 0
-        # Tk 变量必须在**主线程**读。工作线程里读 BooleanVar 会抛
-        # "RuntimeError: main thread is not in main loop"（无头演练时必现）。
+        self.btn_next.state(["disabled"])
         with_image = bool(self.img_var.get())
         with_ai = bool(self.ai_var.get())
         threading.Thread(target=self._worker, args=(picked, with_image, with_ai),
                          daemon=True).start()
 
-    def _worker(self, items, with_image: bool, with_ai: bool):
+    def _worker(self, items, with_image: bool, with_ai: bool) -> None:
         try:
             self.q.put(("log", f"开始导入 {len(items)} 行…"))
             res = mi.import_items(items, dry_run=False)
             self.q.put(("log", f"新建 {res['created']} 行，更新 {len(res['updates'])} 行"))
-            if with_image:
-                need = {rid: it.kuanhao for rid, it in res["updates"]}
-                for rid, it in zip(res.get("new_aligned", []), res["plan"]):
-                    if rid:
-                        need[rid] = it.kuanhao
-                shim_ok, shim_msg = mi.shim_status()
-                if not shim_ok:
-                    self.q.put(("log", f"⚠ 跳过主图上传：{shim_msg}"))
+            need = {rid: it.kuanhao for rid, it in res["updates"]}
+            for rid, it in zip(res.get("new_aligned", []), res["plan"]):
+                if rid:
+                    need[rid] = it.kuanhao
+            ids = list(res["new_ids"]) + [rid for rid, _ in res["updates"]]
+            self._media(need, ids, with_image, with_ai)
+            self.q.put(("done", None))
+        except Exception as exc:  # noqa: BLE001
+            self.q.put(("log", f"❌ {type(exc).__name__}: {exc}"))
+            self.q.put(("error", exc))
+
+    def _media(self, need: dict, ids: list, with_image: bool, with_ai: bool) -> None:
+        """补抖店主图 + 跑表格 AI 生成（第 4 步写入时也走这里）。"""
+        if with_image and need:
+            shim_ok, shim_msg = mi.shim_status()
+            if not shim_ok:
+                self.q.put(("log", f"⚠ 跳过主图上传：{shim_msg}"))
+            else:
+                self.q.put(("progress", (4, "正在准备抖店主图…")))
                 pics = mi.catalog_pics(
                     log=lambda m: self.q.put(("log", "  " + str(m))),
                     progress=lambda p, msg: self.q.put(("progress", (min(p, 4), msg))))
                 if not pics:
                     self.q.put(("log", "⚠ 没有拿到抖店目录（主图一个都没有）。"
-                                          "请先点【登录抖店（扫码）】，再点【刷新抖店目录】。"))
-                elif shim_ok:
+                                       "请先点【刷新抖店目录】。"))
+                else:
                     cache = {}
                     ok = 0
                     no_pic = 0
@@ -283,44 +373,1001 @@ class ImporterPanel(ttk.Frame):
                         self.q.put(("progress", (5 + int(85 * i / max(len(need), 1)),
                                                 f"上传主图 {i}/{len(need)}")))
                     self.q.put(("log", f"主图已上传 {ok}/{len(need)} 行"
-                                      + (f"（{no_pic} 行款号在抖店目录里没主图）" if no_pic else "")))
-            if with_ai:
-                ids = list(res["new_ids"]) + [rid for rid, _ in res["updates"]]
-                shim_ok, shim_msg = mi.shim_status()
-                if not shim_ok:
-                    self.q.put(("log", f"⚠ 跳过 AI 生成：{shim_msg}"))
-                else:
-                    self.q.put(("log", f"跑 AI 生成（{len(ids)} 行）…"))
-                    self.q.put(("progress", (92, "AI 生成中…")))
-                    self.q.put(("log", "  " + ("OK" if mi.run_ai(ids)
-                                            else "失败，可在表里手动点「生成」")))
-            self.q.put(("progress", (100, "完成")))
-            self.q.put(("done", None))
-        except Exception as exc:  # noqa: BLE001
-            self.q.put(("log", f"❌ {type(exc).__name__}: {exc}"))
-            self.q.put(("error", exc))
+                                       + (f"（{no_pic} 行款号在抖店目录里没主图）" if no_pic else "")))
+        if with_ai and ids:
+            shim_ok, shim_msg = mi.shim_status()
+            if not shim_ok:
+                self.q.put(("log", f"⚠ 跳过 AI 生成：{shim_msg}"))
+            else:
+                self.q.put(("progress", (90, f"正在请求钉钉生成 {len(ids)} 行 AI 文案…")))
+                self.q.put(("log", f"跑 AI 生成（{len(ids)} 行）…"))
+                self.q.put(("log", "  " + ("OK" if mi.run_ai(ids)
+                                          else "失败，可在表里手动点「生成」")))
 
-    def _say(self, text: str):
-        self.q.put(("log", text))
+    # ---------- 写入表格（预览窗 → 建行 + 主图 + AI + 定时 + 平台 + 关键词） ----------
+    def _write_plan(self, plan: list[dict], prefs: dict, kw_pairs: list,
+                    *, ai_pairs: list, scanned_items: list) -> None:
+        """预览窗【写入表格】= 一步到底。
 
-    def _poll(self):
+        计划里还是 "pending:<视频路径>" 的行先导入、换出真实 recordId，
+        再把平台勾选和关键词跟着重映射，保证不会写到别的行上。
+        """
+        no_plat = [rid for rid, f in prefs.items() if not any(f.values())]
+        with_image = bool(self.img_var.get())
+        with_ai = bool(self.ai_var.get())
+
+        def worker():
+            try:
+                prefs_use = prefs
+                kw_use = kw_pairs
+                ai_use = list(ai_pairs or [])
+                pend = [p for p in plan
+                        if str(p.get("recordId", "")).startswith("pending:")]
+                if pend:
+                    self.q.put(("log", f"先建行：{len(pend)} 个新视频写进主表…"))
+                    self.q.put(("progress", (2, "正在匹配并写入钉钉主表…")))
+                    want = {p["recordId"][len("pending:"):] for p in pend}
+                    items = [it for it in scanned_items if it.abs_path in want]
+                    if len(items) < len(want):
+                        raise pb.BatchError(
+                            f"有 {len(want) - len(items)} 个视频在扫描结果里找不到，"
+                            "请重新点【生成排期并预览】")
+                    res = mi.import_items(items, dry_run=False)
+                    self.q.put(("log", f"新建 {res['created']} 行，更新 {len(res['updates'])} 行"))
+                    rid_of = res["rid_by_path"]
+                    remap: dict[str, str] = {}
+                    for p in plan:
+                        rid = str(p.get("recordId", ""))
+                        if not rid.startswith("pending:"):
+                            continue
+                        real = rid_of.get(rid[len("pending:"):], "")
+                        if not real:
+                            raise pb.BatchError(
+                                f"建行后没回读到 recordId：款号 {p.get('款号') or '-'}")
+                        remap[rid] = real
+                        p["recordId"] = real
+                    prefs_use = {remap.get(k, k): v for k, v in prefs.items()}
+                    kw_use = [(remap.get(r, r), n) for r, n in kw_pairs]
+                    ai_use = [(remap.get(r, r), v) for r, v in ai_use]
+                    no_plat[:] = [remap.get(r, r) for r in no_plat]
+                    need = {p["recordId"]: p.get("款号", "") for p in pend}
+                    self._media(need, list(need), with_image, with_ai)
+
+                self.q.put(("progress", (90, "正在写入定时发布并读回核对…")))
+                res = pb.apply(plan, commit=True)
+                self.q.put(("log", f"✅ 定时发布已写入 {res.get('written', 0)} 行（逐行读回核对通过）"))
+                if prefs_use:
+                    platpref.save(prefs_use)
+                    self.q.put(("log", f"✅ 平台勾选已记住 {len(prefs_use)} 行"))
+                if kw_use:
+                    self.q.put(("progress", (94, "正在写入活动关键词并读回核对…")))
+                    kw = activity.apply(kw_use, commit=True)
+                    self.q.put(("log", f"✅ 活动关键词已写入 {kw.get('written', 0)} 行"
+                                       "（逐行读回核对通过）"))
+                if ai_use:
+                    self.q.put(("progress", (97, "正在核对 AI 标注…")))
+                    # AI 标注写两列（光合AI标注 / 抖音AI标注）；空值也会落一次实值，
+                    # 否则执行器读空值走它自己的保守默认，和界面上显示的「不标注」不一致。
+                    try:
+                        r2 = ailabel.apply(ai_use, commit=True)
+                        self.q.put(("log", f"✅ AI 标注已写入 {r2.get('written', 0)} 行"
+                                           f"（和表里一样的行跳过 {r2.get('skipped', 0)} 行）"))
+                    except Exception as exc:  # noqa: BLE001
+                        self.q.put(("log", f"⚠ AI 标注没写进去：{type(exc).__name__}: {exc}"))
+                        self.q.put(("log", "  不影响定时发布；可以到钉钉表里补「光合AI标注 / 抖音AI标注」"))
+                if no_plat:
+                    self.q.put(("log", f"⚠ {len(no_plat)} 行一个平台都没勾，③ 发布时不会发它们"))
+                self.q.put(("written", (plan, prefs_use, res.get("written", 0))))
+            except Exception as exc:  # noqa: BLE001
+                self.q.put(("log", "❌ 写入失败"))
+                for line in diag.log_lines(exc):
+                    self.q.put(("log", line))
+                self.q.put(("schedule_error", ("写入失败", exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _goto_publish(self) -> None:
+        self.app._switch("publish")
         try:
-            while True:
-                kind, payload = self.q.get_nowait()
+            self.app.tab_publish._load_rows()
+        except Exception:
+            pass
+
+    def _app_status(self, text: str, pct: int | None = None) -> None:
+        self.app.status(text, pct)
+
+    def _app_status_done(self, text: str) -> None:
+        self.app.status_done(text)
+
+    def _poll(self) -> None:
+        try:
+            for _ in range(32):
+                item = self.q.get_nowait()
+                kind, payload = item[0], item[1]
                 if kind == "log":
                     self.log.insert("end", str(payload) + "\n")
-                    self.log.see("end")
                 elif kind == "progress":
-                    pct, msg = payload
-                    self.progress["value"] = pct
-                    self.status_var.set(f"{pct}%  {msg}")
+                    pct, msg = payload  # type: ignore[misc]
+                    self.app.status(str(msg), pct)
+                    if self.app.sched_step.writing:
+                        self.app.sched_step.summary.configure(text=str(msg))
                 elif kind == "done":
                     self.running = False
-                    self.btn_run.state(["!disabled"])
+                    self.btn_next.state(["!disabled"])
+                elif kind == "scan_prog":
+                    i, n, kh = payload  # type: ignore[misc]
+                    self.app.status(f"查对照表 {i}/{n} 款号（{kh}）…",
+                                    int(i * 100 / max(1, n)))
+                elif kind == "scanned":
+                    self._apply_scan(payload)
+                elif kind == "preview":
+                    self.app.sched_step._set_busy("")
+                    self.app.status_done("排期已生成")
+                    self.app.sched_step._open_preview(payload)
+                elif kind == "written":
+                    plan, prefs_use, n = payload
+                    self.app.sched_step._plan[:] = plan
+                    self.app.sched_step._set_busy("")
+                    self.app.sched_step._after_write(prefs_use)
+                    self.app.toast(f"排期已写入（{n} 条）")
+                    self.app.status_done("排期已写入钉钉表格")
+                elif kind == "schedule_error":
+                    title, exc = payload
+                    step = self.app.sched_step
+                    step._set_busy("")
+                    step.summary.configure(text=f"{title}：{str(exc)[:100]}")
+                    self.app.status_done(f"{title}，详情见素材导入日志")
                 elif kind == "error":
                     self.running = False
-                    self.btn_run.state(["!disabled"])
-                    ui.error(self, "操作失败", str(payload))
+                    self.btn_next.state(["!disabled"])
+                    self.app.status_done("操作失败，详情见日志")
+                    ui.error(self, "操作失败", diag.body(payload, "操作失败"))
         except queue.Empty:
             pass
-        self.after(120, self._poll)
+        try:
+            self.app.after(120, self._poll)
+        except Exception:
+            pass
+
+
+class _ScanRow(tk.Canvas):
+    """第 3 步的一行（6 列：选 / 视频文件 / 款号 / 光合ID / 抖音ID / 状态）。"""
+
+    def __init__(self, master, panel: ImportStep, it, iid: str):
+        super().__init__(master, bg=T.CARD, highlightthickness=0, bd=0,
+                         height=ImportStep.ROW_H)
+        self.panel, self.it, self.iid = panel, it, iid
+        self.bind("<Configure>", lambda e: self.redraw())
+        self.bind("<Button-1>", self._click)
+        self.configure(cursor="hand2")
+
+    def _geometry(self):
+        W = self.winfo_width()
+        pad, gap = 14, 8
+        w = [52, 0, 112, 150, 150, 176]
+        fixed = sum(x for x in w)
+        w[1] = max(120, W - pad * 2 - (fixed - 0) - gap * 5)
+        x = [pad]
+        for i in range(6):
+            x.append(x[-1] + w[i] + gap)
+        return x, w
+
+    def redraw(self):
+        self.delete("all")
+        W, H = self.winfo_width(), self.winfo_height()
+        if W < 40:
+            return
+        x, _w = self._geometry()
+        on = bool(self.panel.checked.get(self.iid))
+        # 勾选框
+        bx, by = x[0] + 2, H / 2 - 8.5
+        if on:
+            T.round_rect(self, bx, by, bx + 17, by + 17, 5, fill=T.PRIMARY, outline=T.PRIMARY)
+            self.create_text(bx + 8.5, by + 9, text="✓", fill="#FFFFFF", font=T.f(11, "bold"))
+        else:
+            T.round_rect(self, bx, by, bx + 17, by + 17, 5, fill=T.CARD, outline="#D6D9E4")
+        # 文件名 + 主图状态
+        cy = H / 2
+        name = self.it.name
+        maxw = _w[1] - 6
+        while T.text_w(name, T.f(13, "bold")) > maxw and len(name) > 6:
+            name = name[:-2]
+        if name != self.it.name:
+            name = name + "…"
+        self.create_text(x[1], cy - 9, text=name, anchor="w", fill=T.TEXT, font=T.f(13, "bold"))
+        meta = ("主图已上传" if self.it.hit else "未上传主图") + "    " + _mb(self.it.size)
+        self.create_text(x[1], cy + 9, text=meta, anchor="w", fill=T.T4, font=T.f(11))
+        e = self.it.goods or {}
+        tb = e.get("光合商品ID") or "—"
+        dy = e.get("抖音商品ID") or "—"
+        self.create_text(x[2], cy, text=self.it.kuanhao or "-", anchor="w", fill=T.T2,
+                         font=T.f(11.8))
+        self.create_text(x[3], cy, text=tb, anchor="w",
+                         fill=T.T4 if tb == "—" else T.T2, font=T.f(11.8))
+        self.create_text(x[4], cy, text=dy, anchor="w",
+                         fill=T.T4 if dy == "—" else T.T2, font=T.f(11.8))
+        # 状态胶囊
+        ok = bool(self.it.hit)
+        txt = "就绪" if ok else ((self.it.note or "缺商品主图")[:14])
+        fnt = T.f(11.5)
+        pw = T.text_w(txt, fnt) + 18
+        px = x[5]
+        T.round_rect(self, px, cy - 12, px + pw, cy + 12, 9,
+                     fill=T.GREEN_SOFT if ok else T.RED_SOFT, outline="")
+        self.create_text(px + 9, cy, text=txt, anchor="w",
+                         fill="#12795A" if ok else T.RED, font=fnt)
+        # 底部分隔线
+        self.create_line(0, H - 1, W, H - 1, fill=T.LINE2)
+
+    def _click(self, _e=None):
+        self.panel._toggle(self.iid)
+
+
+# ==================================================================== 第 4 步
+class SchedStep:
+    """第 4 步卡片：每日条数 + 首日 + 生成排期并预览 + 排期表。"""
+
+    COLS = [("排序", 52), ("款号 / 标题", 150), ("发布平台", 130),
+            ("活动关键词", 130), ("光合AI标注", 104), ("抖音AI标注", 104),
+            ("定时发布时间", 130), ("状态", 0)]
+
+    def __init__(self, app) -> None:
+        self.app = app
+        self.import_step: ImportStep = app.tab_import
+        st = _load_state()
+        self.n_var = tk.StringVar(value=str(st.get("per_day") or ps.PER_DAY))
+        # 首日最早是明天（光合不支持当天定时）；状态文件里存的旧日期要纠正
+        import datetime as _dt
+        _base = str(st.get("base_date") or "")
+        try:
+            _d = _dt.date.fromisoformat(_base)
+        except Exception:
+            _d = None
+        if _d is None or _d < ps.review_date():
+            _base = ps.review_date().strftime("%Y-%m-%d")
+        self.date_var = tk.StringVar(value=_base)
+        self._plan: list[dict] = []
+        self._plan_written = False
+        self._pv_payload = None
+        self._busy = False
+        self.writing = False
+
+        self.card = T.Card(app.stage, pad=0, shadow=False)
+        head, act = T.panel_head(
+            self.card.body, "第 4 步", "定日期和条数",
+            "光合按「排序」依次分配时间点；抖音不吃定时，点发布就发")
+        self.btn_write = T.Btn(act, "写入钉钉表格 →", self._primary, kind="primary")
+        self.btn_write.pack(side="left")
+
+        body = tk.Frame(self.card.body, bg=T.CARD)
+        body.pack(fill="both", expand=True)
+
+        form = tk.Frame(body, bg=T.CARD)
+        form.pack(fill="x", padx=16, pady=(14, 0))
+        # 每日条数
+        nbox = tk.Frame(form, bg=T.CARD)
+        nbox.pack(side="left")
+        tk.Label(nbox, text="每日条数", bg=T.CARD, fg=T.T4, font=T.f(11.5),
+                 anchor="w").pack(fill="x", pady=(0, 7))
+        nrow = tk.Frame(nbox, bg=T.CARD)
+        nrow.pack()
+        T.Btn(nrow, "−", lambda: self._bump(-1), size="sm", padx=8).pack(side="left")
+        nfix = tk.Frame(nrow, bg=T.CARD, width=56, height=28)
+        nfix.pack(side="left", padx=6)
+        nfix.pack_propagate(False)
+        self.n_entry = tk.Entry(nfix, textvariable=self.n_var, justify="center",
+                                relief="flat", bg="#FCFCFE", fg=T.T2, font=T.f(12.5),
+                                highlightthickness=1, highlightbackground=T.LINE,
+                                highlightcolor=T.PRIMARY_LINE, insertbackground=T.TEXT)
+        self.n_entry.pack(fill="both", expand=True)
+        T.Btn(nrow, "＋", lambda: self._bump(1), size="sm", padx=8).pack(side="left")
+        tk.Label(form, text=f"{ps.SLOT_START.strftime('%H:%M')} 起每 {ps.SLOT_STEP_MIN} "
+                            f"分钟一条（最多 {ps.MAX_PER_DAY} 条）",
+                 bg=T.CARD, fg=T.T4, font=T.f(11.5)).pack(side="left", padx=(18, 0),
+                                                          pady=(20, 0))
+        # 首日
+        dbox = tk.Frame(form, bg=T.CARD)
+        dbox.pack(side="left", padx=(18, 0))
+        tk.Label(dbox, text="首日", bg=T.CARD, fg=T.T4, font=T.f(11.5),
+                 anchor="w").pack(fill="x", pady=(0, 7))
+        drow = tk.Frame(dbox, bg=T.CARD)
+        drow.pack()
+        dfix = tk.Frame(drow, bg=T.CARD, width=132, height=34)
+        dfix.pack(side="left")
+        dfix.pack_propagate(False)
+        self.date_entry = tk.Entry(dfix, textvariable=self.date_var,
+                                   justify="left", relief="flat", bg="#FCFCFE", fg=T.T2,
+                                   font=T.f(12.5), highlightthickness=1,
+                                   highlightbackground=T.LINE,
+                                   highlightcolor=T.PRIMARY_LINE, insertbackground=T.TEXT)
+        self.date_entry.pack(fill="both", expand=True)
+        self.date_entry.bind("<Button-1>", lambda e: self._pick_date())
+        self.date_btn = T.Btn(drow, "📅", self._pick_date)
+        self.date_btn.pack(side="left", padx=(6, 0))
+        self.btn_plan = T.Btn(form, "生成排期并预览", self._schedule, kind="accent",
+                              size="lg")
+        self.btn_plan.pack(side="left", padx=(18, 0))
+
+        note = tk.Frame(body, bg="#F4F7FE", highlightthickness=1,
+                        highlightbackground="#E1E8F8", bd=0)
+        note.pack(fill="x", padx=16, pady=(14, 0))
+        tk.Label(note, text="光合不支持当天定时，首日最早是明天。点【生成排期并预览】可以在弹窗里看大图、"
+                            "勾每个平台、分配活动关键词、核对每一条的时间。",
+                 bg="#F4F7FE", fg="#3B4A66", font=T.f(11.8), anchor="w",
+                 justify="left").pack(fill="x", padx=12, pady=9)
+
+        wrap = tk.Frame(body, bg=T.CARD)
+        wrap.pack(fill="both", expand=True, padx=16, pady=(8, 14))
+        top = tk.Frame(wrap, bg=T.CARD)
+        top.pack(fill="x", pady=(6, 6))
+        tk.Label(top, text="本次排期", bg=T.CARD, fg=T.T4, font=T.f(11.5)).pack(side="left")
+        self.summary = tk.Label(top, text="还没生成", bg=T.CARD, fg=T.T4, font=T.f(11.5))
+        self.summary.pack(side="left", padx=(10, 0))
+
+        table = tk.Frame(wrap, bg=T.CARD, highlightthickness=1,
+                         highlightbackground=T.LINE, bd=0)
+        table.pack(fill="both", expand=True)
+        self.head = T.ListHead(table, [(t, w) for t, w in self.COLS], h=30, padx=10)
+        self.head.pack(fill="x", padx=(0, 9))
+        self.rows = T.VScroll(table, bg=T.CARD)
+        self.rows.pack(fill="both", expand=True)
+        tk.Label(self.rows.inner, text="点【生成排期并预览】看会排到哪天几点",
+                 bg=T.CARD, fg=T.T4, font=T.f(11.8)).pack(pady=26)
+
+    # ---------- 动作 ----------
+    def _bump(self, delta: int) -> None:
+        try:
+            cur = int(str(self.n_var.get()).strip())
+        except ValueError:
+            cur = 1
+        self.n_var.set(str(max(1, min(ps.DAY_LIMIT, cur + delta))))
+
+    def _pick_date(self) -> None:
+        from .datepicker import DatePicker
+        DatePicker(self.app, self.date_var, min_date=ps.review_date(),
+                   anchor=self.date_btn)
+
+    def _schedule(self) -> None:
+        if self._busy:
+            return
+        folder = self.import_step.folder_var.get().strip()
+        try:
+            per_day = int(str(self.n_var.get()).strip())
+        except ValueError:
+            ui.warn(self.import_step, "条数不对", "每日条数要填数字")
+            return
+        base = self.date_var.get().strip()
+        self._set_busy("扫描中…")
+        self.app.status("正在读取素材文件夹…")
+
+        def scan():
+            try:
+                path = Path(folder)
+                if not path.is_dir():
+                    raise pb.BatchError(f"文件夹不可达：{folder}")
+                items = mi.scan_folder(path)
+            except Exception as exc:
+                self.import_step.q.put(("log", f"读取文件夹失败：{exc}"))
+                self.import_step.q.put(("schedule_error", ("读取文件夹失败", exc)))
+                return
+            self.app._ui(lambda: self._confirm_scan(folder, per_day, base, items))
+
+        threading.Thread(target=scan, daemon=True).start()
+
+    def _set_busy(self, label: str, *, writing: bool = False) -> None:
+        self._busy = bool(label)
+        self.writing = writing
+        state = ["disabled"] if label else ["!disabled"]
+        self.btn_plan.state(state)
+        self.btn_write.state(state)
+        self.btn_write.set_text(label or ("下一步：检查内容 →" if self._plan_written else "写入钉钉表格 →"))
+
+    def _confirm_scan(self, folder, per_day, base, items) -> None:
+        chk = pb.check_count(len(items), per_day)
+        if not chk["enough"]:
+            self._set_busy("")
+            self.app.status_done("视频不足")
+            ui.error(self.import_step, "视频不足", chk["message"])
+            return
+        if chk["kind"] == "over" and not ui.confirm(self.import_step, "确认取前几条", chk["message"]):
+            self._set_busy("")
+            self.app.status_done("已取消生成排期")
+            return
+        _save_state({"folder": folder, "per_day": per_day, "base_date": base})
+        self.app.status("生成排期：扫文件夹 → 查对应表 → 算时间 → 取预览图…")
+        threading.Thread(target=self._worker, args=(items, per_day, base), daemon=True
+                         ).start()
+
+    def _worker(self, items: list, per_day: int, base: str) -> None:
+        q = self.import_step.q
+        try:
+            q.put(("log", f"扫到 {len(items)} 个视频，正在查「商品对应表」…"))
+            goods = mi.resolve_goods(
+                items, progress=lambda i, n, kh: q.put(("scan_prog", (i, n, kh))))
+            mi.annotate(items, goods)
+            res = pb.build_from_scan(items, per_day, base)
+            # 只读回本批要排的这些行
+            labels = ailabel.load_for([p.get("recordId", "") for p in res["plan"]])
+            for p in res["plan"]:
+                raw = labels.get(p.get("recordId", "")) or {}
+                # 定稿 B：表里空的 = 不标注
+                p["_ai_t"] = ailabel.checked(raw.get("tmall", ""))
+                p["_ai_d"] = ailabel.checked(raw.get("douyin", ""))
+            kuanhaos = [p.get("款号", "") for p in res["plan"]]
+            imgs = thumbs.prepare_cover(kuanhaos, 96, 128)
+            try:
+                names = [n for n in dict.fromkeys(activity.names()) if n]
+            except Exception:
+                names = []
+            q.put(("preview", (res, {k: (str(v) if v else None) for k, v in imgs.items()},
+                                names, items)))
+        except Exception as exc:  # noqa: BLE001
+            q.put(("log", "❌ 生成排期失败"))
+            for line in diag.log_lines(exc):
+                q.put(("log", line))
+            q.put(("schedule_error", ("生成排期失败", exc)))
+
+    def _primary(self) -> None:
+        if self._busy:
+            return
+        if self._plan_written:
+            self.app.after_step(4, 5)
+            return
+        if self._plan and self._pv_payload:
+            self._open_preview(self._pv_payload)
+            return
+        self._schedule()
+
+    def _open_preview(self, payload) -> None:
+        res, imgs = payload[0], payload[1]
+        names = payload[2] if len(payload) > 2 else None
+        if payload is not self._pv_payload:
+            self._plan_written = False
+            self.btn_write.set_text("写入钉钉表格 →")
+        self._plan = res["plan"]
+        self._pv_payload = payload
+        self._render_plan()
+        SchedPreview(self, res, imgs, names).show()
+
+    def _render_plan(self) -> None:
+        for w in self.rows.inner.winfo_children():
+            w.destroy()
+        if not self._plan:
+            tk.Label(self.rows.inner, text="点【生成排期并预览】看会排到哪天几点",
+                     bg=T.CARD, fg=T.T4, font=T.f(11.8)).pack(pady=26)
+            self.summary.configure(text="还没生成")
+            return
+        for i, p in enumerate(self._plan):
+            _PlanRow(self.rows.inner, p, self._plan_written, i).pack(fill="x")
+        a, b = self._plan[0].get("text", ""), self._plan[-1].get("text", "")
+        self.summary.configure(text=f"{len(self._plan)} 条：{a} → {b}（每 30 分钟一条）")
+
+    def _after_write(self, prefs: dict) -> None:
+        self._plan_written = True
+        self.app.review_step._loaded_once = False
+        # 记住「刚刚写入的是哪一批」：第 5/6/7 步只回读这些行
+        try:
+            batchlog.save(list(prefs.keys()),
+                          meta={"count": len(self._plan),
+                                "base_date": self._pv_payload[0]["base_date"]})
+        except Exception:
+            pass
+        self.btn_write.set_text("下一步：检查内容 →")
+        self.btn_write.set_command(self._primary)
+        self._render_plan()
+        # 平台闸同步：这次写了哪些平台，后面所有步骤就只发这些
+        for key in ("tmall", "douyin"):
+            any_on = any(bool(f.get(key)) for f in prefs.values()) if prefs else True
+            self.app.plat[key] = any_on
+        self.app.refresh_chips()
+        try:
+            self.app.tab_publish.reload_prefs()
+        except Exception:
+            pass
+
+
+class _PlanRow(tk.Canvas):
+    COLS = SchedStep.COLS
+
+    def __init__(self, master, plan: dict, written: bool, idx: int):
+        super().__init__(master, bg=T.CARD if idx % 2 == 0 else "#FAFAFC",
+                         highlightthickness=0, bd=0, height=44)
+        self.p, self.written, self.idx = plan, written, idx
+        self.bind("<Configure>", lambda e: self.redraw())
+
+    def redraw(self):
+        self.delete("all")
+        W, H = self.winfo_width(), self.winfo_height()
+        if W < 40:
+            return
+        pad, gap = 10, 8
+        widths = [52, 150, 130, 130, 104, 104, 130, 0]
+        widths[7] = max(60, W - pad * 2 - sum(widths[:7]) - gap * 7)
+        x = [pad]
+        for i in range(8):
+            x.append(x[-1] + widths[i] + gap)
+        cy = H / 2
+        p = self.p
+        self.create_text(x[0], cy, text=str(p.get("排序", "")), anchor="w", fill=T.T2,
+                         font=T.fm(11.8))
+        self.create_text(x[1], cy - 8, text=p.get("款号") or "-", anchor="w", fill=T.TEXT,
+                         font=T.f(12, "bold"))
+        title = (p.get("标题") or "")
+        while T.text_w(title, T.f(11.5)) > widths[1] - 6 and len(title) > 4:
+            title = title[:-2]
+        self.create_text(x[1], cy + 9,
+                         text=title + ("…" if title != (p.get("标题") or "") else ""),
+                         anchor="w", fill=T.T4, font=T.f(11.5))
+        plats = " / ".join([n for n, on in (("光合", p.get("tmall")), ("抖音", p.get("douyin")))
+                            if on]) or "—"
+        self.create_text(x[2], cy, text=plats, anchor="w", fill=T.T2, font=T.f(11.8))
+        self.create_text(x[3], cy, text=(p.get("关键词") or "").strip() or "—", anchor="w",
+                         fill=T.T2, font=T.f(11.8))
+        # 两列 AI 标注（光合 / 抖音 各一列，和主表字段一一对应）
+        for i, key in enumerate(("tmall", "douyin")):
+            on = bool(p.get("_ai_t" if key == "tmall" else "_ai_d"))
+            txt = "需要标注" if on else "不标注"
+            self.create_text(x[4 + i], cy, text=txt, anchor="w",
+                             fill="#B45309" if on else T.T4, font=T.f(11.8, "bold" if on else ""))
+        self.create_text(x[6], cy, text=p.get("hm") or p.get("text", ""), anchor="w",
+                         fill=T.T2, font=T.f(11.8))
+        txt = "已写入" if self.written else "待写入"
+        fnt = T.f(10.5)
+        pw = T.text_w(txt, fnt) + 16
+        T.round_rect(self, x[7], cy - 10, x[7] + pw, cy + 10, 9,
+                     fill=T.GREEN_SOFT if self.written else T.PRIMARY_SOFT, outline="")
+        self.create_text(x[7] + 8, cy, text=txt, anchor="w",
+                         fill="#12795A" if self.written else T.PRIMARY, font=fnt)
+        self.create_line(10, H - 1, W - 10, H - 1, fill=T.LINE2)
+
+
+# ==================================================================== 排期预览弹窗
+class SchedPreview(T.Modal):
+    """1176×752 的排期预览：看大图、勾平台、分配关键词、核对时间。
+
+    性能：图片按款号缓存、行控件只建一次；勾平台/批量只重画对应的小方块，
+    不再整表重建（26 行整表重建约 300 个控件，点一下要卡半秒）。
+    """
+
+    def __init__(self, step: SchedStep, res: dict, imgs: dict, names=None):
+        super().__init__(step.app, 1176, 752, mask=True)
+        self.step = step
+        self.app = step.app
+        self.res, self.imgs = res, imgs
+        self.plan: list[dict] = res["plan"]
+        self._img_cache: dict[str, object] = {}
+        self._rowrefs: list[dict] = []
+        self._pending: list[tuple[int, dict]] = []
+        saved = platpref.load()
+        if names is None:
+            try:
+                names = [n for n in dict.fromkeys(activity.names()) if n]
+            except Exception:
+                names = []
+        self._kw_names = list(names)
+
+        for p in self.plan:
+            rid = p.get("recordId", "")
+            pref = saved.get(rid) or {}
+            dy_ok = bool(p.get("抖音可发"))
+            p.setdefault("_tmall", bool(pref.get("tmall", True)))
+            p.setdefault("_douyin", bool(pref.get("douyin", dy_ok)) and dy_ok)
+            p["_dy_ok"] = dy_ok
+            p.setdefault("_kw", (p.get("关键词") or "").strip())
+            p.setdefault("_ai_t", False)
+            p.setdefault("_ai_d", False)
+
+        self._kw_menu = tk.Menu(self, tearoff=0)
+        for name in ["（空）"] + self._kw_names:
+            self._kw_menu.add_command(label=name,
+                                      command=lambda n=name: self._pick_kw(n))
+        self._kw_target = None
+        self._build_head_bar()
+        self._build_table()
+        self._build_foot()
+        self._start_render()
+
+    # ---------- 头部 + 工具行 ----------
+    def _build_head_bar(self):
+        head = tk.Frame(self.body, bg=T.CARD)
+        head.pack(fill="x", padx=18, pady=(15, 10))
+        n = len(self.plan)
+        a, b = self.plan[0].get("text", ""), self.plan[-1].get("text", "")
+        title = tk.Frame(head, bg=T.CARD)
+        title.pack(fill="x")
+        tk.Label(title, text=f"定时排期预览 · {n} 条 · 首日 {self.res['base_date']}",
+                 bg=T.CARD, fg=T.TEXT, font=T.f(15.5, "bold"), anchor="w").pack(side="left")
+        x = tk.Label(title, text="✕", bg="#F6F7FA", fg=T.T2, font=T.f(13), width=3,
+                     pady=3, cursor="hand2")
+        x.pack(side="right")
+        x.bind("<Button-1>", lambda e: self.close())
+        tk.Label(head, text=f"{n} 条：{a} → {b}（每 30 分钟一条）", bg=T.CARD, fg=T.T4,
+                 font=T.f(11.8), anchor="w").pack(fill="x", pady=(4, 0))
+        tk.Label(head, text="确认后写入主表「定时发布」；平台勾选决定 ③ 发布时发哪几个平台；"
+                            "AI 标注写「光合AI标注 / 抖音AI标注」两列（只写和表里不一样的）。",
+                 bg=T.CARD, fg=T.T4, font=T.f(11.8), anchor="w").pack(fill="x", pady=(4, 0))
+        tk.Frame(self.body, bg=T.LINE2, height=1).pack(fill="x")
+        # 标题区可拖动（无系统标题栏）
+        self.make_draggable(head, title)
+
+        sbar = tk.Frame(self.body, bg=T.CARD)
+        sbar.pack(fill="x", padx=18, pady=(0, 11))
+        tk.Label(sbar, text="平台：", bg=T.CARD, fg=T.T3, font=T.f(12)).pack(side="left")
+        for txt, fn in (("全选光合", lambda: self._set_plats("tmall", True)),
+                        ("全选抖音", lambda: self._set_plats("douyin", True)),
+                        ("只发光合", self._only_tmall),
+                        ("清空平台", lambda: self._set_plats("", False))):
+            T.Btn(sbar, txt, fn, size="sm").pack(side="left", padx=(0, 8))
+        tk.Label(sbar, text="AI 标注：", bg=T.CARD, fg="#B45309", font=T.f(12)
+                 ).pack(side="left", padx=(16, 0))
+        T.Btn(sbar, "全部标注", lambda: self._set_ai(True), size="sm").pack(side="left", padx=(0, 8))
+        T.Btn(sbar, "全部不标注", lambda: self._set_ai(False), size="sm").pack(side="left")
+        self.ai_stat = tk.Label(sbar, text="", bg=T.CARD, fg=T.T4, font=T.f(11.5))
+        self.ai_stat.pack(side="left", padx=(10, 0))
+        tk.Label(sbar, text="活动关键词：", bg=T.CARD, fg=T.T3, font=T.f(12)
+                 ).pack(side="left", padx=(16, 0))
+        self.kw_box = ttk.Combobox(sbar, state="readonly", width=14,
+                                   values=["（空）"] + self._kw_names)
+        self.kw_box.current(0)
+        self.kw_box.pack(side="left", padx=(0, 6))
+        T.Btn(sbar, "全部设为这个", self._kw_all, size="sm").pack(side="left", padx=(0, 8))
+        T.Btn(sbar, "按顺序轮流分配", self._kw_round, size="sm").pack(side="left")
+        self.only_empty = T.Check(sbar, "只改空着的行", value=True)
+        self.only_empty.pack(side="left", padx=(10, 0))
+        tk.Frame(self.body, bg=T.LINE2, height=1).pack(fill="x")
+
+    # ---------- 表头 + 表体 ----------
+    HEAD = [("排序", 46), ("图片", 112), ("款号 / 标题", 0), ("发布平台", 132),
+            ("光合AI标注", 100), ("抖音AI标注", 100), ("活动关键词", 170),
+            ("定时发布时间", 140)]
+
+    def _build_table(self):
+        area = tk.Frame(self.body, bg=T.CARD)
+        area.pack(fill="both", expand=True, padx=18, pady=(0, 8))
+        head = tk.Frame(area, bg=T.HEAD_BG, height=30)
+        head.pack(fill="x")
+        head.pack_propagate(False)
+        for col, (txt, w) in enumerate(self.HEAD):
+            lbl = tk.Label(head, text=txt, bg=T.HEAD_BG,
+                           fg="#B45309" if "AI标注" in txt else T.HEAD_FG,
+                           font=T.f(11, "bold"), anchor="w")
+            if w:
+                lbl.place(x=8 + sum(h[1] for h in self.HEAD[:col]) + 8 * col, y=8)
+            else:
+                lbl.place(x=8 + sum(h[1] for h in self.HEAD[:col]) + 8 * col, y=8)
+        self.rows = T.VScroll(area, bg=T.CARD)
+        self.rows.pack(fill="both", expand=True)
+
+    def _build_foot(self):
+        tk.Frame(self.body, bg=T.LINE2, height=1).pack(fill="x", side="bottom")
+        foot = tk.Frame(self.body, bg="#FCFCFE")
+        foot.pack(fill="x", side="bottom")
+        inner = tk.Frame(foot, bg="#FCFCFE")
+        inner.pack(fill="x", padx=18, pady=12)
+        self.btn_write = T.Btn(inner, "写入表格", self._write, kind="accent", size="md",
+                               padx=26)
+        self.btn_write.pack(side="right")
+        T.Btn(inner, "取消", self.close).pack(side="right", padx=(0, 8))
+
+    # ---------- 渲染（分批，先出窗口再填行） ----------
+    def _start_render(self):
+        for w in self.rows.inner.winfo_children():
+            w.destroy()
+        self._rowrefs = []
+        self._pending = list(enumerate(self.plan))
+        self._flush()
+
+    def _flush(self):
+        for _ in range(6):
+            if not self._pending:
+                return
+            idx, p = self._pending.pop(0)
+            self._row(p, idx).pack(fill="x")
+        if self._pending:
+            self.after(1, self._flush)
+
+    def _img(self, kh: str):
+        kh = (kh or "").strip()
+        if kh in self._img_cache:
+            return self._img_cache[kh]
+        img = None
+        path = self.imgs.get(kh)
+        if path and Path(path).is_file():
+            try:
+                img = tk.PhotoImage(file=path)
+            except Exception:
+                img = None
+        self._img_cache[kh] = img
+        return img
+
+    def _row(self, p: dict, idx: int) -> tk.Frame:
+        bg = T.CARD if idx % 2 == 0 else "#FAFAFC"
+        row = tk.Frame(self.rows.inner, bg=bg, height=144)
+        row.pack_propagate(False)
+        for col, w in ((0, 46), (1, 112), (3, 132), (4, 100), (5, 100),
+                       (6, 170), (7, 140)):
+            row.grid_columnconfigure(col, minsize=w, weight=0)
+        row.grid_columnconfigure(2, weight=1)
+        row.grid_rowconfigure(0, weight=1)
+
+        tk.Label(row, text=str(p.get("排序", "")), bg=bg, fg=T.T3, font=T.fm(12),
+                 anchor="nw").grid(row=0, column=0, sticky="nw", padx=(8, 0), pady=12)
+
+        cell = tk.Frame(row, bg=bg, width=112, height=144)
+        cell.grid(row=0, column=1, sticky="nw")
+        cell.grid_propagate(False)
+        img = self._img(p.get("款号", ""))
+        if img is not None:
+            lb = tk.Label(cell, image=img, bg=bg, bd=0, cursor="hand2")
+            lb.place(x=0, y=8)
+            lb.bind("<Button-1>", lambda e, s=self.imgs.get(p.get("款号", "")):
+                    self._open_image(s))
+        else:
+            ph = tk.Frame(cell, bg="#F5F6FA", width=96, height=128)
+            ph.place(x=0, y=8)
+            ph.pack_propagate(False)
+            tk.Label(ph, text="无图\n(款号缺主图)", bg="#F5F6FA", fg=T.T4, font=T.f(11),
+                     justify="center").pack(expand=True)
+
+        info = tk.Frame(row, bg=bg)
+        info.grid(row=0, column=2, sticky="nsew", padx=(8, 0), pady=10)
+        tk.Label(info, text=p.get("款号") or "-", bg=bg, fg=T.TEXT, font=T.f(12, "bold"),
+                 anchor="w").pack(fill="x")
+        tk.Label(info, text=p.get("标题") or "", bg=bg, fg=T.T3, font=T.f(11.5),
+                 anchor="w", justify="left", wraplength=330).pack(fill="x", pady=(2, 0))
+
+        plats = tk.Frame(row, bg=bg)
+        plats.grid(row=0, column=3, sticky="nw", pady=10)
+        cv_t = self._mk_pcb(plats, p, "tmall", "光合", True)
+        cv_t.pack(anchor="w")
+        lbl_dy = "抖音" if p["_dy_ok"] else "抖音（无商品ID）"
+        cv_d = self._mk_pcb(plats, p, "douyin", lbl_dy, bool(p["_dy_ok"]))
+        cv_d.pack(anchor="w", pady=(2, 0))
+
+        # 两列 AI 标注：光合 / 抖音 各一列，跟平台可用性联动
+        ai_t = tk.Frame(row, bg=bg)
+        ai_t.grid(row=0, column=4, sticky="nw", pady=10)
+        cv_at = self._mk_aib(ai_t, p, "tmall", "标注含AI生成", True)
+        cv_at.pack(anchor="w")
+        ai_d = tk.Frame(row, bg=bg)
+        ai_d.grid(row=0, column=5, sticky="nw", pady=10)
+        cv_ad = self._mk_aib(ai_d, p, "douyin", "标注含AI生成", bool(p["_dy_ok"]))
+        cv_ad.pack(anchor="w")
+
+        kwf = tk.Frame(row, bg=bg)
+        kwf.grid(row=0, column=6, sticky="nw", pady=12)
+        cb = tk.Canvas(kwf, width=160, height=28, bg=bg, highlightthickness=0, bd=0,
+                       cursor="hand2")
+        cb.pack(anchor="w")
+        _paint_kw(cb, p["_kw"])
+        cb.bind("<Button-1>", lambda e, p=p, cv=cb: self._open_kw_menu(p, cv))
+
+        tk.Label(row, text=p.get("text", ""), bg=bg, fg=T.T2, font=T.f(11.8),
+                 anchor="w").grid(row=0, column=7, sticky="nw", pady=12, padx=(0, 8))
+
+        tk.Frame(row, bg=T.LINE2, height=1).grid(row=1, column=0, columnspan=8, sticky="ew")
+        self._rowrefs.append({"p": p, "tm": cv_t, "dy": cv_d, "kw": cb,
+                              "lbl_t": "光合", "lbl_d": lbl_dy, "dy_ok": bool(p["_dy_ok"]),
+                              "ai_t": cv_at, "ai_d": cv_ad})
+        self._update_stat()
+        return row
+
+    # ---------- 平台小方块 ----------
+    def _mk_pcb(self, parent, p, key, label, enabled) -> tk.Canvas:
+        fnt = T.f(12)
+        w = 16 + 6 + T.text_w(label, fnt)
+        cv = tk.Canvas(parent, bg=parent["bg"], highlightthickness=0, bd=0, width=w,
+                       height=22)
+        self._paint_pcb(cv, p, key, label, enabled)
+        if enabled:
+            cv.configure(cursor="hand2")
+            cv.bind("<Button-1>", lambda e: self._toggle_plat(p, key))
+        return cv
+
+    def _paint_pcb(self, cv, p, key, label, enabled):
+        cv.delete("all")
+        fnt = T.f(12)
+        on = bool(p["_" + key]) if enabled else False
+        if enabled:
+            T.round_rect(cv, 0, 4, 14, 18, 4, fill=T.PRIMARY if on else T.CARD,
+                         outline=T.PRIMARY if on else "#D6D9E4")
+            if on:
+                cv.create_text(7, 11, text="✓", fill="#FFFFFF", font=T.f(9, "bold"))
+            cv.create_text(20, 11, text=label, anchor="w", fill=T.T2, font=fnt)
+        else:
+            T.round_rect(cv, 0, 4, 14, 18, 4, fill="#F1F2F7", outline="#E3E5EE")
+            cv.create_text(20, 11, text=label, anchor="w", fill="#B9BDC9", font=fnt)
+
+    def _toggle_plat(self, p, key):
+        if key == "douyin" and not p["_dy_ok"]:
+            return
+        p["_" + key] = not p["_" + key]
+        self._repaint_row(p)
+
+    def _repaint_row(self, p):
+        for ref in self._rowrefs:
+            if ref["p"] is p:
+                self._paint_pcb(ref["tm"], p, "tmall", ref["lbl_t"], True)
+                self._paint_pcb(ref["dy"], p, "douyin", ref["lbl_d"], ref["dy_ok"])
+                return
+
+    def _repaint_all(self):
+        for ref in self._rowrefs:
+            p = ref["p"]
+            self._paint_pcb(ref["tm"], p, "tmall", ref["lbl_t"], True)
+            self._paint_pcb(ref["dy"], p, "douyin", ref["lbl_d"], ref["dy_ok"])
+
+    def _mk_aib(self, parent, p, key, label, enabled) -> tk.Canvas:
+        fnt = T.f(11.5)
+        w = 16 + 6 + T.text_w(label, fnt)
+        cv = tk.Canvas(parent, bg=parent["bg"], highlightthickness=0, bd=0, width=w,
+                       height=22)
+        self._paint_aib(cv, p, key, label, enabled)
+        if enabled:
+            cv.configure(cursor="hand2")
+            cv.bind("<Button-1>", lambda e, p=p, k=key: self._toggle_ai(p, k))
+        return cv
+
+    def _paint_aib(self, cv, p, key, label, enabled):
+        """AI 标注方块：勾上=橙色（和平台的紫色区分开）。"""
+        cv.delete("all")
+        sk = "_ai_t" if key == "tmall" else "_ai_d"
+        on = bool(p.get(sk)) if enabled else False
+        if enabled:
+            T.round_rect(cv, 0, 4, 14, 18, 4, fill=T.ORANGE if on else T.CARD,
+                         outline=T.ORANGE if on else "#F0C89A")
+            if on:
+                cv.create_text(7, 11, text="✓", fill="#FFFFFF", font=T.f(9, "bold"))
+            cv.create_text(20, 11, text=label, anchor="w",
+                           fill="#B45309" if on else T.T2, font=T.f(11.5))
+        else:
+            T.round_rect(cv, 0, 4, 14, 18, 4, fill="#F1F2F7", outline="#E3E5EE")
+            cv.create_text(20, 11, text="抖音不可发", anchor="w", fill="#B9BDC9",
+                           font=T.f(11.5))
+
+    def _toggle_ai(self, p, key):
+        if key == "douyin" and not p["_dy_ok"]:
+            self.app.toast("这一行抖音发不了，不用标抖音那列")
+            return
+        sk = "_ai_t" if key == "tmall" else "_ai_d"
+        p[sk] = not bool(p.get(sk))
+        self._repaint_ai(p)
+        self._update_stat()
+
+    def _repaint_ai(self, p):
+        for ref in self._rowrefs:
+            if ref["p"] is p:
+                self._paint_aib(ref["ai_t"], p, "tmall", "标注含AI生成", True)
+                self._paint_aib(ref["ai_d"], p, "douyin", "标注含AI生成",
+                                bool(p["_dy_ok"]))
+                return
+
+    def _set_ai(self, val: bool):
+        for p in self.plan:
+            p["_ai_t"] = bool(val)
+            p["_ai_d"] = bool(val) and bool(p["_dy_ok"])
+        for ref in self._rowrefs:
+            p = ref["p"]
+            self._paint_aib(ref["ai_t"], p, "tmall", "标注含AI生成", True)
+            self._paint_aib(ref["ai_d"], p, "douyin", "标注含AI生成", bool(p["_dy_ok"]))
+        self._update_stat()
+
+    def _update_stat(self):
+        try:
+            t = sum(1 for p in self.plan if p.get("_ai_t"))
+            d = sum(1 for p in self.plan if p.get("_ai_d"))
+            self.ai_stat.configure(text=f"光合标注 {t} / {len(self.plan)}　抖音标注 {d}")
+        except Exception:
+            pass
+
+    # ---------- 批量 ----------
+    def _set_plats(self, key: str, val: bool):
+        for p in self.plan:
+            if key in ("", "tmall"):
+                p["_tmall"] = val
+            if key in ("", "douyin") and p["_dy_ok"]:
+                p["_douyin"] = val
+        self._repaint_all()
+
+    def _only_tmall(self):
+        for p in self.plan:
+            p["_tmall"] = True
+            p["_douyin"] = False
+        self._repaint_all()
+
+    def _open_kw_menu(self, p, cv):
+        self._kw_target = (p, cv)
+        try:
+            self._kw_menu.tk_popup(cv.winfo_rootx(), cv.winfo_rooty() + 28)
+        finally:
+            self._kw_menu.grab_release()
+
+    def _pick_kw(self, name: str):
+        if not self._kw_target:
+            return
+        p, cv = self._kw_target
+        p["_kw"] = "" if name == "（空）" else name
+        _paint_kw(cv, p["_kw"])
+
+    def _kw_value(self) -> str:
+        v = self.kw_box.get()
+        return "" if v == "（空）" else v
+
+    def _kw_all(self):
+        name = self._kw_value()
+        if not name:
+            self.app.toast("先在上面下拉里选一个活动关键词")
+            return
+        for ref in self._rowrefs:
+            p = ref["p"]
+            if self.only_empty.get() and p["_kw"]:
+                continue
+            p["_kw"] = name
+            _paint_kw(ref["kw"], name)
+
+    def _kw_round(self):
+        pool = [n for n in self._kw_names if n]
+        if not pool:
+            self.app.toast("表里「活动关键词」没有选项")
+            return
+        i = 0
+        for ref in self._rowrefs:
+            p = ref["p"]
+            if self.only_empty.get() and p["_kw"]:
+                continue
+            p["_kw"] = pool[i % len(pool)]
+            _paint_kw(ref["kw"], p["_kw"])
+            i += 1
+
+    def _open_image(self, src: str):
+        if not src:
+            return
+        try:
+            os.startfile(str(src))
+        except Exception as exc:  # noqa: BLE001
+            ui.warn(self, "打不开图片", diag.body(exc, "打不开图片"))
+
+    # ---------- 写入 ----------
+    def _write(self):
+        if self.step._busy:
+            return
+        plan = [p.copy() for p in self.plan]
+        prefs = {}
+        kws = []
+        for p in plan:
+            rid = p.get("recordId", "")
+            if not rid:
+                continue
+            prefs[rid] = {"tmall": bool(p["_tmall"]), "douyin": bool(p["_douyin"])}
+            cur = (p.get("关键词") or "").strip()
+            if p["_kw"] and p["_kw"] != cur:
+                kws.append((rid, p["_kw"]))
+            p["douyin"] = bool(p["_douyin"])
+            p["tmall"] = bool(p["_tmall"])
+            p["关键词"] = p["_kw"]
+        ai_pairs = [(p.get("recordId", ""),
+                     {"tmall": bool(p.get("_ai_t")), "douyin": bool(p.get("_ai_d"))})
+                     for p in plan if p.get("recordId", "")]
+        payload = self.step._pv_payload
+        items = payload[3] if payload and len(payload) > 3 else self.step.import_step.items
+        self.step._set_busy("写入中…", writing=True)
+        self.app.status(f"正在后台写入 {len(plan)} 条排期…")
+        self.close()
+        self.step.import_step._write_plan(plan, prefs, kws, ai_pairs=ai_pairs, scanned_items=items)
+
+
+# 兼容旧引用：原来写在面板里的写入流程，挪到 ImportStep
+def _noop():
+    return None
+
+
+def _paint_kw(cv, text: str) -> None:
+    """活动关键词小框（28 高、圆角 8、右侧 ▾）。"""
+    cv.delete("all")
+    T.round_rect(cv, 0, 0, 159, 27, 8, fill=T.CARD, outline=T.LINE)
+    label = text or "—"
+    fnt = T.f(11.5)
+    while T.text_w(label, fnt) > 128 and len(label) > 1:
+        label = label[:-1]
+    cv.create_text(8, 14, text=label, anchor="w", fill=T.T2, font=fnt)
+    cv.create_text(149, 14, text="▾", anchor="w", fill=T.T4, font=T.f(10))

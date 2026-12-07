@@ -21,14 +21,16 @@ from __future__ import annotations
 
 import csv
 import re
+import shutil
 import subprocess
 import urllib.request
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 
 from . import dws_client as dws
 from . import map_client as pmc
-from .settings import BASE_ID, MAIN_FIELD, MAIN_TABLE_ID, NO_WINDOW, work_dir
+from .settings import BASE_ID, MAIN_FIELD, MAIN_TABLE_ID, NO_WINDOW, bundled_dws_paths, dws_binary, work_dir
 
 # 款号：1~3 字母 + 6~9 数字
 KH_RE = re.compile(r"^([A-Z]{1,3}\d{6,9})")
@@ -37,12 +39,14 @@ SEQ_RE = re.compile(r"\((\d+)\)\s*$")
 
 VIDEO_EXTS = (".mp4", ".mov", ".m4v")
 
-# 三个平台的「失败原因」列 fieldId
+# 三个平台的「失败原因」列。
+# 小红书 2026-11-30 起改为手动发布，程序不再负责它，
+# 所以**不往小红书那列写任何东西**（更新行时顺手清空旧内容，免得留过时信息误导人工发布）。
 FAIL_FIELDS = [
     MAIN_FIELD["光合失败原因"],
     MAIN_FIELD["抖音失败原因"],
-    MAIN_FIELD["小红书失败原因"],
 ]
+XHS_FAIL_FIELD = MAIN_FIELD["小红书失败原因"]
 
 
 @dataclass
@@ -90,11 +94,30 @@ def scan_folder(folder: Path, recursive: bool = False) -> list[VideoItem]:
     return out
 
 
-def resolve_goods(items: list[VideoItem]) -> dict:
-    """给每个视频查「商品对应表」。返回 {款号: {ok, entry, reason}}"""
+def resolve_goods(items: list[VideoItem], progress=None) -> dict:
+    """按款号查「商品对应表」，返回 {款号: {ok, entry, reason}}。
+
+    progress(i, n, 款号)：每查完一个款号回调一次。这一步要读对照表、可能要联网，
+    是最慢的一段，界面必须能显示「第几个 / 共几个」，否则看着像卡死。
+    """
     res: dict[str, dict] = {}
-    for kh in sorted({i.kuanhao for i in items if i.kuanhao}):
-        res[kh] = pmc.lookup(kh)
+    khs = sorted({i.kuanhao for i in items if i.kuanhao})
+    for i, kh in enumerate(khs, 1):
+        hit = pmc.lookup(kh)
+        # 同款号多商品：两个平台各自按销量挑，不能拿一条记录顶两个平台
+        if hit.get("ok"):
+            entry = dict(hit.get("entry") or {})
+            for plat, field in (("tmall", "光合商品ID"), ("douyin", "抖音商品ID")):
+                g = pmc.goods_id_for(kh, plat)
+                if g.get("ok") and g.get("id"):
+                    entry[field] = g["id"]
+            hit = {"ok": True, "entry": entry, "reason": hit.get("reason")}
+        res[kh] = hit
+        if progress:
+            try:
+                progress(i, len(khs), kh)
+            except Exception:
+                pass
     return res
 
 
@@ -163,6 +186,8 @@ def _cells_with_note(it: VideoItem) -> dict:
     if it.note:
         for fid in FAIL_FIELDS:
             cells[fid] = it.note[:900]
+    # 小红书改为手动发布：程序不管它，那一列保持为空（别留旧提示误导人工发布）
+    cells[XHS_FAIL_FIELD] = ""
     return cells
 
 
@@ -170,6 +195,7 @@ def import_items(items: list[VideoItem], *, dry_run: bool = True) -> dict:
     """把选中的视频写进主表（每个视频一行）。
 
     已存在相同「视频绝对路径」的行 → **更新**那一行（补商品ID/主图），不重复建行。
+    rid_by_path 只包含本次输入中已确定 recordId 的路径；预演时仅包含已有行。
     """
     dup = existing_paths()
     plan, updates = [], []
@@ -182,23 +208,24 @@ def import_items(items: list[VideoItem], *, dry_run: bool = True) -> dict:
     created = 0
     new_ids: list[str] = []
     new_aligned: list[str] = []
+    rid_by_path = {it.abs_path: rid for rid, it in updates if rid}
     if not dry_run:
         if plan:
             res = dws.write_rows([{"cells": _cells_with_note(it)} for it in plan],
                                  MAIN_TABLE_ID, allow_write=True)
             created = res.get("written", len(plan))
-        # 不依赖 create 回执的 recordId 格式：按视频路径回读匹配，稳
-        path2rid = existing_paths()
-        # new_aligned 与 plan **一一对齐**（缺失的用空串占位），
-        # 调用方要按位置配对，不能用过滤后的 new_ids 去 zip plan（会错位）。
-        new_aligned = [path2rid.get(it.abs_path, "") for it in plan]
-        new_ids = [r for r in new_aligned if r]
+            # 按路径独立回读，不依赖 create 回执或记录顺序。
+            path2rid = existing_paths()
+            new_aligned = [path2rid.get(it.abs_path, "") for it in plan]
+            new_ids = [r for r in new_aligned if r]
+            # new_aligned 有空串占位，和 plan 配对时不会因中间缺行而错位。
+            rid_by_path.update((it.abs_path, rid) for it, rid in zip(plan, new_aligned) if rid)
         for rid, it in updates:
             dws.write_cells(rid, _cells_with_note(it), MAIN_TABLE_ID, allow_write=True)
     return {"planned": len(plan), "updated": len(updates),
             "created": created, "dry_run": dry_run,
             "plan": plan, "updates": updates,
-            "new_ids": new_ids, "new_aligned": new_aligned}
+            "new_ids": new_ids, "new_aligned": new_aligned, "rid_by_path": rid_by_path}
 
 
 # ---------------- 主图（抖店主图） ----------------
@@ -234,17 +261,11 @@ def catalog_pics(auto_fetch: bool = True, log=None, progress=None) -> dict:
 
 
 def shim_status() -> tuple[bool, str]:
-    """附件上传 / AI 生成需要 **dws shim**（dws.cmd）。
-
-    AppData 里那个 v1.0.60 的 dws.exe 没有 +attachment-put / +field-run-ai 这两个
-    shortcut，只有 shim 有。找不到 shim 时上面两步会**静默失败**，
-    所以要能在界面上明确告诉用户去装最新版「千问办公」。
-    """
+    """检查附件上传和 AI 生成实际使用的 dws。"""
     p = _shim_binary()
     if p:
         return True, p
-    return False, ("找不到 dws.cmd（支持附件上传 / AI 生成的 shim 版）。"
-                   "请安装最新版「千问办公」客户端，或把 dws.cmd 所在目录加入 PATH。")
+    return False, "缺少支持附件上传和 AI 字段的 dws。请运行 dws upgrade，或恢复 bin\\dws.exe。"
 
 
 def refresh_catalog(progress=None, log=None) -> int:
@@ -280,15 +301,24 @@ def download_pic(kuanhao: str, url: str) -> Path | None:
         return None
 
 
-def _shim_binary() -> str | None:
-    """找 dws shim（dws.cmd）。
+@lru_cache(maxsize=8)
+def _supports_shortcuts(path: str, modified_ns: int) -> bool:
+    # 用文件修改时间作为缓存键，升级后重新自检即可识别。
+    result = subprocess.run([path, "aitable", "--help"], capture_output=True,
+                            timeout=15, env=dws.clean_env(), creationflags=NO_WINDOW)
+    return result.returncode == 0 and all(
+        flag in result.stdout for flag in (b"+attachment-put", b"+field-run-ai"))
 
-    附件上传（+attachment-put）和 AI 生成（+field-run-ai）这两个 shortcut
-    **只有 shim 版有**（PATH 上的 dws.cmd → v1.0.69.2）；
-    AppData 里那个 v1.0.60 的 dws.exe 没有。所以这两步走 shim。
-    """
-    import shutil
-    return shutil.which("dws.cmd") or shutil.which("dws")
+
+def _shim_binary() -> str | None:
+    candidates = (dws_binary(), shutil.which("dws.cmd"), *bundled_dws_paths())
+    for path in dict.fromkeys(str(p) for p in candidates if p):
+        try:
+            if _supports_shortcuts(path, Path(path).stat().st_mtime_ns):
+                return path
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+    return None
 
 
 def attach_pic(record_id: str, pic_path: Path) -> bool:

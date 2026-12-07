@@ -1,16 +1,5 @@
-"""「③ 发布执行」面板（ttk.Frame）。
-
-发布动作不再经过钉钉表格里的「点击发布」按钮和后台轮询：
-这一页自己读主表、自己点名执行 mpau，点【发布选中的】即授权。
-
-安全默认值：
-- 「演练模式（不真发）」默认**不勾** → 不勾就是真发；
-  勾上则只填表不提交。
-- 小红书那一路脚本**只填表并弹窗**，最后「发布」必须真人点
-  （平台 2026-03 治理公告把"工具自动发布笔记"列为治理对象）。
-- 商品ID 只认「商品对应表」，查不到就拒绝发布并标【请更新商品对照表】。
-- 「写回表格状态」可关：关掉就只看界面结果，不动钉钉主表。
-"""
+# -*- coding: utf-8 -*-
+"""第 6 步 · 核对发布内容；第 7 步 · 发布执行（共用一套 9 列清单与勾选状态）。"""
 from __future__ import annotations
 
 import contextlib
@@ -18,272 +7,578 @@ import io
 import queue
 import threading
 import tkinter as tk
-from tkinter import messagebox, ttk
-from tkinter.scrolledtext import ScrolledText
 
-from .publish import executor as ex
-from .publish.platforms import PLATFORM_ORDER
+from . import batchlog
+from . import diag
+from . import env_check
+from . import theme as T
+from . import thumbs
 from . import ui_mode as ui
-from .settings import (chromium_path, douyin_shop_cookie, ffmpeg_exe,
-                       mpau_cookie, mpau_exe)
+from .publish import executor as ex
+from .publish import platpref
+from .publish.platforms import PLATFORM_ORDER
+from .settings import DISABLED_PLATFORMS
 
 PLAT_LABEL = {"tmall": "光合", "douyin": "抖音", "xiaohongshu": "小红书"}
-# 三个平台勾选列在 Treeview 里的位置（#1 起算）
-PLAT_COL = {"tmall": "#5", "douyin": "#6", "xiaohongshu": "#7"}
+PLAT_SEL = [k for k in PLATFORM_ORDER if k not in DISABLED_PLATFORMS]
 
 
-def _age_days(path) -> "int | None":
-    """cookie 文件多久之前更新的（天）。用来提示"该重新扫码了"。"""
-    try:
-        import time
-        return int((time.time() - path.stat().st_mtime) / 86400)
-    except Exception:
-        return None
+def _split_published(rows: list[dict]) -> tuple[list[dict], list[dict]]:
+    """按「作品id」把行分成未发布 / 已发布。
+
+    任一平台有作品id 就当这行已经发过，不再读进清单（用户要求：
+    之前已发布过的行不要读取）。列不存在时按未发布处理，不误删。
+    """
+    from .settings import PLATFORM_FIELD
+
+    ids = [(PLATFORM_FIELD.get(p) or {}).get("workid") for p in ("tmall", "douyin")]
+    ids = [i for i in ids if i]
+    keep, done = [], []
+    for r in rows:
+        cells = r.get("cells") or {}
+        hit = False
+        for i in ids:
+            val = dws_text(cells.get(i))
+            if val:
+                hit = True
+                break
+        (done if hit else keep).append(r)
+    return keep, done
+
+
+def dws_text(val) -> str:
+    from . import dws_client
+
+    return (dws_client.cell_to_text(val) or "").strip()
 
 
 class _Tee(io.TextIOBase):
-    """把 executor 里的 print 收进 GUI 的日志队列。"""
-
     def __init__(self, q: "queue.Queue"):
         self.q = q
 
-    def write(self, s: str) -> int:  # noqa: D102
+    def write(self, s: str) -> int:
         for line in s.splitlines():
             if line.strip():
                 self.q.put(("log", line))
         return len(s)
 
-    def flush(self) -> None:  # noqa: D102
+    def flush(self) -> None:
         pass
 
 
-class PublishPanel(ttk.Frame):
-    def __init__(self, master) -> None:
-        super().__init__(master)
-        self.rows: list[dict] = []          # 主表原始行（与树同序）
-        self.by_rid: dict[str, dict] = {}   # recordId -> 行
-        self.plans: dict[str, dict] = {}    # recordId -> {platform: plan}
-        self.checked: dict[str, bool] = {}  # recordId -> 是否要发
-        self.plat_on: dict[str, dict] = {}  # recordId -> {platform: bool}
-        self.q: "queue.Queue[tuple[str, object]]" = queue.Queue()
+class ResShim:
+    """结果表的 Treeview 兼容层（--gui-run 会读它）。"""
+
+    def __init__(self) -> None:
+        self.order: list[str] = []
+        self.vals: dict[str, tuple] = {}
+
+    def add(self, values: tuple) -> str:
+        iid = f"r{len(self.order) + 1}"
+        self.order.append(iid)
+        self.vals[iid] = values
+        return iid
+
+    def clear(self) -> None:
+        self.order, self.vals = [], {}
+
+    def get_children(self, *a):
+        return tuple(self.order)
+
+    def item(self, iid, key=None, **kw):
+        return self.vals.get(iid, ()) if key == "values" else {"values": self.vals.get(iid, ())}
+
+    def delete(self, *iids):
+        for i in iids:
+            if i in self.order:
+                self.order.remove(i)
+                self.vals.pop(i, None)
+
+
+class PublishPanel:
+    COLS = [("发", 34), ("排序", 38), ("图", 46), ("款号", 84), ("标题 / 正文", 0),
+            ("光合", 86), ("抖音", 86), ("定时", 76), ("校验", 168)]
+
+    def __init__(self, app) -> None:
+        self.app = app
+        self.rows: list[dict] = []
+        self.by_rid: dict[str, dict] = {}
+        self.plans: dict[str, dict] = {}
+        self.checked: dict[str, bool] = {}
+        self.plat_on: dict[str, dict] = {}
+        self._thumbs: dict[str, tk.PhotoImage] = {}
+        self._row_kh: dict[str, str] = {}
+        self._ui: dict[str, dict] = {}
+        self._wrap = 420
+        self.q: "queue.Queue[tuple]" = queue.Queue()
         self.running = False
+        self._loading = False
+        self._step = 6
+        self._dry_default = True
 
-        self.dry_var = tk.BooleanVar(value=False)
+        self.dry_var = tk.BooleanVar(value=True)
         self.writeback_var = tk.BooleanVar(value=True)
+        # 默认只看本批刚写入的行；勾上才列出所有未发布的历史行
+        self.all_rows_var = tk.BooleanVar(value=False)
         self.status_var = tk.StringVar(value="就绪")
-        self.env_var = tk.StringVar(value="未检查")
-        self.plat_vars = {k: tk.BooleanVar(value=True) for k in PLATFORM_ORDER}
+        self.plat_vars = {k: tk.BooleanVar(value=bool(app.plat.get(k, True)))
+                          for k in PLAT_SEL}
+        self.rtree = ResShim()
 
-        self._build()
-        self.after(120, self._poll)
+        self._build6()
+        self._build7()
+        self._poll()
 
-    # ---------- 界面 ----------
-    def _build(self) -> None:
-        top = ttk.LabelFrame(self, text="发布环境")
-        top.grid(row=0, column=0, sticky="ew", padx=8, pady=(8, 4))
-        ttk.Button(top, text="环境自检", command=self._env_check).grid(row=0, column=0, padx=(8, 6), pady=5)
-        ttk.Button(top, text="读取主表待发布行", command=self._load_rows).grid(row=0, column=1, padx=(0, 6), pady=5)
-        ttk.Label(top, textvariable=self.env_var).grid(row=0, column=2, sticky="w", padx=(0, 8), pady=5)
-        ttk.Button(top, text="登录光合（扫码）", command=self._login_tmall).grid(row=1, column=0, padx=(8, 6), pady=(0, 5))
-        ttk.Button(top, text="检查光合登录态", command=self._check_tmall).grid(row=1, column=1, padx=(0, 6), pady=(0, 5))
-        ttk.Label(top, text="光合 cookie 会过期（实测会话令牌只活几天），过期后发布必失败 —— 先扫码重新登录").grid(
-            row=1, column=2, sticky="w", padx=(0, 8), pady=(0, 5))
+    # ================= 第 6 步 =================
+    def _build6(self) -> None:
+        self.card6 = T.Card(self.app.stage, pad=0, shadow=False)
+        head, act = T.panel_head(
+            self.card6.body, "第 6 步", "核对发布内容",
+            "点「发」列选中该行；点平台胶囊切换该行发到哪些平台")
+        T.Btn(act, "↻ 读取主表待发布行", self._load_rows).pack(side="left", padx=(0, 8))
+        T.Btn(act, "全选行", lambda: self._set_all_rows(True)).pack(side="left", padx=(0, 8))
+        T.Btn(act, "全不选", lambda: self._set_all_rows(False)).pack(side="left", padx=(0, 8))
+        self.btn_to = T.Btn(act, "去发布 →", self._to_publish, kind="primary")
+        self.btn_to.pack(side="left")
 
-        bar = ttk.Frame(self)
-        bar.grid(row=1, column=0, sticky="ew", padx=8, pady=4)
-        ttk.Button(bar, text="全选行", command=lambda: self._set_all_rows(True)).grid(row=0, column=0, padx=(0, 6))
-        ttk.Button(bar, text="全不选", command=lambda: self._set_all_rows(False)).grid(row=0, column=1, padx=(0, 10))
-        ttk.Label(bar, text="平台：").grid(row=0, column=2, padx=(0, 4))
-        for i, key in enumerate(PLATFORM_ORDER):
-            ttk.Checkbutton(bar, text=PLAT_LABEL[key], variable=self.plat_vars[key],
-                            command=self._apply_platform_bulk).grid(row=0, column=3 + i, padx=(0, 8))
-        ttk.Checkbutton(bar, text="演练模式（不真发）", variable=self.dry_var).grid(row=0, column=6, padx=(0, 10))
-        ttk.Checkbutton(bar, text="写回表格状态", variable=self.writeback_var).grid(row=0, column=7, padx=(0, 8))
-        self.btn_run = ttk.Button(bar, text="发布选中的", command=self._start)
-        self.btn_run.grid(row=0, column=8, padx=(0, 8))
+        bar = self._toolbar(self.card6.body, warning=False)
+        tk.Frame(self.card6.body, bg=T.LINE2, height=1).pack(fill="x")
+        self.list6 = self._list_area(self.card6.body)
 
-        ttk.Label(self, text=(
-            "⚠ 不勾「演练模式」= 真发布。演练模式下小红书那一路会整个跳过："
-            "mpau 的小红书没有 --dry-run 开关，它是「脚本填表 + 弹窗 + 真人点发布」，"
-            "弹窗出来若你亲手点了「发布」就是真发布了。"),
-            foreground="#a11", wraplength=1120, justify="left").grid(row=2, column=0, sticky="w", padx=12, pady=(0, 4))
+    # ================= 第 7 步 =================
+    def _build7(self) -> None:
+        self.card7 = T.Card(self.app.stage, pad=0, shadow=False)
+        head, act = T.panel_head(
+            self.card7.body, "第 7 步", "发布执行",
+            "点「发」列选中该行，点平台列切换这一行发到哪些平台；不勾演练 = 真发布")
+        T.Btn(act, "↻ 读取主表待发布行", self._load_rows).pack(side="left", padx=(0, 8))
+        T.Btn(act, "全选行", lambda: self._set_all_rows(True)).pack(side="left", padx=(0, 8))
+        T.Btn(act, "全不选", lambda: self._set_all_rows(False)).pack(side="left", padx=(0, 8))
+        self.btn_run = T.Btn(act, "发布选中的 →", self._start, kind="accent")
+        self.btn_run.pack(side="left")
 
-        ttk.Label(self, text="待发布清单（点「发」列选中该行；点光合/抖音/小红书三列切换该行发到哪些平台）").grid(
-            row=3, column=0, sticky="w", padx=12)
-        cols = ("sel", "sort", "kh", "title", "tmall", "douyin", "xhs",
-                "tb", "dy", "video", "state")
-        self.tree = ttk.Treeview(self, columns=cols, show="headings", height=9)
-        for cid, title, w in (("sel", "发", 32), ("sort", "排序", 44), ("kh", "款号", 96),
-                              ("title", "标题", 190), ("tmall", "光合", 44), ("douyin", "抖音", 44),
-                              ("xhs", "小红书", 52), ("tb", "光合商品ID", 110),
-                              ("dy", "抖音商品ID", 165), ("video", "视频", 150), ("state", "校验", 220)):
-            self.tree.heading(cid, text=title)
-            self.tree.column(cid, width=w, anchor="w")
-        self.tree.grid(row=4, column=0, sticky="nsew", padx=8, pady=4)
-        self.tree.bind("<Button-1>", self._on_click)
-        self.grid_rowconfigure(4, weight=1)
-        self.grid_columnconfigure(0, weight=1)
+        bar = self._toolbar(self.card7.body, warning=True)
+        tk.Frame(self.card7.body, bg=T.LINE2, height=1).pack(fill="x")
 
-        ttk.Label(self, text="执行结果").grid(row=5, column=0, sticky="w", padx=12, pady=(6, 0))
-        rcols = ("row", "plat", "ok", "note")
-        self.rtree = ttk.Treeview(self, columns=rcols, show="headings", height=6)
-        for cid, title, w in (("row", "款号", 110), ("plat", "平台", 60),
-                              ("ok", "结果", 70), ("note", "说明 / 日志·截图路径", 640)):
-            self.rtree.heading(cid, text=title)
-            self.rtree.column(cid, width=w, anchor="w")
-        self.rtree.grid(row=6, column=0, sticky="nsew", padx=8, pady=4)
-        self.grid_rowconfigure(6, weight=1)
+        # 下方：执行结果 + 运行日志
+        bottom = tk.Frame(self.card7.body, bg=T.CARD, height=190)
+        bottom.pack(side="bottom", fill="x", padx=14, pady=(8, 10))
+        bottom.pack_propagate(False)
+        bottom.grid_propagate(False)
+        self.bottom = bottom
+        bottom.grid_columnconfigure(0, weight=115, uniform="b")
+        bottom.grid_columnconfigure(1, weight=100, uniform="b")
+        bottom.grid_rowconfigure(0, weight=1)
 
-        self.progress = ttk.Progressbar(self, mode="indeterminate")
-        self.progress.grid(row=7, column=0, sticky="ew", padx=8, pady=4)
-        ttk.Label(self, textvariable=self.status_var).grid(row=8, column=0, sticky="w", padx=10)
+        res = T.Card(bottom, shadow=False, radius=12)
+        res.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
+        rb = tk.Frame(res.body, bg=T.CARD)
+        rb.pack(fill="both", expand=True)
+        rh = tk.Frame(rb, bg=T.CARD)
+        rh.pack(fill="x", padx=14, pady=(11, 8))
+        tk.Label(rh, text="执行结果", bg=T.CARD, fg=T.TEXT, font=T.f(13.5, "bold")
+                 ).pack(side="left")
+        self.res_hint = tk.Label(rh, text="还没有执行", bg=T.CARD, fg=T.T4, font=T.f(11.5))
+        self.res_hint.pack(side="left", padx=(10, 0))
+        self.res_table = _ResTable(rb, self)
 
-        self.log = ScrolledText(self, height=8, font=("Consolas", 9), wrap="word")
-        self.log.grid(row=9, column=0, sticky="nsew", padx=8, pady=6)
-        self.grid_rowconfigure(9, weight=0)
+        logc = T.Card(bottom, shadow=False, radius=12)
+        logc.grid(row=0, column=1, sticky="nsew")
+        lb = tk.Frame(logc.body, bg=T.CARD)
+        lb.pack(fill="both", expand=True)
+        lh = tk.Frame(lb, bg=T.CARD)
+        lh.pack(fill="x", padx=14, pady=(11, 6))
+        tk.Label(lh, text="运行日志", bg=T.CARD, fg=T.TEXT, font=T.f(13.5, "bold")
+                 ).pack(side="left")
+        self.log_state = tk.Label(lh, text="就绪", bg=T.CARD, fg=T.T4, font=T.f(11.5))
+        self.log_state.pack(side="right")
+        self.pbar = tk.Canvas(lb, height=4, bg=T.CARD, highlightthickness=0, bd=0)
+        self.pbar.pack(fill="x", padx=12 - 0, pady=(0, 6))
+        self.pbar.bind("<Configure>", lambda e: self._draw_pbar())
+        self._pct = 0
+        self.log = T.LogBox(lb, h=120, bg_fill=T.CARD)
+        self.log.pack(fill="both", expand=True, padx=0, pady=0)
+        # 清单放在结果区之后 pack：pack 先照顾非 expand 的底部两块，剩下的才给清单
+        self.list7 = self._list_area(self.card7.body, weight=15)
+
+    def _draw_pbar(self):
+        self.pbar.delete("all")
+        w = self.pbar.winfo_width()
+        if w < 4:
+            return
+        T.round_rect(self.pbar, 0, 0, w, 4, 2, fill="#EEF0F6", outline="")
+        if self._pct:
+            T.round_rect(self.pbar, 0, 0, max(3, w * self._pct / 100), 4, 2,
+                         fill=T.PRIMARY, outline="")
+
+    def _set_pct(self, pct: int):
+        self._pct = max(0, min(100, int(pct)))
+        self._draw_pbar()
+
+    def _toolbar(self, master, *, warning: bool) -> tk.Frame:
+        bar = tk.Frame(master, bg="#FCFCFE", height=48)
+        bar.pack(fill="x")
+        bar.pack_propagate(False)
+        total_chip = T.Chip(bar, "共 0 行 · 显示前 0", kind="plain")
+        total_chip.pack(side="left", padx=(14, 0))
+        sel_chip = T.Chip(bar, "已选 0 行", kind="plain")
+        sel_chip.pack(side="left", padx=(6, 0))
+        ready_chip = T.Chip(bar, "能发 0 行", kind="plain")
+        ready_chip.pack(side="left", padx=(6, 0))
+        if not hasattr(self, "_chip_sets"):
+            self._chip_sets = []
+        self._chip_sets.append((total_chip, sel_chip, ready_chip))
+        tk.Frame(bar, bg="#FCFCFE", width=8).pack(side="left")
+        tk.Label(bar, text="平台：", bg="#FCFCFE", fg=T.T4, font=T.f(11.5)
+                 ).pack(side="left", padx=(0, 6))
+        bulk = {}
+        for k in PLAT_SEL:
+            c = T.Chip(bar, PLAT_LABEL[k], kind="on" if self.app.plat.get(k) else "plain",
+                       h=26, fs=11.5, dot=True, bg="#FCFCFE",
+                       command=lambda kk=k: self._bulk_plat(kk))
+            c.pack(side="left", padx=(0, 6))
+            bulk[k] = c
+        if not hasattr(self, "_bulk_sets"):
+            self._bulk_sets = []
+        self._bulk_sets.append(bulk)
+        self.bulk = bulk
+        if warning:
+            tk.Frame(bar, bg="#FCFCFE", width=12).pack(side="left")
+            self.chk_all = T.Check(bar, "列出全部未发布行（含历史批次）",
+                                   value=self.all_rows_var.get(), bg="#FCFCFE",
+                                   command=self._toggle_scope)
+            self.chk_all.pack(side="left")
+            self.sw = T.Switch(bar, "演练模式（不真发）", value=True, bg="#FCFCFE",
+                               command=self._set_dry)
+            self.sw.pack(side="left")
+            self.dry_var.trace_add("write", lambda *_: self.sw.set(bool(self.dry_var.get())))
+            self.chk_wb = T.Check(bar, "写回表格状态", value=True, bg="#FCFCFE",
+                                  command=self.writeback_var.set)
+            self.chk_wb.pack(side="left", padx=(12, 0))
+            self.writeback_var.trace_add("write", lambda *_: self.chk_wb.set(bool(self.writeback_var.get())))
+            tk.Label(bar, text="⚠ 不勾「演练模式」= 真发布（发布前需先在首页确认环境）。"
+                               "小红书已改手动，本程序不发小红书。",
+                     bg="#FCFCFE", fg=T.RED, font=T.f(11.5)).pack(side="right", padx=(0, 14))
+        else:
+            tk.Label(bar, text="「校验」列写的就是还差什么", bg="#FCFCFE", fg=T.T4,
+                     font=T.f(11.5)).pack(side="right", padx=(0, 14))
+        return bar
+
+    def _list_area(self, master, weight: int = 0) -> tk.Frame:
+        box = tk.Frame(master, bg=T.CARD)
+        if weight:
+            box.pack(fill="both", expand=True)
+        else:
+            box.pack(fill="both", expand=True)
+        head = T.ListHead(box, [(t, w) for t, w in self.COLS], h=32)
+        head.pack(fill="x", padx=(14, 23), pady=(1, 0))
+        rows = T.VScroll(box, bg=T.CARD)
+        rows.pack(fill="both", expand=True, padx=14, pady=(16, 8))
+        tk.Label(rows.inner, text="还没有读取", bg=T.CARD, fg=T.T2, font=T.f(13, "bold")
+                 ).pack(pady=(44, 4))
+        tk.Label(rows.inner, text="点上面的【↻ 读取主表待发布行】从钉钉主表拉最新行",
+                 bg=T.CARD, fg=T.T4, font=T.f(12.5)).pack()
+        box._head = head
+        box._rows = rows
+        return box
 
     # ---------- 数据 ----------
-    def _env_check(self) -> None:
-        bits = []
-        exe = mpau_exe()
-        bits.append(("mpau", exe.is_file(), str(exe)))
-        ff = ffmpeg_exe()
-        bits.append(("ffmpeg", ff.is_file(), str(ff)))
-        for plat in PLATFORM_ORDER:
-            c = mpau_cookie(plat, "main")
-            age = _age_days(c)
-            bits.append((f"{PLAT_LABEL[plat]}cookie", c.is_file(),
-                         f"{c.name}" + (f"（{age}天前）" if age is not None else "")))
-        sc = douyin_shop_cookie()
-        bits.append(("抖店登录态", sc.is_file(), sc.name))
-        ch = chromium_path()
-        bits.append(("浏览器", bool(ch), ch or "缺失"))
-        missing = [b[0] for b in bits if not b[1]]
-        self.env_var.set(" / ".join(f"{n}{'✓' if ok else '✗'}" for n, ok, _ in bits))
-        self.q.put(("log", "=== 发布环境自检 ==="))
-        for n, ok, p in bits:
-            self.q.put(("log", f"  {'✓' if ok else '✗'} {n}: {p}"))
-        if missing:
-            self.q.put(("log", f"⚠ 缺：{'、'.join(missing)}（发布一定失败，先补齐）"))
-        self.q.put(("log", "提示：光合 cookie 过期时 mpau 只说「cookie is missing or expired」，"
-                           "点【检查光合登录态】可确认，失效了点【登录光合（扫码）】重登。"))
-        self.q.put(("log", "=== 自检结束 ==="))
-
-    def _login_tmall(self) -> None:
-        """扫码重登光合（要人操作，弹浏览器）。"""
-        self.q.put(("log", "正在打开光合登录窗口，请在浏览器里扫码登录…"))
-        threading.Thread(target=self._login_tmall_worker, daemon=True).start()
-
-    def _login_tmall_worker(self) -> None:
-        from .publish import login as mlogin
-        r = mlogin.login("tmall", "main")
-        self.q.put(("log", ("✓ 光合登录完成" if r["ok"] else "✗ 光合登录失败") + f"\n{r['out'][-800:]}"))
-
-    def _check_tmall(self) -> None:
-        self.q.put(("log", "正在校验光合登录态（要开一次浏览器，约 10 秒）…"))
-        threading.Thread(target=self._check_tmall_worker, daemon=True).start()
-
-    def _check_tmall_worker(self) -> None:
-        from .publish import login as mlogin
-        r = mlogin.check("tmall", "main")
-        self.q.put(("log", ("✓ 光合登录态有效" if r["ok"] else "✗ 光合登录态失效，请点【登录光合（扫码）】")
-                           + f"\n{r['out'][-600:]}"))
-
     def _load_rows(self) -> None:
-        if self.running:
+        if self.running or self._loading:
             return
+        self._loading = True
+        self.running = True          # --gui-run 的 pump 靠这个判断读表结束
         self.q.put(("log", "正在读分发主表…"))
-        try:
-            rows = ex.dws.read_rows()
-        except Exception as exc:  # noqa: BLE001
-            ui.error(self, "读表失败", str(exc))
+        self.app.status("读取分发主表…")
+        on_done = getattr(self, "on_rows_loaded", None)
+
+        # Tk 变量只能在主线程读，这里先取快照再交给后台
+        fresh_ids = set(batchlog.ids())
+        # 没有批次记录（还没写过表）时不强行收窄，否则界面会空着
+        only_batch = (not bool(self.all_rows_var.get())) and bool(fresh_ids)
+
+        def work():
+            try:
+                raw = ex.dws.read_rows()
+                withvid = [r for r in raw if ex.dws.row_value(r, "视频路径").strip()]
+                usable, published = _split_published(withvid)
+                notbatch = 0
+                if only_batch and fresh_ids:
+                    keep = [r for r in usable if r.get("recordId", "") in fresh_ids]
+                    notbatch = len(usable) - len(keep)
+                    usable = keep
+                self.q.put(("scope", (len(raw), len(usable), len(published), notbatch,
+                                      only_batch)))
+                plans: dict[str, dict] = {}
+                total = max(1, len(usable))
+                for idx, r in enumerate(usable, 1):
+                    rid = r.get("recordId", "")
+                    per = {}
+                    for key in PLATFORM_ORDER:
+                        try:
+                            per[key] = ex.plan_for(r, key, ignore_status=True)
+                        except Exception as exc:  # noqa: BLE001
+                            per[key] = {"action": "skip", "reason": f"校验异常：{exc}"}
+                    plans[rid] = per
+                    if idx % 4 == 0 or idx == total:
+                        self.q.put(("status", (f"校验第 {idx}/{total} 行…",
+                                               int(idx * 100 / total))))
+                payload = (raw, usable, plans, None, published)
+            except Exception as exc:  # noqa: BLE001
+                payload = (None, None, None, exc, [])
+            self.q.put(("rows", (payload, on_done)))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _apply_rows(self, payload) -> None:
+        raw, usable, plans, err, published = payload
+        self._loading = False
+        self.running = False
+        if err is not None:
+            self.app.status_done("读表失败")
+            self.q.put(("log", f"读表失败：{err}"))
+            ui.error(self, "读表失败", diag.body(err, "读表失败"))
             return
-        usable = [r for r in rows if ex.dws.row_value(r, "视频路径").strip()]
         self.rows = usable
         self.by_rid = {r.get("recordId", ""): r for r in usable}
-        self.tree.delete(*self.tree.get_children())
         self.checked = {}
         self.plat_on = {}
-        for r in usable:
+        self._row_kh = {}
+        prefs = platpref.load()
+        for box in (self.list6, self.list7):
+            for w in box._rows.inner.winfo_children():
+                w.destroy()
+        self._ui = {}
+        for idx, r in enumerate(usable):
             rid = r.get("recordId", "")
-            plans = {}
-            for key in PLATFORM_ORDER:
-                try:
-                    plans[key] = ex.plan_for(r, key, ignore_status=True)
-                except Exception as exc:  # noqa: BLE001
-                    plans[key] = {"action": "skip", "reason": f"校验异常：{exc}"}
-            self.plans[rid] = plans
-            tb = plans.get("tmall", {})
-            dy = plans.get("douyin", {})
-            self.tree.insert("", "end", values=(
-                "", ex.dws.row_value(r, "排序"), ex.kuanhao_of(r) or "-",
-                ex.dws.row_value(r, "标题")[:38] or "-", "", "", "",
-                tb.get("商品ID") or "-", dy.get("商品ID") or "-",
-                ex.dws.row_value(r, "视频路径").split("\\")[-1], ""))
+            per = plans.get(rid, {})
+            self.plans[rid] = per
+            pref = prefs.get(rid) or {}
+            self.plat_on[rid] = {k: bool(self.app.plat.get(k, True))
+                                 and (per.get(k, {}).get("action") == "run")
+                                 and bool(pref.get(k, True)) for k in PLAT_SEL}
             self.checked[rid] = False
-            self.plat_on[rid] = {k: (plans[k].get("action") == "run") for k in PLATFORM_ORDER}
-        for iid in self.tree.get_children():
-            self._refresh_row(iid)
-        self.q.put(("log", f"主表共 {len(rows)} 行，其中 {len(usable)} 行有视频路径，已列出"))
-        self.q.put(("log", "勾选要发的行（点「发」列），再点【发布选中的】"))
+            self._add_row(r, idx)
+        self.q.put(("log", f"主表共 {len(raw)} 行；已发布 {len(published)} 行不读取，"
+                           f"列出 {len(usable)} 行"))
+        self.q.put(("log", "勾选要发的行（点「发」列方格），再点【发布选中的】"))
+        self.app.status_done(f"读到 {len(usable)} 行")
+        self.list6._rows.reset()
+        self.list7._rows.reset()
+        self._update_count()
+        self._prefetch_thumbs()
 
-    def _on_click(self, event):
-        if self.tree.identify_region(event.x, event.y) != "cell":
+    def _active_rows(self) -> tk.Frame:
+        return self.list7._rows if self._step == 7 else self.list6._rows
+
+    def _prefetch_thumbs(self) -> None:
+        kuanhaos = sorted({kh for kh in self._row_kh.values() if kh})
+        if not kuanhaos:
             return
-        iid = self.tree.identify_row(event.y)
-        if not iid:
+
+        def work():
+            try:
+                m = thumbs.prepare_cover(kuanhaos, 42, 42)
+                self.q.put(("thumbs", {k: (str(v) if v else None) for k, v in m.items()}))
+            except Exception:
+                pass
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _apply_thumbs(self, mapping: dict) -> None:
+        for rid, kh in self._row_kh.items():
+            path = mapping.get(kh)
+            ui_ = self._ui.get(rid)
+            if not path or not ui_:
+                continue
+            try:
+                img = self._thumbs.get(kh)
+                if img is None:
+                    rp = thumbs.rounded(path, 42, 42, 8)
+                    img = tk.PhotoImage(file=str(rp or path))
+                    self._thumbs[kh] = img
+                for row in ui_.get("rows", []):
+                    row._thumb = img
+                    row.redraw()
+            except Exception:
+                continue
+
+    def _add_row(self, r: dict, idx: int) -> str:
+        rid = r.get("recordId", "")
+        kh = ex.kuanhao_of(r) or ""
+        self._row_kh[rid] = kh
+        rows = []
+        for box in (self.list6, self.list7):
+            row = _PubRow(box._rows.inner, self, rid, r, idx)
+            row.pack(fill="x")
+            rows.append(row)
+        self._ui[rid] = {"rows": rows}
+        for row in rows:
+            row.redraw()
+        return rid
+
+    # ---------- 勾选 / 平台 ----------
+    def toggle_sel(self, rid: str) -> None:
+        self.checked[rid] = not self.checked.get(rid, False)
+        self._refresh_row(rid)
+
+    def toggle_plat(self, rid: str, key: str) -> None:
+        can = (self.plans.get(rid, {}).get(key) or {}).get("action") == "run"
+        if not can:
+            why = (self.plans.get(rid, {}).get(key) or {}).get("reason") or "不可发"
+            self.app.toast("这个平台发不了：" + why[:40])
             return
-        col = self.tree.identify_column(event.x)
-        rid = self.rows[self.tree.index(iid)].get("recordId", "")
-        if col == "#1":
-            self.checked[rid] = not self.checked.get(rid, False)
-        else:
-            for key, c in PLAT_COL.items():
-                if col == c:
-                    self.plat_on[rid][key] = not self.plat_on[rid].get(key, False)
-                    break
-            else:
-                return
-        self._refresh_row(iid)
+        cur = self.plat_on.setdefault(rid, {})
+        cur[key] = not bool(cur.get(key))
+        self._refresh_row(rid)
 
-    def _set_all_rows(self, v: bool):
-        for iid in self.tree.get_children():
-            rid = self.rows[self.tree.index(iid)].get("recordId", "")
-            self.checked[rid] = v
-            self._refresh_row(iid)
+    def _set_all_rows(self, v: bool) -> None:
+        for r in self.rows:
+            rid = r.get("recordId", "")
+            self.checked[rid] = bool(v)
+            self._refresh_row(rid)
 
-    def _apply_platform_bulk(self):
-        """顶部三个平台复选框：把所有行一起设为同一状态。"""
-        for iid in self.tree.get_children():
-            rid = self.rows[self.tree.index(iid)].get("recordId", "")
-            for k in PLATFORM_ORDER:
-                self.plat_on[rid][k] = bool(self.plat_vars[k].get())
-            self._refresh_row(iid)
+    def _bulk_plat(self, key: str) -> None:
+        """顶部平台胶囊：整列开/关。打开时清掉行级关闭（能发的行全部亮起）。"""
+        on = not bool(self.app.plat.get(key, True))
+        self.app.plat[key] = on
+        for r in self.rows:
+            rid = r.get("recordId", "")
+            can = (self.plans.get(rid, {}).get(key) or {}).get("action") == "run"
+            self.plat_on.setdefault(rid, {})[key] = bool(on and can)
+        self.sync_bulk()
+        for rid in list(self._ui):
+            self._refresh_row(rid)
+        self.app.refresh_chips()
 
-    def _refresh_row(self, iid):
-        rid = self.rows[self.tree.index(iid)].get("recordId", "")
-        vals = list(self.tree.item(iid, "values"))
-        vals[0] = "✓" if self.checked.get(rid) else ""
-        marks = []
-        for idx, key in enumerate(PLATFORM_ORDER):
-            on = self.plat_on[rid].get(key, False)
-            p = self.plans[rid].get(key, {})
-            vals[4 + idx] = ("✓" if on else "") + ("" if p.get("action") == "run" else "✗")
-            if on:
-                marks.append(f"{PLAT_LABEL[key]}:{'✓' if p.get('action') == 'run' else '✗'}")
-        vals[10] = " ".join(marks) or "-"
-        self.tree.item(iid, values=vals)
+    def sync_bulk(self) -> None:
+        for bulk in getattr(self, "_bulk_sets", []):
+            for k, c in bulk.items():
+                c.set(PLAT_LABEL[k], "on" if self.app.plat.get(k) else "plain")
+        for k, v in getattr(self, "plat_vars", {}).items():
+            try:
+                v.set(bool(self.app.plat.get(k)))
+            except Exception:
+                pass
+
+    def reload_prefs(self) -> None:
+        prefs = platpref.load()
+        for rid in list(self.plat_on):
+            pref = prefs.get(rid) or {}
+            before = self.plat_on[rid].copy()
+            for k in PLAT_SEL:
+                can = (self.plans.get(rid, {}).get(k) or {}).get("action") == "run"
+                self.plat_on[rid][k] = bool(self.app.plat.get(k, True)) and can \
+                    and bool(pref.get(k, True))
+            if self.plat_on[rid] != before:
+                self._refresh_row(rid, recount=False)
+        self._update_count()
+
+    @staticmethod
+    def _short_why(platform: str, reason: str) -> str:
+        r = reason or ""
+        if platform == "douyin":
+            try:
+                from .publish.batch import douyin_tag
+                return douyin_tag(r)
+            except Exception:
+                pass
+        if "作品id" in r:
+            return "已发过"
+        if "商品货号" in r:
+            return "缺款号"
+        if "商品对照表" in r:
+            return "缺商品主数据"
+        if "视频" in r:
+            return "缺视频"
+        return "不可"
+
+    def _refresh_row(self, rid: str, *, recount: bool = True) -> None:
+        ui_ = self._ui.get(rid)
+        if not ui_:
+            return
+        for key in PLAT_SEL:
+            can = (self.plans.get(rid, {}).get(key) or {}).get("action") == "run"
+            on = bool(self.plat_on.get(rid, {}).get(key))
+            if not can or not self.app.plat.get(key, True):
+                on = False
+                self.plat_on.setdefault(rid, {})[key] = False
+        for row in ui_.get("rows", []):
+            row.redraw()
+        if recount:
+            self._update_count()
+
+    def _update_count(self) -> None:
+        sel = [r for r in self.rows if self.checked.get(r.get("recordId", ""))]
+        ready = 0
+        for r in sel:
+            rid = r.get("recordId", "")
+            if any(self.plat_on.get(rid, {}).get(k) for k in PLAT_SEL):
+                ready += 1
+        total = len(self.rows)
+        for tc, sc, rc in getattr(self, "_chip_sets", []):
+            tc.set(f"共 {total} 行 · 显示前 {total}", "plain")
+            sc.set(f"已选 {len(sel)} 行", "plain")
+            rc.set(f"能发 {ready} 行", "plain")
+        if self._step == 6:
+            self.app.foot.set(f"已选 {len(sel)} 行，其中 {ready} 行可以发布" if sel else "就绪",
+                              0)
+
+    def plat_label(self, rid: str, key: str) -> tuple[bool, bool, str]:
+        """(能发, 亮着, 原因)"""
+        per = self.plans.get(rid, {}).get(key) or {}
+        can = per.get("action") == "run"
+        on = can and bool(self.app.plat.get(key, True)) and bool(
+            self.plat_on.get(rid, {}).get(key))
+        why = self._short_why(key, per.get("reason") or "")
+        return can, on, why
+
+    def plats_of(self, rid: str) -> list[str]:
+        return [PLAT_LABEL[k] for k in PLAT_SEL
+                if self.plat_on.get(rid, {}).get(k) and self.app.plat.get(k, True)]
+
+    # ---------- 步骤切换 ----------
+    def on_show(self, n: int) -> None:
+        self._step = n
+        self._update_count()
+
+    def _to_publish(self) -> None:
+        ready = [r for r in self.rows
+                 if self.checked.get(r.get("recordId", ""))
+                 and self.plats_of(r.get("recordId", ""))]
+        if not ready:
+            self.app.toast("先点行首「发」方格勾选，且至少要有一个平台能发")
+            return
+        self.app.after_step(6, 7)
+        self.app.toast(f"已带入 {len(ready)} 行，接下来点【发布选中的 →】")
+
+    def _set_dry(self, on: bool) -> None:
+        self.dry_var.set(bool(on))
+
+    def _toggle_scope(self, on: bool) -> None:
+        """切换读表范围后立刻重读一次，免得界面还停在旧范围。"""
+        self.all_rows_var.set(bool(on))
+        if self.rows:
+            self._load_rows()
 
     # ---------- 执行 ----------
-    def _start(self):
+    def _start(self) -> None:
         if self.running:
             return
+        if not ui.is_headless() and not env_check.is_confirmed():
+            ui.warn(self, "先在第 1 步确认环境",
+                    "发布前请在第 1 步点【环境没问题，下一步 →】：\n"
+                    "抖店 / 光合任一登录态失效，整批都会失败（尤其光合 cookie 只活几天）。")
+            self.app.goto(1)
+            return
+        env_check.clear_confirm()
+        self.q.put(("log", "环境已确认，开始按勾选执行。下一个批次发布前需要重新确认一次。"))
         picked = []
-        for iid in self.tree.get_children():
-            rid = self.rows[self.tree.index(iid)].get("recordId", "")
+        for r in self.rows:
+            rid = r.get("recordId", "")
             if not self.checked.get(rid):
                 continue
-            plats = [k for k in PLATFORM_ORDER if self.plat_on[rid].get(k)]
+            plats = [k for k in PLAT_SEL if self.plat_on.get(rid, {}).get(k)]
             if plats:
                 picked.append((rid, plats))
         if not picked:
@@ -292,17 +587,6 @@ class PublishPanel(ttk.Frame):
 
         dry = bool(self.dry_var.get())
         commit = bool(self.writeback_var.get())
-        if dry:
-            # 演练时跳过小红书：mpau 的 xiaohongshu 没有 --dry-run 开关，
-            # 那一路是「脚本填表 + 弹窗 + 真人点」，演练弹窗出来只会让人误点成真发。
-            dropped = [r for r, p in picked if "xiaohongshu" in p]
-            if dropped:
-                picked = [(rid, [p for p in plats if p != "xiaohongshu"])
-                          for rid, plats in picked]
-                picked = [(rid, p) for rid, p in picked if p]
-                self.q.put(("log", f"演练模式跳过了 {len(dropped)} 行的小红书"
-                                   f"（该平台没有演练开关：脚本只填表，发布必须真人点）"))
-        # 汇总：目标平台 / 标题 / 商品ID 各一条，发布前摆在这里
         summary = [f"共 {len(picked)} 行；" + ("演练模式（不真发）" if dry else "★ 真发布 ★")]
         for rid, plats in picked:
             row = self.by_rid[rid]
@@ -314,45 +598,67 @@ class PublishPanel(ttk.Frame):
                     summary.append(f"  {kh} / {PLAT_LABEL[k]}：不会发 —— {p.get('reason')}")
                 else:
                     summary.append(f"  {kh} / {PLAT_LABEL[k]}：标题《{title[:24]}》"
-                                   f" 商品ID={p.get('商品ID') or '（不挂商品）'}"
-                                   f" 声明={p.get('声明')}")
+                                   f" 商品ID={p.get('商品ID') or '（不挂商品）'}")
         self.q.put(("log", "=== 发布汇总 ==="))
         for line in summary:
             self.q.put(("log", line))
-        self.q.put(("log", "=== 开始执行 ==="))
 
-        self.rtree.delete(*self.rtree.get_children())
+        if not dry and not ui.is_headless():
+            self._confirm(picked, commit, summary, dry)
+            return
+        self._go(picked, dry, commit)
+
+    def _confirm(self, picked, commit: bool, summary: list[str], dry: bool) -> None:
+        m = T.Modal(self.app, 560, min(600, 250 + 44 * max(1, min(len(picked), 6))), title="确认真发布")
+        body = tk.Frame(m.body, bg=T.CARD)
+        body.pack(fill="both", expand=True, padx=18, pady=14)
+        for rid, plats in picked[:8]:
+            row = self.by_rid[rid]
+            kh = ex.kuanhao_of(row) or "-"
+            line = tk.Frame(body, bg=T.CARD)
+            line.pack(fill="x", pady=6)
+            tk.Label(line, text=f"{kh} · 排序 {ex.dws.row_value(row, '排序')}",
+                     bg=T.CARD, fg=T.T3, font=T.f(12.5), anchor="w").pack(side="left")
+            tk.Label(line, text=" / ".join(PLAT_LABEL[k] for k in plats), bg=T.CARD,
+                     fg=T.TEXT, font=T.f(12.5, "bold")).pack(side="right")
+            tk.Frame(body, bg="#F0F1F6", height=1).pack(fill="x")
+        note = tk.Frame(body, bg=T.WARN_SOFT)
+        note.pack(fill="x", pady=(12, 0))
+        tk.Label(note, text="不是演练：会真的提交到光合 / 抖音，抖店挂车额度扣减后不返还。",
+                 bg=T.WARN_SOFT, fg=T.WARN, font=T.f(12), justify="left", anchor="w",
+                 wraplength=500).pack(fill="x", padx=12, pady=10)
+        foot = tk.Frame(m.body, bg="#FCFCFE")
+        foot.pack(fill="x", side="bottom")
+        tk.Frame(foot, bg=T.LINE2, height=1).pack(fill="x")
+        inner = tk.Frame(foot, bg="#FCFCFE")
+        inner.pack(fill="x", padx=18, pady=12)
+        T.Btn(inner, "确认发布", lambda: (m.close(), self._go(picked, dry, commit)),
+              kind="primary").pack(side="right")
+        T.Btn(inner, "取消", m.close).pack(side="right", padx=(0, 8))
+        m.show()
+
+    def _go(self, picked, dry: bool, commit: bool) -> None:
+        self.res_table.clear()
+        self.rtree.clear()
+        self.res_hint.configure(text="0 行已执行")
+        self.log_state.configure(text="执行中…")
+        self._set_pct(0)
         self.running = True
         self.btn_run.state(["disabled"])
-        self.progress.start(12)
-        self.status_var.set("执行中…")
+        self.app.status("正在发布…", 0)
         threading.Thread(target=self._worker, args=(picked, dry, commit), daemon=True).start()
 
-    def _worker(self, picked, dry: bool, commit: bool):
+    def _worker(self, picked, dry: bool, commit: bool) -> None:
         tee = _Tee(self.q)
         try:
-            # 小红书要等真人点发布（最长 70 分钟），单独一个线程，别把光合/抖音堵住。
-            xhs = [(rid, plats) for rid, plats in picked if "xiaohongshu" in plats]
-            rest = [(rid, [p for p in plats if p != "xiaohongshu"]) for rid, plats in picked]
-            rest = [(rid, plats) for rid, plats in rest if plats]
-
-            t = None
-            if xhs:
-                t = threading.Thread(target=self._run_rows,
-                                     args=(xhs, dry, commit, tee), daemon=True)
-                t.start()
-            if rest:
-                self._run_rows(rest, dry, commit, tee)
-            if t:
-                self.q.put(("log", "小红书那一路在等真人点发布，其余平台已跑完"))
-                t.join()
+            self._run_rows(picked, dry, commit, tee)
         except Exception as exc:  # noqa: BLE001
             self.q.put(("log", f"❌ {type(exc).__name__}: {exc}"))
             self.q.put(("error", exc))
         finally:
-            self.q.put(("done", None))
+            self.q.put(("done", len(picked)))
 
-    def _run_rows(self, picked, dry: bool, commit: bool, tee):
+    def _run_rows(self, picked, dry: bool, commit: bool, tee) -> None:
         mode = "dry-run" if dry else "publish"
         for rid, plats in picked:
             row = self.by_rid.get(rid)
@@ -365,7 +671,8 @@ class PublishPanel(ttk.Frame):
                                           confirm_public=not dry, platforms=plats,
                                           ignore_status=True)
             except Exception as exc:  # noqa: BLE001
-                self.q.put(("result", (kh, "全部", "失败", f"{type(exc).__name__}: {exc}", "")))
+                self.q.put(("result", (kh, "全部", "失败",
+                                       f"{type(exc).__name__}: {exc}", "")))
                 continue
             for key, res in outs.items():
                 if res.get("skipped_platform"):
@@ -373,7 +680,8 @@ class PublishPanel(ttk.Frame):
                                            "该平台没有演练模式，跑一次就是真发", "")))
                     continue
                 if res.get("action") == "skip":
-                    self.q.put(("result", (kh, PLAT_LABEL[key], "跳过", res.get("reason", ""), "")))
+                    self.q.put(("result", (kh, PLAT_LABEL[key], "跳过",
+                                           res.get("reason", ""), "")))
                     continue
                 ok = bool(res.get("ok"))
                 note = res.get("error") or ("演练完成（未提交）" if res.get("dry_run")
@@ -381,30 +689,240 @@ class PublishPanel(ttk.Frame):
                 self.q.put(("result", (kh, PLAT_LABEL[key], "成功" if ok else "失败",
                                        note, res.get("log") or "")))
 
-    # ---------- 事件循环 ----------
-    def _poll(self):
+    # ---------- 事件 ----------
+    def _poll(self) -> None:
         try:
             while True:
-                kind, payload = self.q.get_nowait()
+                item = self.q.get_nowait()
+                kind, payload = item[0], item[1]
                 if kind == "log":
                     self.log.insert("end", str(payload) + "\n")
-                    self.log.see("end")
                 elif kind == "status":
-                    self.status_var.set(str(payload))
+                    # 两种用法：字符串 / (文本, 百分比)
+                    if isinstance(payload, tuple):
+                        text, pct = payload
+                        self.app.status(str(text), pct)
+                    else:
+                        self.status_var.set(str(payload))
                 elif kind == "result":
-                    kh, plat, ok, note, shot = payload
-                    self.rtree.insert("", "end", values=(
-                        kh, plat, ok, (note + ("  |  " + shot if shot else ""))[:500]))
+                    kh, plat, ok, note, shot = payload  # type: ignore[misc]
+                    self.res_table.add((kh, plat, ok, note + ("  |  " + shot if shot else "")))
+                    self.rtree.add((kh, plat, ok, note + ("  |  " + shot if shot else "")))
+                    self.res_hint.configure(text=f"{len(self.rtree.order)} 行已执行")
+                elif kind == "rows":
+                    payload, on_done = payload  # type: ignore[misc]
+                    self._apply_rows(payload)
+                    if on_done:
+                        try:
+                            on_done()
+                        except Exception:
+                            pass
+                elif kind == "thumbs":
+                    self._apply_thumbs(dict(payload))
+                elif kind == "scope":
+                    total, kept, pubs, notbatch, only_batch = payload  # type: ignore[misc]
+                    self.log.line(f"读表范围：{'本批（刚写入的）' if only_batch else '全部未发布行'}"
+                                  f" · 主表 {total} 行 → 列出 {kept} 行"
+                                  f"（已发布 {pubs} 行不读取"
+                                  + (f"，非本批 {notbatch} 行不读取" if notbatch else "") + "）",
+                                  "dim")
                 elif kind == "done":
+                    n = payload if isinstance(payload, int) else 0
                     self.running = False
                     self.btn_run.state(["!disabled"])
-                    self.progress.stop()
-                    self.status_var.set("完成")
+                    self._set_pct(100)
+                    self.log_state.configure(text="完成")
+                    self.app.status_done("发布完成")
+                    self.app.mark_done(7)
                 elif kind == "error":
                     self.running = False
                     self.btn_run.state(["!disabled"])
-                    self.progress.stop()
-                    ui.error(self, "发布失败", str(payload))
+                    self.log_state.configure(text="失败")
+                    ui.error(self, "发布失败", diag.body(payload, "发布失败"))
         except queue.Empty:
             pass
-        self.after(120, self._poll)
+        try:
+            self.app.after(120, self._poll)
+        except Exception:
+            pass
+
+
+class _PubRow(tk.Canvas):
+    """9 列清单的一行：内容 54 + 底部 1px 分隔线 = 55。"""
+
+    H = 55
+
+    def __init__(self, master, panel: PublishPanel, rid: str, row: dict, idx: int):
+        self._bg = T.CARD if idx % 2 == 0 else "#FAFAFC"
+        super().__init__(master, bg=self._bg, highlightthickness=0, bd=0, height=self.H)
+        self.panel, self.rid, self.row = panel, rid, row
+        self._thumb = None
+        self._hits: list[tuple[int, int, str]] = []
+        self.bind("<Configure>", lambda e: self.redraw())
+        self.bind("<Button-1>", self._click)
+        self.configure(cursor="hand2")
+
+    def _geom(self):
+        W = self.winfo_width()
+        pad, gap = 14, 8
+        widths = [34, 38, 46, 84, 0, 86, 86, 76, 168]
+        fixed = sum(widths)
+        widths[4] = max(120, W - pad * 2 - fixed - gap * 8)
+        x = [pad]
+        for i in range(9):
+            x.append(x[-1] + widths[i] + gap)
+        return x, widths
+
+    def redraw(self):
+        self.delete("all")
+        self._hits = []
+        W, H = self.winfo_width(), self.winfo_height()
+        if W < 40:
+            return
+        x, w = self._geom()
+        cy = H / 2
+        sel = bool(self.panel.checked.get(self.rid))
+        if sel:
+            self.create_rectangle(0, 0, W, H, fill="#F8F6FF", outline="")
+            self.create_rectangle(0, 0, 3, H, fill=T.PRIMARY, outline="")
+        # 发
+        bx, by = x[0] + 4, cy - 8.5
+        if sel:
+            T.round_rect(self, bx, by, bx + 17, by + 17, 5, fill=T.PRIMARY, outline=T.PRIMARY)
+            self.create_text(bx + 8.5, by + 9, text="✓", fill="#FFFFFF", font=T.f(11, "bold"))
+        else:
+            T.round_rect(self, bx, by, bx + 17, by + 17, 5, fill="#FFFFFF", outline="#D6D9E4")
+        self._hits.append((x[0] - 4, x[0] + w[0], "sel"))
+        # 排序
+        import warnings
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            seq = str(self.panel.rows and "" or "")
+        seq = ex.dws.row_value(self.row, "排序") or ""
+        self.create_text(x[1], cy, text=seq, anchor="w", fill=T.T3, font=T.fm(11.5))
+        # 图
+        ti = x[2] + 2
+        if self._thumb is not None:
+            self.create_image(ti, cy, image=self._thumb, anchor="w")
+        else:
+            T.round_rect(self, ti, cy - 21, ti + 42, cy + 21, 8, fill="#F2F3F8", outline="")
+            self.create_text(ti + 21, cy, text="❔", fill="#C3C7D2", font=T.f(14))
+        # 款号
+        kh = self.panel._row_kh.get(self.rid) or "-"
+        self.create_text(x[3], cy, text=kh, anchor="w", fill=T.TEXT, font=T.f(12, "bold"))
+        # 标题 / 正文
+        title = (ex.dws.row_value(self.row, "标题") or "").strip() or "（标题为空）"
+        body = (ex.dws.row_value(self.row, "正文") or "").strip()
+        maxw = w[4] - 8
+        self.create_text(x[4], cy - 9, text=_clip(title, T.f(12, "bold"), maxw), anchor="w",
+                         fill=T.TEXT, font=T.f(12, "bold"))
+        self.create_text(x[4], cy + 9, text=_clip(body or "（正文为空）", T.f(11.5), maxw),
+                         anchor="w", fill=T.T3, font=T.f(11.5))
+        # 平台胶囊
+        for i, key in enumerate(PLAT_SEL[:2]):
+            can, on, why = self.panel.plat_label(self.rid, key)
+            label = PLAT_LABEL[key] if can else f"{PLAT_LABEL[key]}（不可）"
+            fnt = T.f(10.5)
+            pw = T.text_w(label, fnt) + 12 + (10 if can else 0)
+            px = x[5 + i]
+            if can and on:
+                fill, fg, line = T.PRIMARY_SOFT, T.PRIMARY, T.PRIMARY_LINE
+            elif can:
+                fill, fg, line = "#FFFFFF", T.T3, T.LINE
+            else:
+                fill, fg, line = "#F6F7FA", "#B9BDC9", "#F0F1F6"
+            T.round_rect(self, px, cy - 12, px + pw, cy + 12, 12, fill=fill, outline=line)
+            if can:
+                dotx = px + 7
+                self.create_oval(dotx, cy - 3, dotx + 6, cy + 3,
+                                 fill=T.PRIMARY if on else "#D6D9E4", outline="")
+                self.create_text(px + 18, cy, text=label, anchor="w", fill=fg, font=fnt)
+            else:
+                self.create_text(px + 7, cy, text=label, anchor="w", fill=fg, font=fnt)
+            self._hits.append((px - 2, px + pw, f"plat:{key}"))
+        # 定时
+        raw = (ex.dws.row_value(self.row, "定时发布") or "").replace("T", " ")
+        when = raw[5:16] if len(raw) >= 16 else "-"
+        self.create_text(x[7], cy, text=when, anchor="w",
+                         fill=T.T3 if when != "-" else T.T4, font=T.fm(11))
+        # 校验（两行）
+        lines = []
+        for key in PLAT_SEL[:2]:
+            per = self.panel.plans.get(self.rid, {}).get(key) or {}
+            if per.get("action") == "run":
+                lines.append((f"{PLAT_LABEL[key]}:✓", True))
+            else:
+                lines.append((f"{PLAT_LABEL[key]}:{self.panel._short_why(key, per.get('reason') or '')}",
+                              False))
+        # 固定两行（光合 / 抖音 各一行，行距 15），不拼成一行
+        vy = cy - 14
+        for i, (txt, ok) in enumerate(lines):
+            self.create_text(x[8], vy + i * 15, text=_clip(txt, T.f(10.8), w[8] - 8),
+                             anchor="w", fill="#12795A" if ok else T.RED, font=T.f(10.8))
+        self.create_line(0, H - 1, W, H - 1, fill=T.LINE2)
+
+    def _click(self, e):
+        for x1, x2, action in self._hits:
+            if x1 <= e.x <= x2:
+                if action == "sel":
+                    self.panel.toggle_sel(self.rid)
+                elif action.startswith("plat:"):
+                    self.panel.toggle_plat(self.rid, action.split(":")[1])
+                return
+        # 点行其它地方 = 勾选该行
+        self.panel.toggle_sel(self.rid)
+
+
+def _clip(text: str, font, maxw: int) -> str:
+    if maxw <= 20:
+        return ""
+    if T.text_w(text, font) <= maxw:
+        return text
+    out = text
+    while out and T.text_w(out + "…", font) > maxw:
+        out = out[:-1]
+    return out + "…"
+
+
+class _ResTable(tk.Frame):
+    """执行结果表：款号 / 平台 / 结果 / 说明。"""
+
+    def __init__(self, master, panel: PublishPanel):
+        super().__init__(master, bg=T.CARD)
+        self.panel = panel
+        self.pack(fill="both", expand=True)
+        head = tk.Frame(self, bg=T.HEAD_BG, height=30)
+        head.pack(fill="x", padx=8)
+        head.pack_propagate(False)
+        for txt, w in (("款号", 96), ("平台", 56), ("结果", 60), ("说明 / 日志·截图路径", 0)):
+            lbl = tk.Label(head, text=txt, bg=T.HEAD_BG, fg=T.HEAD_FG, font=T.f(11.5, "bold"),
+                           anchor="w", width=0)
+            lbl.pack(side="left", padx=(10, 0))
+            if w:
+                lbl.configure(width=max(4, int(w / 9)))
+        self.rows = T.VScroll(self, bg=T.CARD)
+        self.rows.pack(fill="both", expand=True, padx=8, pady=(0, 4))
+        self._empty = tk.Label(self.rows.inner, text="执行后，每一行的结果会列在这里",
+                               bg=T.CARD, fg=T.T4, font=T.f(12))
+        self._empty.pack(pady=30)
+
+    def clear(self) -> None:
+        for w in self.rows.inner.winfo_children():
+            w.destroy()
+
+    def add(self, values: tuple) -> None:
+        kh, plat, ok, note = values[0], values[1], values[2], values[3]
+        row = tk.Frame(self.rows.inner, bg=T.CARD)
+        row.pack(fill="x")
+        inner = tk.Frame(row, bg=T.CARD)
+        inner.pack(fill="x", padx=10, pady=8)
+        tk.Label(inner, text=kh, bg=T.CARD, fg=T.T2, font=T.f(12), width=11,
+                 anchor="w").pack(side="left")
+        tk.Label(inner, text=plat, bg=T.CARD, fg=T.T2, font=T.f(12), width=6,
+                 anchor="w").pack(side="left")
+        okbg = T.GREEN_SOFT if ok == "成功" else (T.RED_SOFT if ok == "失败" else T.WARN_SOFT)
+        okfg = "#12795A" if ok == "成功" else (T.RED if ok == "失败" else T.WARN)
+        tk.Label(inner, text=ok, bg=okbg, fg=okfg, font=T.f(10.5), padx=8).pack(side="left")
+        tk.Label(inner, text=str(note)[:80], bg=T.CARD, fg=T.T3, font=T.f(11.5),
+                 anchor="w").pack(side="left", padx=(10, 0), fill="x", expand=True)
+        tk.Frame(row, bg=T.LINE2, height=1).pack(fill="x")

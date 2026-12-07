@@ -12,7 +12,7 @@ import os
 import subprocess
 from pathlib import Path
 
-from ..settings import NO_WINDOW, chromium_path, mpau_dir, mpau_exe
+from ..settings import NO_WINDOW, chromium_path, mpau_dir, mpau_prefix
 
 
 def _env() -> dict:
@@ -21,8 +21,24 @@ def _env() -> dict:
     env.pop("HTTP_PROXY", None)
     env.pop("ALL_PROXY", None)
     env["NO_PROXY"] = "*"
-    env["MPAU_CHROME_PATH"] = chromium_path()
+    chrome = chromium_path()
+    if chrome:
+        env["MPAU_CHROME_PATH"] = chrome
     return env
+
+
+def runtime_status() -> tuple[bool, str]:
+    """从登录使用的目录启动 CLI；只有文件存在不能证明迁移后的依赖可导入。"""
+    try:
+        r = subprocess.run(mpau_prefix() + ["--help"], cwd=mpau_dir(), env=_env(),
+                           capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=30, creationflags=NO_WINDOW)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, f"mpau 无法启动：{exc}"
+    if r.returncode:
+        lines = (r.stderr or r.stdout).strip().splitlines()
+        return False, lines[-1] if lines else f"mpau 退出码 {r.returncode}"
+    return True, "已安装，可启动"
 
 
 def login(platform: str, account: str = "main", timeout: int = 1800) -> dict:
@@ -30,10 +46,10 @@ def login(platform: str, account: str = "main", timeout: int = 1800) -> dict:
 
     返回 {'ok': bool, 'out': str, 'rc': int}
     """
-    exe = mpau_exe()
-    if not exe.is_file():
-        return {"ok": False, "out": f"找不到 mpau：{exe}", "rc": -1}
-    cmd = [str(exe), platform, "login", "--account", account or "main", "--headed"]
+    prefix = mpau_prefix()
+    if not Path(prefix[0]).is_file():
+        return {"ok": False, "out": f"找不到 mpau：{prefix[0]}", "rc": -1}
+    cmd = prefix + [platform, "login", "--account", account or "main", "--headed"]
     try:
         p = subprocess.run(cmd, cwd=str(mpau_dir()), capture_output=True, text=True,
                            encoding="utf-8", errors="replace", timeout=timeout,
@@ -51,10 +67,10 @@ def check(platform: str, account: str = "main", timeout: int = 300) -> dict:
 
     目前只有光合（tmall）实现了 check 动作，其它平台会返回「未知命令」。
     """
-    exe = mpau_exe()
-    if not exe.is_file():
-        return {"ok": False, "out": f"找不到 mpau：{exe}", "rc": -1}
-    cmd = [str(exe), platform, "check", "--account", account or "main"]
+    prefix = mpau_prefix()
+    if not Path(prefix[0]).is_file():
+        return {"ok": False, "out": f"找不到 mpau：{prefix[0]}", "rc": -1}
+    cmd = prefix + [platform, "check", "--account", account or "main"]
     try:
         p = subprocess.run(cmd, cwd=str(mpau_dir()), capture_output=True, text=True,
                            encoding="utf-8", errors="replace", timeout=timeout,

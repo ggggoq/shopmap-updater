@@ -10,9 +10,17 @@ import json
 import os
 import re
 import subprocess
+import tempfile
+import threading
+from pathlib import Path
 from typing import Any
 
 from .settings import BASE_ID, NO_WINDOW, dws_binary
+
+
+# dws.exe 并发调用会互相拖住（读 token 文件 / 同一后端会话），
+# 实测两个线程同时读表会卡到几十秒不返回。串行化：排队等，但不互相拖死。
+_DWS_LOCK = threading.Lock()
 
 
 class DwsError(RuntimeError):
@@ -49,9 +57,10 @@ def run(args: list[str], timeout: int = 180, allow_write: bool = False) -> Any:
     attempts = 1 if allow_write else 3
     payload = None
     for attempt in range(1, attempts + 1):
-        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
-                              errors="replace", timeout=timeout, env=clean_env(),
-                              creationflags=NO_WINDOW)
+        with _DWS_LOCK:
+            proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                                  errors="replace", timeout=timeout, env=clean_env(),
+                                  creationflags=NO_WINDOW)
         text = (proc.stdout or "").strip()
         i, k = text.find("{"), text.rfind("}")
         payload = None
@@ -75,41 +84,6 @@ def run(args: list[str], timeout: int = 180, allow_write: bool = False) -> Any:
 
 def auth_status() -> dict:
     return run(["auth", "status"])
-
-
-def write_rows(rows: list[dict], table_id: str, *, allow_write: bool) -> dict:
-    """批量写表。rows=[{"recordId":可选, "cells":{fieldId:值}}]
-
-    有 recordId → update（改已有行）；没有 → create（新建行）。
-    统一用 --records-file（官方指定的 Windows 长 JSON 方案）。
-    """
-    from .settings import work_dir
-
-    if not rows:
-        return {"ok": True, "written": 0}
-    if not allow_write:
-        return {"ok": True, "written": 0, "dry": True, "rows": rows}
-
-    creates = [{"cells": r["cells"]} for r in rows if not r.get("recordId")]
-    updates = [{"recordId": r["recordId"], "cells": r["cells"]}
-               for r in rows if r.get("recordId")]
-    tmp_dir = work_dir()
-    written = 0
-    if creates:
-        tmp = tmp_dir / "_create_batch.json"
-        tmp.write_text(json.dumps(creates, ensure_ascii=False), encoding="utf-8")
-        run(["aitable", "record", "create", "--base-id", BASE_ID,
-             "--table-id", table_id, "--records-file", str(tmp)], allow_write=True)
-        written += len(creates)
-        tmp.unlink(missing_ok=True)
-    if updates:
-        tmp = tmp_dir / "_update_batch.json"
-        tmp.write_text(json.dumps(updates, ensure_ascii=False), encoding="utf-8")
-        run(["aitable", "record", "update", "--base-id", BASE_ID,
-             "--table-id", table_id, "--records-file", str(tmp)], allow_write=True)
-        written += len(updates)
-        tmp.unlink(missing_ok=True)
-    return {"ok": True, "written": written}
 
 
 def write_cells(record_id: str, cells: dict, table_id: str, *, allow_write: bool) -> dict:
@@ -171,20 +145,36 @@ def write_rows(rows: list[dict], table_id: str, *, allow_write: bool) -> dict:
     creates = [{"cells": r["cells"]} for r in rows if not r.get("recordId")]
     updates = [{"recordId": r["recordId"], "cells": r["cells"]}
                for r in rows if r.get("recordId")]
-    tmp_dir = work_dir()
-    written = 0
-    if creates:
-        tmp = tmp_dir / "_create_batch.json"
-        tmp.write_text(json.dumps(creates, ensure_ascii=False), encoding="utf-8")
-        run(["aitable", "record", "create", "--base-id", BASE_ID,
-             "--table-id", table_id, "--records-file", str(tmp)], allow_write=True)
-        written += len(creates)
-        tmp.unlink(missing_ok=True)
-    if updates:
-        tmp = tmp_dir / "_update_batch.json"
-        tmp.write_text(json.dumps(updates, ensure_ascii=False), encoding="utf-8")
-        run(["aitable", "record", "update", "--base-id", BASE_ID,
-             "--table-id", table_id, "--records-file", str(tmp)], allow_write=True)
-        written += len(updates)
-        tmp.unlink(missing_ok=True)
-    return {"ok": True, "written": written}
+    with tempfile.TemporaryDirectory(prefix="dws-write-", dir=work_dir()) as tmp_dir:
+        for action, records in (("create", creates), ("update", updates)):
+            if records:
+                tmp = Path(tmp_dir) / f"{action}.json"
+                tmp.write_text(json.dumps(records, ensure_ascii=False), encoding="utf-8")
+                run(["aitable", "record", action, "--base-id", BASE_ID,
+                     "--table-id", table_id, "--records-file", str(tmp)], allow_write=True)
+    return {"ok": True, "written": len(rows)}
+
+
+def read_records(record_ids: list[str], field_ids: list[str] | None = None,
+                 table_id: str | None = None, chunk: int = 40) -> list[dict]:
+    """只按 recordId 读回指定行（`record query --record-ids`）。
+
+    为什么不用 read_table_rows：写后核对只需要刚写的那几行，翻全表既慢，
+    又会把历史上已发布过的行一起读进来（实测主表 6 行只要 2 行时也应只发 1 次查询）。
+    """
+    from .settings import MAIN_TABLE_ID
+
+    ids = [str(i) for i in (record_ids or []) if i]
+    if not ids:
+        return []
+    out: list[dict] = []
+    tid = table_id or MAIN_TABLE_ID
+    for i in range(0, len(ids), chunk):
+        args = ["aitable", "record", "query", "--base-id", BASE_ID,
+                "--table-id", tid, "--record-ids", ",".join(ids[i:i + chunk])]
+        if field_ids:
+            args += ["--field-ids", ",".join(field_ids)]
+        payload = run(args)
+        data = (payload or {}).get("data", {}) if isinstance(payload, dict) else {}
+        out.extend(data.get("records") or [])
+    return out
