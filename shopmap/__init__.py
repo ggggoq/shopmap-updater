@@ -10,4 +10,4 @@
     dws_client    钉钉命令行封装
     settings      配置与路径
 """
-__version__ = "1.2.0"
+__version__ = "1.2.1"

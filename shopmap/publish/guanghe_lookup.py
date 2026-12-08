@@ -17,11 +17,10 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from patchright.async_api import async_playwright
+from patchright.async_api import Error as BrowserError, async_playwright
 
 from ..settings import chromium_path, mpau_cookie
 
-COOKIE_TMALL = mpau_cookie("tmall")
 GUANGHE_WORKS_URL = "https://creator.guanghe.taobao.com/page/workspace/tb"
 WORK_ID_PATTERN = r"ID[:：]\s*(\d{12,20})"
 
@@ -92,18 +91,19 @@ def _parse_row(text: str) -> WorkHit | None:
 
 
 def lookup_by_title(title: str, *, since: datetime | None = None, headless: bool = True,
-                    shot: Path | None = None) -> dict:
+                    shot: Path | None = None, account: str = "main") -> dict:
     """同步入口（执行器是同步流程，这里包一层 asyncio.run）。"""
-    return asyncio.run(_lookup_async(title, since=since, headless=headless, shot=shot))
+    return asyncio.run(_lookup_async(title, since=since, headless=headless, shot=shot, account=account))
 
 
 async def _lookup_async(title: str, *, since: datetime | None = None, headless: bool = True,
-                        shot: Path | None = None) -> dict:
+                        shot: Path | None = None, account: str = "main") -> dict:
     """返回 {'found': bool, 'hit': WorkHit|None, 'total': int|None, 'reason': str}"""
-    if not COOKIE_TMALL.is_file():
+    cookie = mpau_cookie("tmall", account)
+    if not cookie.is_file():
         return {"found": False, "hit": None, "total": None, "reason": "缺少光合 cookie 文件，需先扫码登录"}
 
-    storage = json.loads(COOKIE_TMALL.read_text(encoding="utf-8"))
+    storage = json.loads(cookie.read_text(encoding="utf-8"))
     async with async_playwright() as p:
         browser = await p.chromium.launch(
             executable_path=chromium_path(),
@@ -113,7 +113,17 @@ async def _lookup_async(title: str, *, since: datetime | None = None, headless: 
         ctx = await browser.new_context(storage_state=storage, viewport={"width": 1440, "height": 900})
         page = await ctx.new_page()
         try:
-            await page.goto(GUANGHE_WORKS_URL, wait_until="domcontentloaded", timeout=90000)
+            for attempt in range(2):
+                try:
+                    await page.goto(GUANGHE_WORKS_URL, wait_until="domcontentloaded", timeout=45000)
+                    break
+                except BrowserError as exc:
+                    if not re.search(r"timed?_?out|timeout|ERR_CONNECTION|ERR_NAME_NOT_RESOLVED", str(exc), re.I):
+                        raise
+                    if attempt:
+                        return {"found": False, "pause_account": True,
+                                "reason": "两次连接光合作品管理页均未成功，请检查新电脑的网络"}
+                    await asyncio.sleep(1)
             await page.wait_for_timeout(9000)
 
             kw = page.locator('input[placeholder*="关键字"], input[placeholder*="作品ID"]').first

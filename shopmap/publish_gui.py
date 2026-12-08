@@ -660,11 +660,19 @@ class PublishPanel:
 
     def _run_rows(self, picked, dry: bool, commit: bool, tee) -> None:
         mode = "dry-run" if dry else "publish"
+        paused_accounts = set()
         for rid, plats in picked:
             row = self.by_rid.get(rid)
             if row is None:
                 continue
             kh = ex.kuanhao_of(row) or "-"
+            account = ex.account_for(row, "tmall")
+            if "tmall" in plats and account in paused_accounts:
+                self.q.put(("result", (kh, "光合", "未提交",
+                                       "本批该账号因网络或登录异常暂停，恢复后可重新选择这条。", "")))
+                plats = [k for k in plats if k != "tmall"]
+                if not plats:
+                    continue
             try:
                 with contextlib.redirect_stdout(tee):
                     outs = ex.execute_row(row, mode=mode, commit=commit,
@@ -675,6 +683,8 @@ class PublishPanel:
                                        f"{type(exc).__name__}: {exc}", "")))
                 continue
             for key, res in outs.items():
+                if key == "tmall" and res.get("pause_account"):
+                    paused_accounts.add(account)
                 if res.get("skipped_platform"):
                     self.q.put(("result", (kh, PLAT_LABEL[key], "跳过",
                                            "该平台没有演练模式，跑一次就是真发", "")))
@@ -686,7 +696,7 @@ class PublishPanel:
                 ok = bool(res.get("ok"))
                 note = res.get("error") or ("演练完成（未提交）" if res.get("dry_run")
                                             else f"作品id={res.get('work_id') or '-'}")
-                self.q.put(("result", (kh, PLAT_LABEL[key], "成功" if ok else "失败",
+                self.q.put(("result", (kh, PLAT_LABEL[key], res.get("display_status") or ("成功" if ok else "失败"),
                                        note, res.get("log") or "")))
 
     # ---------- 事件 ----------

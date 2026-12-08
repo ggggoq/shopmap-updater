@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
 from datetime import datetime
 from pathlib import Path
@@ -35,11 +36,13 @@ def run_publish(args: list[str], *, log_dir: Path, platform: str = "tmall",
 
     pf = PLATFORMS.get(platform, PLATFORMS["tmall"])
     log_dir.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     log_path = log_dir / f"{pf['cli']}_{stamp}.log"
 
     env = dict(os.environ)
-    env["MPAU_CHROME_PATH"] = chromium_path()
+    chrome = chromium_path()
+    if chrome:
+        env["MPAU_CHROME_PATH"] = chrome
     env.pop("HTTPS_PROXY", None)
     env.pop("HTTP_PROXY", None)
     env.pop("ALL_PROXY", None)
@@ -56,9 +59,16 @@ def run_publish(args: list[str], *, log_dir: Path, platform: str = "tmall",
         timeout = max(timeout, 4200)   # 等真人点发布最多 70 分钟
 
     with log_path.open("w", encoding="utf-8", errors="replace") as fh:
-        proc = subprocess.run(args, cwd=str(mpau_dir()), stdout=fh, stderr=subprocess.STDOUT,
-                              env=env, timeout=timeout, text=True,
-                              creationflags=NO_WINDOW)
+        try:
+            proc = subprocess.run(args, cwd=str(mpau_dir()), stdout=fh, stderr=subprocess.STDOUT,
+                                  env=env, timeout=timeout, text=True,
+                                  creationflags=NO_WINDOW)
+            exit_code = proc.returncode
+        except subprocess.TimeoutExpired:
+            if platform != "tmall":
+                raise
+            fh.write("\nUPLOAD_FAILED: 光合上传器等待超时，进程已停止，请先核对作品管理。\n")
+            exit_code = -1
     text = log_path.read_text(encoding="utf-8", errors="replace")
 
     submitted = any(m in text for m in pf["success_marks"])
@@ -67,18 +77,30 @@ def run_publish(args: list[str], *, log_dir: Path, platform: str = "tmall",
     # 一是各平台的失败提示会先出现在日志里再重试成功；二是我们自己的取证补丁会打印
     # 「📸 发布失败现场已保存」，导致小红书发布成功却被判失败（实测踩过）。
     # 只认 mpau 的显式错误码与超时。
-    failed = (FAIL_MARK in text) or ("超时" in text)
+    failed = (FAIL_MARK in text) or ("超时" in text and (platform != "tmall" or not (submitted or dry)))
+    screenshot = _last_screenshot(text)
+    if screenshot and platform == "tmall":
+        source = mpau_dir() / screenshot
+        screenshot = None
+        if source.is_file() and re.fullmatch(r"tmall_(?:upload_failed|dry_run)_\d{8}_\d{6}\.png", source.name):
+            try:
+                copy = log_path.with_suffix(".png")
+                shutil.copyfile(source, copy)
+                screenshot = str(copy)
+            except OSError:
+                pass
     return {
-        "exit": proc.returncode,
+        "exit": exit_code,
         "log": str(log_path),
         "submitted_hint": submitted,   # 仅表示 mpau 打出了它的成功措辞
+        "submit_attempted": exit_code == -1 or submitted or any(s in text for s in ("点击立即发布按钮", "点击定时发布按钮")),
         "dry_run": dry,
         "failed": failed,
-        "ok": proc.returncode == 0 and not failed,
-        "screenshot": _last_screenshot(text),
+        "ok": exit_code == 0 and not failed,
+        "screenshot": screenshot,
     }
 
 
 def _last_screenshot(text: str) -> str | None:
-    m = re.findall(r"截图已保存[:：]\s*(\S+\.png)", text)
+    m = re.findall(r"截图已保存[:：][ \t]*([^\r\n]+?\.png)", text)
     return m[-1] if m else None

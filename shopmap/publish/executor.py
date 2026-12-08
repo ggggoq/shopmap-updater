@@ -21,10 +21,13 @@ from __future__ import annotations
 
 import re
 import traceback
+import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from ..map_client import FIX_HINT as MAP_FIX_HINT
+from ..dws_client import DwsNetworkError
+from .. import dws_client
 from ..map_client import goods_id_for as map_goods_id
 from ..settings import DISABLED_PLATFORMS, DISABLED_REASON, log_dir
 from . import rowstore as dws
@@ -163,6 +166,10 @@ def plan_for(row: dict, platform: str, *, ignore_status: bool = False) -> dict:
         plan["reason"] = (f"该行已有{pf['label']}作品id={_cell(row, pf['workid'])}，判定已发布过，"
                           f"拒绝重复发布；确要重发请先清空该列并把状态改回待发布")
         return plan
+    if (platform == "tmall" and status == "需人工处理"
+            and _cell(row, pf["fail"]).startswith(_VERIFY_HINT)):
+        plan["reason"] = "上一轮光合提交结果待核对。请到作品管理核对；确认没有作品后，将该行光合状态改回待发布并刷新。"
+        return plan
     if not video:
         plan["reason"] = "视频绝对路径为空"
         return plan
@@ -245,12 +252,9 @@ def _doudian_publish_time(row: dict) -> str:
 # goods_issue=True 表示"对应表里那个商品ID 在平台侧用不了"，
 # 这种情况的修复动作就是更新商品对应表 → 表格里标【请更新商品对应表】。
 _DOUYIN_GOODS_MARKERS = ("筛选后没有商品卡片", "没找到商品勾选控件", "商品编号可能不存在")
-_TMALL_GOODS_MARKERS = ("搜索未返回有效商品卡片", "商品ID", "未找到商品")
+_VERIFY_HINT = "光合提交结果待核对："
 # mpau 的 cookie 失效提示。光合的会话令牌实测只活几天，过期后 mpau 只说这一句，
 # 不翻译成人话的话，用户会去查视频/编码，方向完全错。
-_COOKIE_MARKERS = ("cookie is missing or expired",)
-_COOKIE_HINT = ("平台登录态已过期（mpau: cookie is missing or expired）。"
-                "请点首页或「③ 发布执行」页签的【登录光合（扫码）】重新登录后再发布。")
 
 
 def _log_fail_detail(log_path, markers) -> dict:
@@ -270,20 +274,29 @@ def _log_fail_detail(log_path, markers) -> dict:
         return {"text": "", "goods_issue": False}
 
 
-def _log_has(log_path, markers) -> bool:
-    """日志尾部有没有命中任一标记（原始文本，不限行首）。
-
-    mpau 的 cookie 失效提示不是 ❌ 开头的，只有原始文本才搜得到。
-    """
+def _tmall_failure(result, account):
+    """日志里的普通商品 ID 和 /tmp 路径都不是失败原因。"""
     try:
-        p = Path(str(log_path))
-        if not p.is_file():
-            return False
-        raw = p.read_text(encoding="utf-8", errors="replace")
-        lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
-        return any(m in ln for ln in lines[-80:] for m in markers)
-    except Exception:
-        return False
+        text = Path(result["log"]).read_text(encoding="utf-8", errors="replace")
+    except (OSError, TypeError, KeyError):
+        text = ""
+    text = re.sub(r"\x1b\[[0-9;]*m", "", text)
+    errors = re.findall(r"(?:UPLOAD_FAILED:\s*|^(?:[\w.]*Error|Exception):\s*)([^\r\n]+)", text, re.M)
+    cause = errors[-1].strip() if errors else ""
+    pause = False
+    if re.search(r"net::ERR_(?:CONNECTION|TIMED_OUT|NAME_NOT_RESOLVED)|Page\.goto: Timeout", text, re.I):
+        reason = "无法连接光合页面，请先在这台电脑的浏览器打开光合创作者中心，检查网络。"
+        pause = True
+    elif "cookie is missing or expired" in text.lower() or "cookie文件已失效" in text:
+        reason = f"光合账号「{account}」的登录校验未通过。确认网络正常后，请在新电脑为同一账号扫码登录。"
+        pause = True
+    elif "在本店商品库中搜索不到" in cause:
+        reason = f"{MAP_FIX_HINT} {cause[:240]}"
+    else:
+        reason = cause[:240] or f"mpau 退出码 {result['exit']}，未获得明确原因"
+    if result.get("screenshot"):
+        reason += f"｜截图：{result['screenshot']}"
+    return f"{reason}｜日志：{result.get('log') or '无'}", pause
 
 
 def _execute_douyin_doudian(row: dict, plan: dict, *, dry_run: bool, commit: bool) -> dict:
@@ -397,6 +410,13 @@ def _execute_douyin_doudian(row: dict, plan: dict, *, dry_run: bool, commit: boo
     return {**plan, "ok": False, "verify": hit, "error": note}
 
 
+class TmallWriteError(RuntimeError):
+    def __init__(self, message, status, work_id):
+        super().__init__(message)
+        self.status = status
+        self.work_id = work_id
+
+
 def write_platform(row: dict, platform: str, status: str, *, work_id: str = "", note: str = "",
                    link: dict | None = None) -> None:
     pf = PLATFORMS[platform]
@@ -405,7 +425,40 @@ def write_platform(row: dict, platform: str, status: str, *, work_id: str = "", 
         cells[pf["workid"]] = work_id
     if link and pf.get("link"):
         cells[pf["link"]] = link
-    dws.write_cells(row["recordId"], cells, allow_write=True)
+    if platform != "tmall":
+        dws.write_cells(row["recordId"], cells, allow_write=True)
+        return
+    if work_id or note.startswith(_VERIFY_HINT):
+        row.setdefault("cells", {}).update(cells)
+    try:
+        dws.write_cells(row["recordId"], cells, allow_write=True)
+    except Exception as exc:
+        # 写请求断线不代表服务端没写；仅对已经拿到作品 ID 的终态做只读确认。
+        if work_id and isinstance(exc, (DwsNetworkError, subprocess.TimeoutExpired)):
+            try:
+                for record in dws_client.read_records([row["recordId"]], list(cells)):
+                    actual = record.get("cells") or {}
+                    if (record.get("recordId") == row["recordId"]
+                            and _cell(record, pf["workid"]) == work_id
+                            and (not link or isinstance(actual.get(pf["link"]), dict)
+                                 and actual[pf["link"]].get("link") == link["link"])
+                            and all(dws._cmp_key(actual.get(fid)) == dws._cmp_key(value)
+                                    for fid, value in cells.items())):
+                        return
+            except Exception:
+                pass
+        if status == "发布中":
+            context = "发布前未能确认钉钉状态，本次未向光合提交"
+        elif work_id:
+            context = f"光合已核实成功，作品 ID={work_id}，请补录到钉钉，不要重发"
+            try:
+                with (LOG_DIR / "tmall_待补录.txt").open("a", encoding="utf-8") as receipt:
+                    receipt.write(f"{_now_str()}  钉钉记录={row['recordId']}  作品ID={work_id}\n")
+            except OSError:
+                pass
+        else:
+            context = note or status
+        raise TmallWriteError(f"{context}｜钉钉写回未确认：{exc}", status, work_id) from exc
 
 
 def execute_platform(row: dict, platform: str, *, mode: str, commit: bool,
@@ -508,18 +561,17 @@ def execute_platform(row: dict, platform: str, *, mode: str, commit: bool,
         reason = (f"失败，现场截图 {result['screenshot']}" if result.get("screenshot")
                   else f"mpau 退出码 {result['exit']}，日志 {result['log']}")
         note = ("[dry-run] " if dry_run else "") + reason
-        detail = _log_fail_detail(result.get("log"), _TMALL_GOODS_MARKERS) if platform == "tmall" \
-            else {"text": "", "goods_issue": False}
+        pending = pause = False
         if platform == "tmall":
-            # 光合挂的是对应表里的淘宝商品ID；平台侧搜不到这张商品卡片 = 表里的ID失效了
-            if detail.get("goods_issue"):
-                note = f"{MAP_FIX_HINT} {note}｜{detail.get('text')}"
-            elif _log_has(result.get("log"), _COOKIE_MARKERS):
-                note = f"{_COOKIE_HINT}｜{note}"
+            note, pause = _tmall_failure(result, account_for(row, platform))
+            pending = not dry_run and result.get("submit_attempted", False)
+            if pending:
+                note = _VERIFY_HINT + "上传器已尝试点发布，请先核对作品管理，不要重发。 " + note
         if commit:
-            write_platform(row, platform, "失败", note=note)
+            write_platform(row, platform, "需人工处理" if pending else "失败", note=note)
         print(f"[{rid}][{pf['label']}] 命令失败：{note}")
-        return {**plan, "result": result, "ok": False, "error": note, "log": result.get("log")}
+        return {**plan, "result": result, "ok": False, "error": note, "log": result.get("log"),
+                "display_status": "待核对" if pending else "失败", "pause_account": pause}
 
     if dry_run and not manual:
         if commit:
@@ -530,7 +582,11 @@ def execute_platform(row: dict, platform: str, *, mode: str, commit: bool,
 
     # mpau 的"成功"只是走到了某个页面，必须去各自后台反查
     if platform == "tmall":
-        hit = lookup_by_title(plan["标题"], shot=LOG_DIR / f"verify_{platform}_{rid}.png")
+        try:
+            hit = lookup_by_title(plan["标题"], account=account_for(row, platform),
+                                  shot=LOG_DIR / f"verify_{platform}_{rid}.png")
+        except Exception as exc:
+            hit = {"found": False, "reason": f"作品管理页核对异常：{str(exc).splitlines()[0] if str(exc) else type(exc).__name__}"}
         if hit.get("found"):
             w = hit["hit"]
             when = getattr(w, "published_at", "") or ""
@@ -544,12 +600,13 @@ def execute_platform(row: dict, platform: str, *, mode: str, commit: bool,
             print(f"[{rid}][光合] 反查命中：作品id={wid} 时间={when}")
             return {**plan, "result": result, "verify": hit, "ok": True, "work_id": wid}
 
-        note = f"已点发布但作品管理反查不命中：{hit.get('reason')}"
+        note = f"{_VERIFY_HINT}{hit.get('reason')}。请先到作品管理核对，不要直接重发。"
         if commit:
             write_platform(row, platform, "需人工处理", note=note)
         print(f"[{rid}][光合] 反查不命中：{hit.get('reason')}")
         return {**plan, "result": result, "verify": hit, "ok": False, "error": note,
-                "log": result.get("log")}
+                "log": result.get("log"), "display_status": "待核对",
+                "pause_account": hit.get("pause_account", False)}
 
     hit = platform_lookup(platform, plan["标题"], account_for(row, platform))
     if hit.get("found"):
@@ -579,6 +636,11 @@ def execute_row(row: dict, *, mode: str, commit: bool, confirm_public: bool,
             outs[key] = execute_platform(row, key, mode=mode, commit=commit,
                                          confirm_public=confirm_public,
                                          ignore_status=ignore_status)
+        except TmallWriteError as exc:
+            print(f"[{rid}][光合] {exc}")
+            outs[key] = {"ok": bool(exc.work_id), "work_id": exc.work_id, "error": str(exc),
+                         "pause_account": isinstance(exc.__cause__, (DwsNetworkError, subprocess.TimeoutExpired)),
+                         "display_status": "已发布·待补录" if exc.work_id else "回写未确认"}
         except Exception as exc:  # noqa: BLE001
             print(f"[{rid}][{PLATFORMS[key]['label']}] 执行异常：{exc}")
             traceback.print_exc()

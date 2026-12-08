@@ -12,6 +12,7 @@ import re
 import subprocess
 import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +28,10 @@ class DwsError(RuntimeError):
     def __init__(self, message: str, payload: Any = None):
         super().__init__(message)
         self.payload = payload
+
+
+class DwsNetworkError(DwsError):
+    """没有收到可确认的钉钉应答。"""
 
 
 def clean_env() -> dict:
@@ -53,7 +58,7 @@ def run(args: list[str], timeout: int = 180, allow_write: bool = False) -> Any:
     if allow_write:
         cmd.append("--yes")
 
-    transient = re.compile(r"proxyconnect|dial tcp|connection refused|timeout|i/o timeout", re.I)
+    transient = re.compile(r"proxyconnect|dial tcp|connection (?:refused|reset)|timed? ?out|timeout|no such host", re.I)
     attempts = 1 if allow_write else 3
     payload = None
     for attempt in range(1, attempts + 1):
@@ -61,7 +66,7 @@ def run(args: list[str], timeout: int = 180, allow_write: bool = False) -> Any:
             proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
                                   errors="replace", timeout=timeout, env=clean_env(),
                                   creationflags=NO_WINDOW)
-        text = (proc.stdout or "").strip()
+        text = (proc.stdout or proc.stderr or "").strip()
         i, k = text.find("{"), text.rfind("}")
         payload = None
         if i >= 0 and k > i:
@@ -69,16 +74,21 @@ def run(args: list[str], timeout: int = 180, allow_write: bool = False) -> Any:
                 payload = json.loads(text[i:k + 1])
             except json.JSONDecodeError:
                 payload = None
-        if proc.returncode == 0:
+        failed = isinstance(payload, dict) and (payload.get("ok") is False or payload.get("success") is False)
+        if proc.returncode == 0 and not failed:
             break
-        blob = json.dumps(payload, ensure_ascii=False) if payload else (proc.stderr or text)
-        if attempt < attempts and transient.search(blob or ""):
-            continue
-        msg = (payload or {}).get("error", {}).get("message") if isinstance(payload, dict) else None
-        raise DwsError(f"dws 退出码 {proc.returncode}：{msg or (blob or '')[:400]}", payload)
-    if isinstance(payload, dict):
-        if payload.get("ok") is False or payload.get("success") is False:
-            raise DwsError(f"dws 业务失败：{json.dumps(payload.get('error'), ensure_ascii=False)[:400]}", payload)
+        err = payload.get("error") if isinstance(payload, dict) else None
+        msg = ("；".join(str(err[k]) for k in ("message", "cause") if err.get(k))
+               if isinstance(err, dict) else str(err or ""))
+        msg = msg or proc.stderr or text
+        if transient.search(msg):
+            if attempt < attempts:
+                time.sleep(0.5 * attempt)
+                continue
+            raise DwsNetworkError("连接钉钉服务超时或中断；请检查这台电脑到 mcp-gw.dingtalk.com:443 的网络，"
+                           "可运行 dws doctor 诊断。", payload)
+        msg = re.sub(r"(https?://[^/\s\"']+)/server/[^\"'\\\s]+", r"\1/server/…", msg)
+        raise DwsError(f"dws 退出码 {proc.returncode}：{msg[:400]}", payload)
     return payload
 
 
