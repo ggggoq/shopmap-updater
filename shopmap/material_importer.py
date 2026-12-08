@@ -23,6 +23,7 @@ import csv
 import re
 import shutil
 import subprocess
+import tempfile
 import urllib.request
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -220,8 +221,18 @@ def import_items(items: list[VideoItem], *, dry_run: bool = True) -> dict:
             new_ids = [r for r in new_aligned if r]
             # new_aligned 有空串占位，和 plan 配对时不会因中间缺行而错位。
             rid_by_path.update((it.abs_path, rid) for it, rid in zip(plan, new_aligned) if rid)
+        # 一次命令只更新不同记录；若输入两次命中同一行，仍按原顺序分别提交。
+        batch = []
+        seen = set()
         for rid, it in updates:
-            dws.write_cells(rid, _cells_with_note(it), MAIN_TABLE_ID, allow_write=True)
+            if batch and (len(batch) >= 40 or rid in seen or not rid):
+                dws.write_rows(batch, MAIN_TABLE_ID, allow_write=True)
+                batch.clear()
+                seen.clear()
+            batch.append({"recordId": rid, "cells": _cells_with_note(it)})
+            seen.add(rid)
+        if batch:
+            dws.write_rows(batch, MAIN_TABLE_ID, allow_write=True)
     return {"planned": len(plan), "updated": len(updates),
             "created": created, "dry_run": dry_run,
             "plan": plan, "updates": updates,
@@ -295,7 +306,14 @@ def download_pic(kuanhao: str, url: str) -> Path | None:
             blob = resp.read()
         if len(blob) < 1024:
             return None
-        out.write_bytes(blob)
+        tmp = tempfile.NamedTemporaryFile(dir=cache, suffix=".tmp", delete=False)
+        staged = Path(tmp.name)
+        try:
+            with tmp:
+                tmp.write(blob)
+            staged.replace(out)
+        finally:
+            staged.unlink(missing_ok=True)
         return out
     except Exception:
         return None

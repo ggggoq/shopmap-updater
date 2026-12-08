@@ -7,6 +7,7 @@ import os
 import queue
 import threading
 import tkinter as tk
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tkinter import filedialog, ttk
 
@@ -355,23 +356,24 @@ class ImportStep:
                     self.q.put(("log", "⚠ 没有拿到抖店目录（主图一个都没有）。"
                                        "请先点【刷新抖店目录】。"))
                 else:
-                    cache = {}
                     ok = 0
                     no_pic = 0
-                    for i, (rid, kh) in enumerate(need.items(), 1):
-                        if kh not in cache:
-                            cache[kh] = mi.download_pic(kh, pics.get(kh, ""))
-                        p = cache[kh]
-                        if p is None:
-                            no_pic += 1
-                            if no_pic <= 5:
-                                self.q.put(("log", f"  ! 款号 {kh} 在抖店目录里没有主图（跳过）"))
-                        elif mi.attach_pic(rid, p):
-                            ok += 1
-                        else:
-                            self.q.put(("log", f"  ! 上传失败 recordId={rid} 款号={kh}"))
-                        self.q.put(("progress", (5 + int(85 * i / max(len(need), 1)),
-                                                f"上传主图 {i}/{len(need)}")))
+                    # 只并行下载不同款号；钉钉附件仍在当前线程按原行序逐条替换。
+                    with ThreadPoolExecutor(max_workers=4) as pool:
+                        pictures = {kh: pool.submit(mi.download_pic, kh, pics.get(kh, ""))
+                                    for kh in dict.fromkeys(need.values())}
+                        for i, (rid, kh) in enumerate(need.items(), 1):
+                            p = pictures[kh].result()
+                            if p is None:
+                                no_pic += 1
+                                if no_pic <= 5:
+                                    self.q.put(("log", f"  ! 款号 {kh} 在抖店目录里没有主图（跳过）"))
+                            elif mi.attach_pic(rid, p):
+                                ok += 1
+                            else:
+                                self.q.put(("log", f"  ! 上传失败 recordId={rid} 款号={kh}"))
+                            self.q.put(("progress", (5 + int(85 * i / len(need)),
+                                                    f"上传主图 {i}/{len(need)}")))
                     self.q.put(("log", f"主图已上传 {ok}/{len(need)} 行"
                                        + (f"（{no_pic} 行款号在抖店目录里没主图）" if no_pic else "")))
         if with_ai and ids:

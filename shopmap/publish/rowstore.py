@@ -86,8 +86,8 @@ def write_cells(record_id: str, cells: dict, *, allow_write: bool) -> dict:
     _dws.write_rows([{"recordId": record_id, "cells": cells}], MAIN_TABLE_ID,
                     allow_write=True)
 
-    # 独立读回，不复用写前缓存
-    for row in read_rows():
+    # 只向服务端读回刚写的记录；保留完整行供调用方使用。
+    for row in _dws.read_records([record_id], table_id=MAIN_TABLE_ID):
         if row.get("recordId") == record_id:
             got = row.get("cells") or {}
             mismatch = {

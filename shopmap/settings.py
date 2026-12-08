@@ -14,6 +14,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 # Windows：子进程一律不给它开控制台窗口。
@@ -92,9 +93,9 @@ def app_dir() -> Path:
 def _writable(p: Path) -> bool:
     try:
         p.mkdir(parents=True, exist_ok=True)
-        probe = p / ".write_test"
-        probe.write_text("x", encoding="utf-8")
-        probe.unlink()
+        # 多个下载线程/程序实例可同时探测目录，不共享同一个临时文件。
+        with tempfile.NamedTemporaryFile(dir=p, prefix=".write_test-") as probe:
+            probe.write(b"x")
         return True
     except Exception:
         return False

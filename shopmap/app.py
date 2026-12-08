@@ -17,6 +17,7 @@ from typing import Callable
 from . import env_check
 from . import theme as T
 from . import ui_mode as ui
+from .update_notice import UpdateNotice
 from .gui import MapStep
 from .importer_gui import ImportStep, SchedStep
 from .publish_gui import PublishPanel
@@ -72,6 +73,7 @@ class Rail(tk.Frame):
             self._nav_item(nav, key, label, icon, badge)
 
         foot = tk.Frame(self, bg=T.CARD)
+        self.footer = foot
         foot.pack(side="bottom", fill="x", padx=8, pady=(0, 12))
         tk.Frame(foot, bg="#F2F3F8", height=1).pack(fill="x", pady=(0, 8))
         tk.Label(foot, text="环境状态", bg=T.CARD, fg=T.T4, font=T.f(11)
@@ -723,6 +725,7 @@ class App(tk.Tk):
                       7: self.tab_publish.card7}
 
         self.after(60, self._pump_ui)
+        self.update_notice = UpdateNotice(self, self.rail.footer)
         self.show(1)
         self.after(300, self.env_step.recheck)
 

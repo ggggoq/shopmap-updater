@@ -24,6 +24,7 @@ class ReviewStep:
         self._refs: list[tk.PhotoImage] = []
         self._loading = False
         self._loaded_once = False
+        self.saving = False
 
         self.card = T.Card(app.stage, pad=0, shadow=False)
         head, act = T.panel_head(
@@ -282,6 +283,7 @@ class ReviewStep:
             return
         self.btn_save.state(["disabled"])
         self.count_chip.set(f"正在写回 {len(items)} 行…", "plain")
+        self.saving = True
         self.app.status(f"写回 {len(items)} 行到钉钉表格…")
 
         def work():
@@ -294,6 +296,7 @@ class ReviewStep:
         threading.Thread(target=work, daemon=True).start()
 
     def _after_save(self, res, err, items) -> None:
+        self.saving = False
         self.btn_save.state(["!disabled"])
         if err is not None:
             self.app.status_done("写回失败")

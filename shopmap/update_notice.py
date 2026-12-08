@@ -1,0 +1,209 @@
+"""左下角版本行和非模态更新提醒。网络请求通过 App 的主线程队列返回。"""
+from __future__ import annotations
+
+import atexit
+import sys
+import threading
+import tkinter as tk
+from tkinter import ttk
+
+from . import software_update as update
+from . import theme as T
+from . import ui_mode
+
+
+class UpdateNotice:
+    def __init__(self, app, footer):
+        self.app, self.footer = app, footer
+        self.release = self.package = None
+        self.state = "idle"
+        self.visible = False
+        self.background_check = False
+        self.error = ""
+        self.progress = 0
+        self.closed = threading.Event()
+        app.bind("<Destroy>", lambda e: self.closed.set() if e.widget is app else None, add="+")
+        atexit.register(self.clean_staged)
+
+        tk.Frame(footer, bg=T.LINE, height=1).pack(fill="x", padx=4, pady=(9, 5))
+        line = tk.Frame(footer, bg=T.CARD, cursor="hand2")
+        line.pack(fill="x", padx=4)
+        version = tk.Label(line, text=f"当前版本  v{update.CURRENT_VERSION}", bg=T.CARD,
+                           fg=T.T2, font=T.f(11.5))
+        version.pack(side="left")
+        self.status = tk.Button(line, text="检查更新", command=self.toggle, bd=0,
+                                highlightthickness=0, bg=T.CARD, fg=T.PRIMARY_D,
+                                activebackground=T.PRIMARY_SOFT, font=T.f(11.5), cursor="hand2")
+        self.status.pack(side="right")
+        for widget in (version, line):
+            widget.bind("<Button-1>", lambda _: self.toggle())
+
+        self.card = T.Card(app, pad=14, radius=15, border=T.PRIMARY_LINE, bg=T.CARD)
+        body = self.card.body
+        head = tk.Frame(body, bg=T.CARD)
+        head.pack(fill="x")
+        tk.Label(head, text="↓", fg=T.PRIMARY_D, bg=T.PRIMARY_SOFT, width=2,
+                 font=T.f(16, "bold")).pack(side="left")
+        tk.Label(head, text="软件更新", fg=T.T2, bg=T.CARD, font=T.f(11)).pack(side="left", padx=7)
+        tk.Button(head, text="×", bd=0, bg=T.CARD, fg=T.T3, font=T.f(17),
+                  cursor="hand2", command=self.hide).pack(side="right")
+        self.title = tk.Label(body, bg=T.CARD, fg=T.TEXT, font=T.f(16, "bold"), anchor="w")
+        self.title.pack(fill="x", pady=(7, 2))
+        self.info = tk.Label(body, bg=T.CARD, fg=T.T2, font=T.f(12),
+                             wraplength=233, anchor="w", justify="left")
+        self.info.pack(fill="x")
+        self.meter = ttk.Progressbar(body, maximum=100)
+        self.actions = tk.Frame(body, bg=T.CARD)
+        self.primary = T.Btn(self.actions, "", self.activate, kind="primary", size="sm")
+        self.primary.pack(side="left")
+        self.later = T.Btn(self.actions, "暂不更新", self.hide, kind="ghost", size="sm")
+        self.later.pack(side="left", padx=(7, 0))
+        footer.bind("<Configure>", lambda _: self.position(), add="+")
+        app.bind("<Escape>", lambda _: self.hide() if self.visible else None, add="+")
+        if not ui_mode.is_headless():
+            app.after(650, self.startup)
+
+    def startup(self):
+        if self.state == "idle":
+            if update.consume_update_notice():
+                self.state = "installed"
+                self.visible = True
+                self.render()
+            else:
+                self.check(background=True)
+
+    def position(self):
+        if self.visible:
+            self.card.place(x=12, y=self.footer.winfo_rooty() - self.app.winfo_rooty() - 10,
+                            width=268, anchor="sw")
+            self.card.lift()
+
+    def hide(self):
+        self.visible = False
+        self.card.place_forget()
+        self.status.focus_set()
+
+    def toggle(self):
+        if self.visible:
+            self.hide()
+        elif self.state in ("idle", "latest", "installed", "error") and not self.release:
+            self.check()
+        else:
+            self.background_check = False
+            self.visible = True
+            self.render()
+
+    def render(self):
+        version = "v" + self.release.version if self.release else ""
+        views = {
+            "checking": ("检查中…", "正在检查更新", "正在查询 GitHub 上的最新正式版。", ""),
+            "latest": ("已是最新", "已是最新版本", f"当前版本 v{update.CURRENT_VERSION}", "完成"),
+            "installed": ("已是最新", f"已更新到 v{update.CURRENT_VERSION}", "更新完成，可以继续使用分发工具。", "完成"),
+            "available": ("● 有新版本 ›", f"发现新版本 {version}",
+                          (self.release.notes if self.release else "") or "点击即可下载更新。", "立即更新"),
+            "download": (f"更新中 {self.progress}%", f"正在更新到 {version}",
+                         f"正在下载 {self.progress}% · 可以收起提醒", ""),
+            "ready": ("等待安装 ›", "已下载，等待安装", "请先完成当前任务并保存修改，再点安装重启。", "安装并重启"),
+            "error": ("重试更新 ›", "更新未完成", self.error, "重试"),
+        }
+        status, title, info, action = views[self.state]
+        self.status.configure(text=status)
+        if not self.visible:
+            return
+        self.title.configure(text=title)
+        self.info.configure(text=info[:120])
+        self.actions.pack_forget()
+        self.meter.pack_forget()
+        if self.state == "download":
+            self.meter.configure(value=self.progress)
+            self.meter.pack(fill="x", pady=(10, 0))
+        if action:
+            self.primary.set_text(action)
+            self.actions.pack(fill="x", pady=(10, 0))
+            self.later.pack_forget()
+            if self.state not in ("latest", "installed"):
+                self.later.pack(side="left", padx=(7, 0))
+        self.position()
+
+    def clean_staged(self):
+        if self.package:
+            update.discard_download(self.package)
+
+    def run(self, operation, completed, *, daemon=True):
+        def worker():
+            try:
+                result = operation()
+            except Exception as exc:
+                self.app._ui(lambda msg=str(exc): self.failed(msg))
+            else:
+                self.app._ui(lambda: completed(result))
+        threading.Thread(target=worker, daemon=daemon).start()
+
+    def failed(self, message):
+        self.state, self.error = "error", message or "请检查网络后重试。"
+        self.render()
+
+    def check(self, background=False):
+        self.state = "checking"
+        self.background_check = background
+        self.visible = not background
+        self.render()
+        self.run(update.check_update, self.checked)
+
+    def checked(self, release):
+        self.release = release
+        self.state = "available" if release else "latest"
+        if release and self.background_check:
+            self.visible = True
+        self.render()
+
+    def activate(self):
+        if self.state in ("latest", "installed"):
+            self.hide()
+        elif self.package:
+            self.install()
+        elif not self.release:
+            self.check()
+        elif self.state in ("available", "error"):
+            if not getattr(sys, "frozen", False):
+                self.failed("当前从源码运行。请在 Windows 安装版中使用一键更新。")
+                return
+            self.state, self.progress = "download", 0
+            self.render()
+            def progress(value):
+                if self.closed.is_set():
+                    raise InterruptedError("应用已关闭")
+                self.app._ui(lambda: self.set_progress(value))
+
+            def download():
+                self.package = update.download_update(self.release, progress)
+                return self.package
+
+            # 窗口关闭后仍让下载线程清理临时文件；校验完成但未安装的附件由退出清理。
+            self.run(download, self.downloaded, daemon=False)
+
+    def set_progress(self, value):
+        if self.state == "download":
+            self.progress = value
+            self.render()
+
+    def downloaded(self, path):
+        self.package = path
+        self.install()
+
+    def install(self):
+        a = self.app
+        if (a._foot_busy or a.env_step._busy or a.tab_map.running or a.tab_import.running or a.sched_step._busy
+                or a.review_step.saving or a.review_step._loading or a.review_step._changed()
+                or a.tab_publish.running or a.tab_publish._loading or a.grab_current()):
+            self.state = "ready"
+            self.render()
+            return
+        try:
+            update.launch_update(self.release, self.package)
+        except Exception as exc:
+            self.package = None
+            self.failed(str(exc))
+            return
+        self.package = None  # 临时文件已交给独立安装进程
+        a.destroy()
