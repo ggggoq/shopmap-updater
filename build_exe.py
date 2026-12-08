@@ -129,6 +129,7 @@ def build() -> int:
         sys.executable, "-m", "PyInstaller",
         "--noconfirm", "--clean",
         "--onefile", "--windowed",             # 单文件、不带控制台窗口
+        "--manifest", str(ROOT / "assets" / "app.manifest"),
         "--name", NAME,
         "--distpath", str(ROOT / "dist"),
         "--workpath", str(ROOT / "build"),

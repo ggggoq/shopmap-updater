@@ -38,7 +38,7 @@ class UpdateNotice:
         for widget in (version, line):
             widget.bind("<Button-1>", lambda _: self.toggle())
 
-        self.card = T.Card(app, pad=14, radius=15, border=T.PRIMARY_LINE, bg=T.CARD)
+        self.card = T.Card(app, pad=14, radius=15, border=T.PRIMARY_LINE, bg=T.CARD, fit_content=True)
         body = self.card.body
         head = tk.Frame(body, bg=T.CARD)
         head.pack(fill="x")
@@ -58,7 +58,6 @@ class UpdateNotice:
         self.primary.pack(side="left")
         self.later = T.Btn(self.actions, "暂不更新", self.hide, kind="ghost", size="sm")
         self.later.pack(side="left", padx=(7, 0))
-        footer.bind("<Configure>", lambda _: self.position(), add="+")
         app.bind("<Escape>", lambda _: self.hide() if self.visible else None, add="+")
         if not ui_mode.is_headless():
             app.after(650, self.startup)
@@ -74,7 +73,7 @@ class UpdateNotice:
 
     def position(self):
         if self.visible:
-            self.card.place(x=12, y=self.footer.winfo_rooty() - self.app.winfo_rooty() - 10,
+            self.card.place(in_=self.footer, x=4, y=-10,
                             width=268, anchor="sw")
             self.card.lift()
 

@@ -656,8 +656,11 @@ class App(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
         self.title("馋嘴狗 · 一键分发工具")
-        self.geometry(f"{self.W}x{self.H}")
-        self.minsize(1120, 720)
+        max_w, max_h = self.maxsize()
+        self.minsize(min(1120, max_w), min(720, max_h))
+        self.geometry(f"{min(self.W, max_w)}x{min(self.H, max_h)}")
+        if self.tk.call("tk", "windowingsystem") == "win32" and (max_w < self.W or max_h < self.H):
+            self.state("zoomed")
         self.configure(bg=T.BG)
         T.apply_icon(self)
         T.apply_ttk_style(self)

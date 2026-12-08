@@ -160,18 +160,25 @@ class Card(tk.Frame):
     """白色圆角卡片：Canvas 画底，内容放进 `body`（透明感的同色 Frame）。"""
 
     def __init__(self, master, radius: int = 16, bg: str = BG, fill: str = CARD,
-                 shadow: bool = True, pad: int = 0, border: str = None, **kw):
+                 shadow: bool = True, pad: int = 0, border: str = None, fit_content: bool = False, **kw):
         super().__init__(master, bg=bg, highlightthickness=0, bd=0, **kw)
         self._r, self._fill, self._shadow, self._pad = radius, fill, shadow, pad
         self._border = border or (LINE if fill == CARD else fill)
         self._cv = tk.Canvas(self, bg=bg, highlightthickness=0, bd=0)
         self._cv.place(x=0, y=0, relwidth=1, relheight=1)
         self.body = tk.Frame(self, bg=fill)
-        self._win = self._cv.create_window(0, 0, window=self.body, anchor="nw")
+        self._win = None
+        if fit_content:
+            # 浮层高度由子控件向上传递。不能用固定高度的 Canvas window，
+            # 否则新增一行说明或按钮时，body 没有 Configure 事件来更新外框。
+            self.body.pack(fill="both", expand=True, padx=pad + 1, pady=pad + 1)
+        else:
+            self._win = self._cv.create_window(0, 0, window=self.body, anchor="nw")
         self.bind("<Configure>", self._on_cfg)
         # Card 的内容放在 canvas window 里，不会参与几何请求 → 让它按内容高度自报高度
         self._syncing = False
-        self.body.bind("<Configure>", self._sync_req)
+        if not fit_content:
+            self.body.bind("<Configure>", self._sync_req)
 
     def _sync_req(self, _e=None):
         if self._syncing:
@@ -212,6 +219,8 @@ class Card(tk.Frame):
         round_rect(self._cv, 0, 0, w - 1, h - 1, self._r, fill=self._fill,
                    outline=self._border, tags=("shape",))
         self._cv.tag_lower("shape")
+        if self._win is None:
+            return
         p = self._pad + 1
         self._cv.coords(self._win, p, p)
         # 卡片外框正好 w×h，内容区 = w-2 / h-2（1px 边框）

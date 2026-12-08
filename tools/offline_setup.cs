@@ -82,7 +82,7 @@ internal static class Setup
         }
     }
 
-    static void StartApplication(string root)
+    static void CreateShortcut(string root)
     {
         string exe = Path.Combine(root, MainExe);
         string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
@@ -92,7 +92,6 @@ internal static class Setup
         link.WorkingDirectory = root;
         link.IconLocation = exe + ",0";
         link.Save();
-        Process.Start(new ProcessStartInfo(exe) { WorkingDirectory = root });
     }
 
     [STAThread]
@@ -115,7 +114,11 @@ internal static class Setup
                 Extract(root);
                 CheckMpau(root);
                 Console.WriteLine("安装完成，mpau 已通过启动检查。");
-                if (!verify) StartApplication(root);
+                if (!verify)
+                {
+                    if (!update) CreateShortcut(root);
+                    Process.Start(new ProcessStartInfo(Path.Combine(root, MainExe)) { WorkingDirectory = root });
+                }
             }
             return 0;
         }
