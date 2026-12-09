@@ -104,15 +104,17 @@ def apply(pairs: list[tuple[str, str]], *, commit: bool = False) -> dict:
     if not commit:
         return {"dry": True, "written": 0, "rows": len(payload)}
 
-    dws.write_rows(payload, MAIN_TABLE_ID, allow_write=True)
+    dws.update_main_rows(payload)
 
     want = {rid: name for rid, name in pairs if rid}
-    got = {}
-    # 只读回刚写的这些行（不翻全表，也不把历史已发布的行读进来）
-    for r in dws.read_records(list(want), [fid]):
-        got[r.get("recordId", "")] = current(r)
-    bad = {rid: {"期望": want[rid], "实际": got.get(rid, "(读不到)")}
-           for rid in want if got.get(rid) != want[rid]}
-    if bad:
+
+    def _check(records):
+        got = {r.get("recordId", ""): current(r) for r in records}
+        bad = {rid: {"期望": want[rid], "实际": got.get(rid, "(读不到)")}
+               for rid in want if got.get(rid) != want[rid]}
+        return (not bad), bad
+
+    ok, bad = dws.poll_records(list(want), [fid], _check, table_id=MAIN_TABLE_ID)
+    if not ok:
         raise RuntimeError(f"写回后读回不一致：{bad}")
     return {"dry": False, "written": len(payload), "verified": True}

@@ -39,6 +39,17 @@ def _age_text(path) -> str:
     return f"{d} 天前（{t}）"
 
 
+def test_table_connection() -> str:
+    """用实际写表所用的 dws、身份和主表测试，只读一页，不展示业务数据。"""
+    from . import dws_client as dws
+    from .settings import MAIN_FIELD, MAIN_TABLE_ID
+    rows = dws.read_table_rows(MAIN_TABLE_ID, page_size=1, max_pages=1,
+                               field_ids=[MAIN_FIELD["视频路径"]], timeout=15)
+    if rows and not rows[0].get("recordId"):
+        raise dws.DwsError("主表应答中缺少行号，未确认读表成功")
+    return "钉钉主表当前可读" + ("（表中暂无记录）。" if not rows else "。")
+
+
 def snapshot() -> dict:
     """检查一遍，返回 {"items": [(名称, 是否OK, 说明, 是否必须)], "ok": bool, "text": str}。"""
     items: list[tuple[str, bool, str, bool]] = []

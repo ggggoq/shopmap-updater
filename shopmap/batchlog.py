@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import datetime as _dt
 import json
+import tempfile
+from pathlib import Path
 
 from .settings import work_dir
 
@@ -24,11 +26,14 @@ def save(record_ids: list[str], *, meta: dict | None = None) -> dict:
             "written_at": _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
     data.update(meta or {})
     p = _path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=p.parent, delete=False) as f:
+        staged = Path(f.name)
     try:
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    except Exception:
-        pass
+        staged.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        staged.replace(p)
+    finally:
+        staged.unlink(missing_ok=True)
     return data
 
 
@@ -43,6 +48,13 @@ def load() -> dict:
 
 def ids() -> list[str]:
     return [str(x) for x in (load().get("recordIds") or [])]
+
+
+def day_labels() -> dict[str, str]:
+    batch = load()
+    days = batch.get("days") or []
+    return {rid: days[n-1]["label"] for rid, n in (batch.get("day_by_id") or {}).items()
+            if isinstance(n, int) and 1 <= n <= len(days)}
 
 
 def is_current(record_id: str) -> bool:

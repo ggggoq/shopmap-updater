@@ -99,6 +99,7 @@ internal static class Setup
     {
         bool verify = args.Length == 2 && args[0] == "--verify-install";
         bool update = args.Length == 2 && args[0] == "--update-dir";
+        bool office = args.Length == 1 && args[0] == "--office-install";
         try
         {
             Console.OutputEncoding = Encoding.UTF8;
@@ -106,6 +107,16 @@ internal static class Setup
                 Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), AppName);
             if (update && !File.Exists(Path.Combine(root, MainExe)))
                 throw new IOException("更新目录里没有找到原来的分发工具。");
+            string share = null;
+            if (office)
+            {
+                // 从 \\server\share\更新目录\v版本号\安装包.exe 启动，目录不写死在客户端。
+                string versionDir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
+                share = Path.GetDirectoryName(versionDir);
+                if (share == null || !share.StartsWith(@"\\") || share.StartsWith(@"\\?\") ||
+                    share.StartsWith(@"\\.\") || !File.Exists(Path.Combine(share, "latest.json")))
+                    throw new IOException(@"请用 \\服务器\共享名 的网络路径打开办公室更新目录，再运行办公室安装。");
+            }
             Console.WriteLine("一键分发工具 · 完整离线安装\n安装目录：" + root);
             bool first;
             using (var installLock = new Mutex(true, @"Local\YJFF_Offline_Install", out first))
@@ -113,6 +124,18 @@ internal static class Setup
                 if (!first) throw new IOException("另一个安装窗口正在运行。");
                 Extract(root);
                 CheckMpau(root);
+                if (office)
+                {
+                    string dest = Path.Combine(root, "office-update-source.txt");
+                    string temp = dest + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                    try
+                    {
+                        File.WriteAllText(temp, share, new UTF8Encoding(false));
+                        if (File.Exists(dest)) File.Replace(temp, dest, null);
+                        else File.Move(temp, dest);
+                    }
+                    finally { if (File.Exists(temp)) File.Delete(temp); }
+                }
                 Console.WriteLine("安装完成，mpau 已通过启动检查。");
                 if (!verify)
                 {

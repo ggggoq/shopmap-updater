@@ -97,19 +97,22 @@ def apply(pairs: list, *, commit: bool = False) -> dict:
     if not commit:
         return {"dry": True, "written": 0, "rows": len(payload)}
 
-    dws.write_rows(payload, MAIN_TABLE_ID, allow_write=True)
+    dws.update_main_rows(payload)
 
     want_back = {p["recordId"]: p["cells"] for p in payload}
-    got: dict[str, dict] = {}
-    for r in dws.read_records(list(want_back), list(FIELD.values())):
-        got[r.get("recordId", "")] = current(r)
-    bad = {}
-    for rid, cells in want_back.items():
-        cur = got.get(rid, {})
-        for key, fid in FIELD.items():
-            if fid in cells and cur.get(key) != cells[fid]:
-                bad.setdefault(rid, {})[key] = {"要": cells[fid], "实": cur.get(key) or "(空)"}
-    if bad:
+
+    def _check(records):
+        got = {r.get("recordId", ""): current(r) for r in records}
+        bad = {}
+        for rid, cells in want_back.items():
+            cur = got.get(rid, {})
+            for key, fid in FIELD.items():
+                if fid in cells and cur.get(key) != cells[fid]:
+                    bad.setdefault(rid, {})[key] = {"要": cells[fid], "实": cur.get(key) or "(空)"}
+        return (not bad), bad
+
+    ok, bad = dws.poll_records(list(want_back), list(FIELD.values()), _check, table_id=MAIN_TABLE_ID)
+    if not ok:
         raise RuntimeError(f"AI 标注写入后读回不一致：{bad}")
     return {"dry": False, "written": len(payload), "verified": True,
             "rows": len(payload)}

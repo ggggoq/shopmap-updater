@@ -737,8 +737,9 @@ def main() -> int:
         app.mainloop()
         return 0
     except Exception as exc:  # noqa: BLE001
+        from . import diag
         tb = traceback.format_exc()
-        _fatal("启动失败", f"{type(exc).__name__}: {exc}\n\n{tb[-1200:]}")
+        _fatal("启动失败", f"{type(exc).__name__}: {exc}\n\n{tb[-1200:]}\n\n{diag.report_hint('程序启动或运行', exc)}")
         return 1
 
 

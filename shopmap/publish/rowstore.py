@@ -11,6 +11,7 @@ publish 包里的 executor 沿用原 publish_executor 的调用方式
 from __future__ import annotations
 
 import re
+import time
 from datetime import datetime, timedelta, timezone
 
 from .. import dws_client as _dws
@@ -18,6 +19,11 @@ from ..settings import MAIN_FIELD, MAIN_TABLE_ID
 
 # 与原 publish_executor/dws_client.py 同名，便于 executor 直接沿用
 _cell_to_text = _dws.cell_to_text
+
+# 避免每条视频发布前/后都重复启一次 `aitable field get`（25 行可省掉 50 次 dws 调用）
+_FIELD_CACHE_TTL = 300.0
+_field_cache: tuple[str, str, float, set[str]] | None = None
+_READBACK_DELAYS = (0, 0.4, 1.0, 2.0)
 
 
 def read_rows() -> list[dict]:
@@ -31,12 +37,21 @@ def row_value(row: dict, key: str) -> str:
     return _cell_to_text((row.get("cells") or {}).get(fid)).strip()
 
 
-def existing_field_ids() -> set[str]:
-    """主表里当前真实存在的 fieldId 集合（用户删过的列要剔除）。"""
+def existing_field_ids(*, force: bool = False) -> set[str]:
+    """主表里当前真实存在的 fieldId 集合（用户删过的列要剔除；带 5 分钟进程内缓存）。"""
+    global _field_cache
+    now = time.monotonic()
+    if (not force and _field_cache is not None
+            and _field_cache[0] == _dws.BASE_ID and _field_cache[1] == MAIN_TABLE_ID
+            and now - _field_cache[2] < _FIELD_CACHE_TTL):
+        return set(_field_cache[3])
     out = _dws.run(["aitable", "field", "get", "--base-id", _dws.BASE_ID,
                     "--table-id", MAIN_TABLE_ID])
     fields = ((out or {}).get("data") or {}).get("fields") or []
-    return {f.get("fieldId") for f in fields if f.get("fieldId")}
+    ids = {f.get("fieldId") for f in fields if f.get("fieldId")}
+    if ids:
+        _field_cache = (_dws.BASE_ID, MAIN_TABLE_ID, now, set(ids))
+    return ids
 
 
 def _cmp_key(val) -> str:
@@ -83,20 +98,46 @@ def write_cells(record_id: str, cells: dict, *, allow_write: bool) -> dict:
         return {"dry": False, "recordId": record_id, "verified": True,
                 "skipped": list(dropped)}
 
-    _dws.write_rows([{"recordId": record_id, "cells": cells}], MAIN_TABLE_ID,
-                    allow_write=True)
+    def _verify_once() -> tuple[bool, dict | None, dict | None]:
+        for row in _dws.read_records([record_id], table_id=MAIN_TABLE_ID):
+            if row.get("recordId") == record_id:
+                got = row.get("cells") or {}
+                mismatch = {
+                    fid: {"期望": _cmp_key(val), "实际": _cmp_key(got.get(fid))}
+                    for fid, val in cells.items()
+                    if _cmp_key(got.get(fid, "")) != _cmp_key(val)
+                }
+                return (not mismatch), row, mismatch
+        return False, None, None
 
-    # 只向服务端读回刚写的记录；保留完整行供调用方使用。
-    for row in _dws.read_records([record_id], table_id=MAIN_TABLE_ID):
-        if row.get("recordId") == record_id:
-            got = row.get("cells") or {}
-            mismatch = {
-                fid: {"期望": _cmp_key(val), "实际": _cmp_key(got.get(fid))}
-                for fid, val in cells.items()
-                if _cmp_key(got.get(fid, "")) != _cmp_key(val)
-            }
-            if mismatch:
-                raise _dws.DwsError(f"记录 {record_id} 写回后读回不一致：{mismatch}", row)
+    try:
+        _dws.write_rows([{"recordId": record_id, "cells": cells}], MAIN_TABLE_ID,
+                        allow_write=True)
+    except _dws.DwsNetworkError:
+        # 写回执丢失不代表服务端没写：按只读核对目标值是否已落盘，绝不重放 update。
+        for delay in _dws.UPDATE_CONFIRM_DELAYS:
+            if delay:
+                time.sleep(delay)
+            try:
+                ok, row, _mismatch = _verify_once()
+            except _dws.DwsError:
+                break
+            if ok and row is not None:
+                return {"dry": False, "recordId": record_id, "verified": True,
+                        "row": row, "skipped": list(dropped)}
+        raise
+
+    # 只向服务端读回刚写的记录；遇到主从同步延迟时短退避重读，保留完整行供调用方使用。
+    last_row: dict | None = None
+    last_mismatch: dict | None = None
+    for delay in _READBACK_DELAYS:
+        if delay:
+            time.sleep(delay)
+        ok, row, mismatch = _verify_once()
+        if ok and row is not None:
             return {"dry": False, "recordId": record_id, "verified": True,
                     "row": row, "skipped": list(dropped)}
+        last_row, last_mismatch = row, mismatch
+    if last_mismatch is not None:
+        raise _dws.DwsError(f"记录 {record_id} 写回后读回不一致：{last_mismatch}", last_row)
     raise _dws.DwsError(f"写回后读不到记录 {record_id}")

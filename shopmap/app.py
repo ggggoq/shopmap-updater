@@ -10,11 +10,12 @@
 from __future__ import annotations
 
 import queue
+import os
 import threading
 import tkinter as tk
 from typing import Callable
 
-from . import env_check
+from . import diag, env_check
 from . import theme as T
 from . import ui_mode as ui
 from .update_notice import UpdateNotice
@@ -255,8 +256,13 @@ class EnvStep:
 
         log_wrap = tk.Frame(body, bg=T.CARD)
         log_wrap.pack(fill="both", expand=True, padx=16, pady=(0, 14))
-        tk.Label(log_wrap, text="自检明细", bg=T.CARD, fg=T.T4, font=T.f(11.5),
-                 anchor="w").pack(fill="x", pady=(0, 6))
+        log_head = tk.Frame(log_wrap, bg=T.CARD)
+        log_head.pack(fill="x", pady=(0, 6))
+        tk.Label(log_head, text="自检明细", bg=T.CARD, fg=T.T4, font=T.f(11.5),
+                 anchor="w").pack(side="left")
+        self.table_test_btn = T.Btn(log_head, "测试钉钉读表", self.test_table, size="sm")
+        self.table_test_btn.pack(side="right")
+        T.Btn(log_head, "打开错误日志", self.open_errors, size="sm").pack(side="right", padx=6)
         self.log = T.LogBox(log_wrap, fs=11)
         self.log.pack(fill="both", expand=True)
 
@@ -381,6 +387,7 @@ class EnvStep:
 
     # ---- 失败必须看得见：只写日志等于没提示 ----
     def _fail(self, title: str, err, what: str) -> None:
+        what += "\n" + diag.report_hint(title, err)
         self.log.line(f"❌ {title}：{err}", "no")
         m = T.Modal(self.app, 560, 300, title=title)
         body = tk.Frame(m.body, bg=T.CARD)
@@ -421,6 +428,35 @@ class EnvStep:
             "补法：重新运行安装包，或把 bin\\ffmpeg.exe 放到安装目录的 bin 下。"])
 
     # ---------- 动作 ----------
+    def open_errors(self) -> None:
+        try:
+            os.startfile(diag.error_folder())
+        except OSError as exc:
+            ui.warn(self, "打不开错误日志目录", str(exc))
+
+    def test_table(self) -> None:
+        self.table_test_btn.state(["disabled"])
+        self.table_test_btn.set_text("正在读表…")
+
+        def work():
+            try:
+                message = env_check.test_table_connection()
+                ok = True
+            except Exception as exc:
+                message = f"读表测试失败：{exc}\n\n{diag.report_hint('钉钉主表 · 只读测试', exc)}"
+                ok = False
+
+            def finish():
+                self.table_test_btn.state(["!disabled"])
+                self.table_test_btn.set_text("测试钉钉读表")
+                self.log.line(message, "ok" if ok else "no")
+                if ok:
+                    self.app.toast(message)
+                else:
+                    ui.error(self.app, "钉钉主表 · 只读测试", message)
+            self.app.after(0, finish)
+        threading.Thread(target=work, daemon=True).start()
+
     def recheck(self) -> None:
         if self._busy:
             return
@@ -441,7 +477,7 @@ class EnvStep:
                     self.btn_next.set_text("环境没问题，下一步 →")
                     self.btn_next.state(["!disabled"])
                     self.app.status_done("自检失败")
-                    self.log.line(f"✘ 自检失败：{err}", "no")
+                    self.log.line(f"✘ 自检失败：{err}\n{diag.report_hint('环境自检', err)}", "no")
                     return
                 self._snap = snap
                 if ui.is_headless():
@@ -549,7 +585,7 @@ class EnvStep:
                 ok = bool(r.get("ok")) if isinstance(r, dict) else True
                 detail = "已登录 · 刚刚校验通过" if ok else str((r or {}).get("out", ""))[-120:]
             except Exception as exc:  # noqa: BLE001
-                detail = f"{type(exc).__name__}: {exc}"
+                detail = f"{type(exc).__name__}: {exc}；{diag.report_hint('光合登录', exc)}"
 
             def apply():
                 self._tmall_ok = ok
@@ -755,6 +791,8 @@ class App(tk.Tk):
             self.review_step.on_show()
         if n == 3:
             self.tab_import.on_show()
+        if n == 4:
+            self.sched_step.on_show()
 
     def goto(self, n: int) -> None:
         self.show(n)
@@ -843,12 +881,15 @@ class App(tk.Tk):
         except Exception:
             pass
 
+    def report_callback_exception(self, exc_type, exc, tb):
+        ui.error(self, "界面操作失败", diag.body(exc, "界面操作失败"))
+
     def _ui(self, fn) -> None:
         if threading.current_thread() is threading.main_thread():
             try:
                 fn()
-            except Exception:
-                pass
+            except Exception as exc:
+                self.report_callback_exception(type(exc), exc, exc.__traceback__)
         else:
             self._uiq.put(fn)
 
@@ -858,8 +899,8 @@ class App(tk.Tk):
                 fn = self._uiq.get_nowait()
                 try:
                     fn()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    self.report_callback_exception(type(exc), exc, exc.__traceback__)
         except queue.Empty:
             pass
         self.after(60, self._pump_ui)

@@ -11,10 +11,17 @@
 from __future__ import annotations
 
 import os
+import platform
+import re
 import subprocess
 import sys
+import tempfile
+import traceback
 from datetime import datetime
 from pathlib import Path
+from . import __version__
+from .dws_client import DwsError, DwsNetworkError
+from .settings import log_dir
 
 # 程序自身缺陷：和用户操作无关，重开即可恢复，重复出现要报维护者
 BUG_TYPES = (NameError, AttributeError, UnboundLocalError, TypeError, IndexError,
@@ -39,6 +46,99 @@ def _need(*items: str) -> str:
 def _tail(text: str, n: int = 3) -> str:
     lines = [ln for ln in str(text or "").splitlines() if ln.strip()]
     return " / ".join(lines[-n:])[:400]
+
+
+def _desktop_folder() -> Path:
+    # 由 Windows 返回当前用户实际看到的桌面（包括 OneDrive / 重定向桌面）。
+    import ctypes
+    from ctypes import wintypes
+    path = ctypes.create_unicode_buffer(260)
+    get_path = ctypes.WinDLL("shell32").SHGetFolderPathW
+    get_path.argtypes = (wintypes.HWND, ctypes.c_int, wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR)
+    if get_path(None, 0x10, None, 0, path) != 0 or not path.value:
+        raise OSError("Windows 未返回当前桌面路径")
+    return Path(path.value)
+
+
+def _archive_folder() -> Path:
+    folder = log_dir() / "errors"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+_last_report_folder = None
+
+
+def error_folder() -> Path:
+    if _last_report_folder is not None and _last_report_folder.is_dir():
+        return _last_report_folder
+    try:
+        return _desktop_folder()
+    except (OSError, AttributeError):
+        return _archive_folder()
+
+
+def _report_message(exc):
+    # 不拷贝外部命令、原始回执、登录数据或期望/实际单元格内容。
+    if isinstance(exc, subprocess.SubprocessError):
+        return f"子进程出错（返回码 {getattr(exc, 'returncode', '-')}，超时秒数 {getattr(exc, 'timeout', '-')}）"
+    text = str(exc)
+    if isinstance(exc, DwsError) and not isinstance(exc, DwsNetworkError) and (
+            exc.payload is not None or text.startswith("dws 退出码")):
+        err = exc.payload.get("error") if isinstance(exc.payload, dict) else None
+        code = str(err.get("code") or "") if isinstance(err, dict) else ""
+        label = f"（错误码 {code}）" if re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", code) else ""
+        return f"钉钉接口错误{label}；原始回执未收录"
+    if re.search(r"cookie|authorization|bearer|token|password|passwd|secret|api[_-]?key|"
+                 r"密码|口令|令牌|set-cookie|storage.state", text, re.I):
+        return "错误信息包含登录或凭据字段，详情未收录"
+    text = re.split(r"[，,；;]\s*(?:期望|实际)|\{", text, maxsplit=1)[0]
+    text = re.sub(r"https?://\S+", "[网址已省略]", text, flags=re.I)
+    return " ".join(text.split())[:700]
+
+
+def report_hint(title, exc) -> str:
+    """只在故障时写文件；同一个异常由后台和弹窗处理时共用同一份。"""
+    global _last_report_folder
+    try:
+        previous = getattr(exc, "_shopmap_report", None)
+        if previous:
+            return f"错误日志：{previous}"
+        now = datetime.now().astimezone()
+        lines = [f"一键分发工具 v{__version__} · 错误报告", f"时间：{now.isoformat(timespec='seconds')}",
+                 f"系统：{platform.system()} {platform.version()}", f"操作：{title}"]
+        current = exc
+        seen = set()
+        while isinstance(current, BaseException) and id(current) not in seen:
+            seen.add(id(current))
+            lines.append(f"{type(current).__name__}：{_report_message(current)}")
+            if getattr(current, "batch_diagnostic", None):
+                lines.append(current.batch_diagnostic)
+            if getattr(current, "request_diagnostic", None):
+                lines.append(current.request_diagnostic)
+            if current.__traceback__:
+                lines.append("代码位置（调用顺序）：")
+                for frame, lineno in traceback.walk_tb(current.__traceback__):
+                    code = frame.f_code
+                    lines.append(f"  {Path(code.co_filename).name}:{lineno}  {code.co_name}")
+            current = current.__cause__ or (None if current.__suppress_context__ else current.__context__)
+        for directory in (_desktop_folder, _archive_folder):
+            try:
+                with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8-sig", dir=directory(),
+                                                 prefix=now.strftime("一键分发工具-错误日志_%Y%m%d_%H%M%S_"),
+                                                 suffix=".txt", delete=False) as stream:
+                    stream.write("\n".join(lines) + "\n")
+                break
+            except (OSError, AttributeError):
+                continue
+        else:
+            return "错误日志未能保存，请保留这张截图。"
+        _last_report_folder = Path(stream.name).parent
+        if isinstance(exc, BaseException):
+            exc._shopmap_report = stream.name
+        return f"错误日志：{stream.name}"
+    except Exception:
+        return "错误日志未能保存，请保留这张截图。"
 
 
 def describe(exc: BaseException) -> str:
@@ -98,15 +198,20 @@ def describe(exc: BaseException) -> str:
             + _need("① 共享盘地址", "② 别的电脑能不能打开同一个路径")
         )
 
-    # ---- 5. 超时 / 代理拦截 ----
+    # ---- 5. 请求未确认 ----
     low = msg.lower()
+    if isinstance(exc, DwsNetworkError):
+        return (
+            f"【原因】{msg}\n\n"
+            "【你要做什么】先到第 1 步「确认环境」点「测试钉钉读表」。"
+            "如果刚才点了「写入表格」，请先按完整视频路径核对主表里的行和排期，不要重复提交。\n\n"
+            + _need("报错时间", "这张截图和读表测试结果")
+        )
     if isinstance(exc, TimeoutError) or "timed out" in low or "timeout" in low or "超时" in msg:
         return (
-            f"【原因】请求超时：{msg}\n"
-            "（本机代理软件常把钉钉表格/共享盘的请求拦成超时）\n\n"
-            "【你要做什么】1) 暂时退出 Clash/代理软件；2) 确认能打开钉钉、能读到商品对应表；"
-            "3) 重试 2~3 次（网络抖一下很常见）。\n\n"
-            + _need("① 当时是不是开着代理", "② 重试 2~3 次是否都一样")
+            "【原因】操作未在限定时间内完成。\n\n"
+            "【你要做什么】如果刚才在写表或发布，请先核对表格或平台上的实际结果。\n\n"
+            + _need("报错时间", "刚才点的按钮和这张截图")
         )
 
     # ---- 6. 授权过期 ----
@@ -158,5 +263,5 @@ def log_lines(exc: BaseException) -> list[str]:
 def body(obj, title: str = "") -> str:
     """弹窗正文：异常走三段式翻译，普通文本原样返回。"""
     if isinstance(obj, BaseException):
-        return explain(obj, title)[1]
+        return explain(obj, title)[1] + "\n\n" + report_hint(title or "操作失败", obj)
     return str(obj)

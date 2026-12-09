@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from functools import lru_cache
 from pathlib import Path
 
 # Windows：子进程一律不给它开控制台窗口。
@@ -129,6 +130,14 @@ def _load_settings() -> dict:
 
 _SETTINGS = _load_settings()
 
+# 办公室安装会单独记录 UNC 路径，不改写业务配置。
+UPDATE_MIRROR = _SETTINGS.get("update_mirror", "")
+if not UPDATE_MIRROR:
+    try:
+        UPDATE_MIRROR = (app_dir() / "office-update-source.txt").read_text(encoding="utf-8-sig").strip()
+    except FileNotFoundError:
+        pass
+
 BASE_ID = _SETTINGS.get("base_id", DEFAULT_BASE_ID)
 MAP_TABLE_ID = _SETTINGS.get("map_table_id", DEFAULT_MAP_TABLE_ID)
 MAIN_TABLE_ID = _SETTINGS.get("main_table_id", DEFAULT_MAIN_TABLE_ID)
@@ -154,20 +163,54 @@ MANUAL_PREFIX = "人工指定"
 
 
 # ---------- dws 命令行 ----------
+@lru_cache(maxsize=8)
+def _bundled_dws_capable(path: str, modified_ns: int) -> bool:
+    """确认随包原生 bin\\dws.exe 可执行且具备所需能力（支持附件/AI 快捷命令）。"""
+    del modified_ns
+    env = dict(os.environ)
+    for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        env.pop(k, None)
+    env["NO_PROXY"] = "*"
+    try:
+        res = subprocess.run(
+            [path, "aitable", "--help"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=10,
+            env=env,
+            creationflags=NO_WINDOW,
+        )
+        return res.returncode == 0 and all(
+            flag in (res.stdout or b"") for flag in (b"+attachment-put", b"+field-run-ai")
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 def dws_binary() -> str | None:
-    """找钉钉命令行（千问办公客户端自带 dws.exe）。找不到返回 None。"""
-    explicit = os.environ.get("DWS_EXE", "")
-    cands = [
-        explicit,
-        str(Path(os.environ.get("LOCALAPPDATA", "")) / "dws" / "bin" / "dws.exe"),
-    ]
-    for c in cands:
-        if c and Path(c).is_file():
-            return c
+    """找钉钉命令行：人工指定 DWS_EXE > 可用随包原生 bin\\dws.exe > 系统安装 > PATH。"""
+    explicit = os.environ.get("DWS_EXE", "").strip()
+    if explicit and Path(explicit).is_file():
+        return explicit
+
+    bundled_existing: list[str] = []
+    for p in bundled_dws_paths():
+        if p.is_file():
+            s = str(p)
+            bundled_existing.append(s)
+            try:
+                if _bundled_dws_capable(s, p.stat().st_mtime_ns):
+                    return s
+            except OSError:
+                continue
+
+    local_dws = str(Path(os.environ.get("LOCALAPPDATA", "")) / "dws" / "bin" / "dws.exe")
+    if local_dws and Path(local_dws).is_file():
+        return local_dws
     found = shutil.which("dws.exe") or shutil.which("dws")
     if found:
         return found
-    return next((str(p) for p in bundled_dws_paths() if p.is_file()), None)
+    return bundled_existing[0] if bundled_existing else None
 
 
 def bundled_dws_paths() -> tuple[Path, Path]:

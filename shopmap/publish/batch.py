@@ -9,10 +9,11 @@ UI（② 素材导入页签）和命令行（--schedule-batch）都走这里，�
 """
 from __future__ import annotations
 
-from datetime import date
+from datetime import timedelta
 from pathlib import Path
 
 from ..settings import MAIN_FIELD, MAIN_TABLE_ID
+from ..material_importer import path_key as _norm
 from . import rowstore as dws
 from . import schedule as sched
 
@@ -66,10 +67,6 @@ def check_count(n: int, per_day: int) -> dict:
                 "message": f"文件夹内视频为{n}条，自动取前{per_day}条，是否确认"}
     return {"count": n, "enough": True, "kind": "exact",
             "message": f"文件夹内视频为{n}条，正好{per_day}条"}
-
-
-def _norm(p: str) -> str:
-    return str(p or "").strip().replace("/", "\\").rstrip("\\").lower()
 
 
 def rows_for_folder(folder: str | Path, rows: list[dict] | None = None) -> list[dict]:
@@ -172,7 +169,12 @@ def _existing_index() -> dict:
         v = dws.row_value(r, "视频路径")
         if not v:
             continue
-        out[_norm(v)] = {"rid": r.get("recordId", ""),
+        key = _norm(v)
+        rid = r.get("recordId")
+        if not rid or (key in out and out[key].get("rid") != rid):
+            out[key] = {"ambiguous": True}
+            continue
+        out[key] = {"rid": rid,
                          "workid": (dws.row_value(r, "作品id") or "").strip(),
                          "row": r}
     return out
@@ -201,6 +203,8 @@ def build_from_scan(videos, per_day: int, base_date: str | None = None,
     publishable, skipped = [], []
     for it in videos:
         ex = idx.get(_norm(it.abs_path)) or {}
+        if ex.get("ambiguous"):
+            raise BatchError(f"主表中该视频路径没有唯一行号，请先核对：{it.abs_path}")
         if not getattr(it, "hit", False):
             skipped.append((it.kuanhao or it.name, getattr(it, "note", "") or "缺商品主数据"))
             continue
@@ -230,18 +234,27 @@ def build_from_scan(videos, per_day: int, base_date: str | None = None,
         meta.append((it, ex))
 
     plan = sched.plan(items, day, per_day)
-    from .. import activity
+    from .. import activity, ailabel
     for p, (it, ex) in zip(plan, meta):
         g = it.goods or {}
         p["款号"] = (it.kuanhao or "").upper()
         p["视频"] = it.abs_path
         p["标题"] = (g.get("商品标题") or it.name or "").strip()
         p["待建行"] = not bool(ex.get("rid"))
+        # 上次可能已经建行，但在上传主图/生成文案前退出。
+        old = ex.get("row") or {}
+        unscheduled = bool(old) and not dws.row_value(old, "定时发布")
+        p["待补主图"] = unscheduled and not (old.get("cells") or {}).get(MAIN_FIELD["图片"])
+        p["待补文案"] = unscheduled and not any(
+            dws.row_value(old, field) for field in ("标题", "正文", "话题"))
         dy_ok = bool(g.get("抖音商品ID")) and bool(g.get("小黄车标题"))
         p["抖音可发"] = dy_ok
         p["抖音原因"] = "" if dy_ok else ("缺小黄车标题" if g.get("抖音商品ID") else "缺抖音商品")
         p["抖音原因全"] = p["抖音原因"]
         p["平台"] = "光合 + 抖音" if dy_ok else "光合"
+        labels = ailabel.current(ex.get("row") or {})
+        p["_ai_t"] = ailabel.checked(labels.get("tmall"))
+        p["_ai_d"] = dy_ok and ailabel.checked(labels.get("douyin"))
         try:
             p["关键词"] = activity.current(ex["row"]) if ex.get("row") else ""
         except Exception:  # noqa: BLE001 — 读不到就留空，别挡住排期
@@ -253,6 +266,87 @@ def build_from_scan(videos, per_day: int, base_date: str | None = None,
             "from_scan": True}
 
 
+def build_days(groups, per_day: int, base_date: str, existing=None) -> dict:
+    """同一次读表快照，按文件夹分别挑行；不让前一天跨夜的时间与后一天重合。"""
+    if not 1 <= len(groups) <= 31 or not 1 <= per_day <= sched.MAX_PER_DAY:
+        raise BatchError(f"请选择 1–31 天，每天 1–{sched.MAX_PER_DAY} 条")
+    first = sched.review_date(base_date)
+    index = _existing_index() if existing is None else existing
+    stride = (per_day * sched.SLOT_STEP_MIN + 1439) // 1440
+    plan, days = [], []
+    seen = set()
+    for number, (folder, items) in enumerate(groups, 1):
+        day = first + timedelta(days=(number - 1) * stride)
+        try:
+            part = build_from_scan(items, per_day, day.isoformat(), index)
+        except BatchError as exc:
+            raise BatchError(f"第 {number} 天 · {folder}：{exc}") from exc
+        label = f"第 {number} 天 · {day:%m-%d}"
+        days.append({"label": label, "date": day.isoformat(), "folder": str(folder)})
+        for row in part["plan"]:
+            if row["recordId"] in seen:
+                raise BatchError(f"第 {number} 天重复使用同一条视频：{row['视频']}")
+            seen.add(row["recordId"])
+            row["day"] = number
+            plan.append(row)
+    return {"base_date": first.isoformat(), "per_day": per_day, "days": days, "plan": plan}
+
+
+def write_reviewed_plan(plan, keyword_pairs, ai_pairs):
+    """一次提交各行确认的列，再向服务端独立读取，按 recordId 核对而非按返回顺序。"""
+    from .. import activity, ailabel, dws_client as api
+
+    time_field = MAIN_FIELD["定时发布"]
+    keywords, labels = dict(keyword_pairs), dict(ai_pairs)
+    kw_field = activity.field_id() if keywords else None
+    ids = [row["recordId"] for row in plan]
+    if len(set(ids)) != len(ids) or any(not rid or rid.startswith("pending:") for rid in ids):
+        raise BatchError("排期里有重复或未建行的记录，请重新生成预览")
+    if (keywords.keys() | labels.keys()) - set(ids):
+        raise BatchError("批量设置与排期记录不一致，请重新生成预览")
+    stored = {}
+    if labels and ailabel.FIELD:
+        stored = {r["recordId"]: ailabel.current(r) for r in
+                  api.read_records(list(labels), list(ailabel.FIELD.values()))}
+    payload, expected = [], {}
+    for row in plan:
+        rid = row["recordId"]
+        cells = {time_field: row["ms"]}
+        want = {time_field: row["text"]}
+        if rid in keywords:
+            cells[kw_field] = want[kw_field] = keywords[rid]
+        if rid in labels:
+            cells.update(ailabel.diff_cells(stored.get(rid, {}), labels[rid]))
+            for platform, field in ailabel.FIELD.items():
+                want[field] = ailabel.NEED if labels[rid].get(platform) else ailabel.NO
+        payload.append({"recordId": rid, "cells": cells})
+        expected[rid] = want
+    api.update_main_rows(payload)
+    fields = list(dict.fromkeys(k for cells in expected.values() for k in cells))
+
+    def _check(records):
+        remaining = dict(expected)
+        for record in records:
+            rid = record.get("recordId")
+            want = remaining.pop(rid, None)
+            if want is None:
+                continue
+            cells = record.get("cells") or {}
+            for field, value in want.items():
+                actual = (dws._cmp_key(cells.get(field)) if field == time_field
+                          else api.cell_to_text(cells.get(field)).strip())
+                if actual != value:
+                    return False, f"读回不一致：{rid} 字段 {field}，期望 {value!r}，实际 {actual!r}"
+        if remaining:
+            return False, f"写回后有 {len(remaining)} 行未能核对，首个行号：{next(iter(remaining))}"
+        return True, None
+
+    ok, detail = api.poll_records(ids, fields, _check)
+    if not ok:
+        raise BatchError(detail)
+    return {"written": len(payload), "verified": True}
+
+
 def apply(plan: list[dict], *, commit: bool = False) -> dict:
     """把排期写进「定时发布」列；commit=False 时只返回计划（演练）。"""
     fid = MAIN_FIELD["定时发布"]
@@ -262,16 +356,20 @@ def apply(plan: list[dict], *, commit: bool = False) -> dict:
 
     from .. import dws_client as dws_api
 
-    dws_api.write_rows(payload, MAIN_TABLE_ID, allow_write=True)
+    dws_api.update_main_rows(payload)
 
-    # 独立读回核对（不拿退出码当成功）
+    # 独立读回核对（不拿退出码当成功；遇到同步延迟短退避重读）
     want = {p["recordId"]: p["text"] for p in plan}
-    got = {}
-    # 只读回本批刚写入的行（不翻全表，也不把历史已发布的行读进来）
-    for r in dws_api.read_records(list(want), [fid]):
-        got[r.get("recordId", "")] = dws._cmp_key((r.get("cells") or {}).get(fid))
-    bad = {rid: {"期望": want[rid], "实际": got.get(rid, "(读不到)")}
-           for rid in want if got.get(rid) != want[rid]}
-    if bad:
+
+    def _check(records):
+        got = {}
+        for r in records:
+            got[r.get("recordId", "")] = dws._cmp_key((r.get("cells") or {}).get(fid))
+        bad = {rid: {"期望": want[rid], "实际": got.get(rid, "(读不到)")}
+               for rid in want if got.get(rid) != want[rid]}
+        return (not bad), bad
+
+    ok, bad = dws_api.poll_records(list(want), [fid], _check, table_id=MAIN_TABLE_ID)
+    if not ok:
         raise BatchError(f"写回后读回不一致：{bad}")
     return {"dry": False, "written": len(payload), "verified": True}

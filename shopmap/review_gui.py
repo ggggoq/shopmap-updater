@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import threading
 import tkinter as tk
+from tkinter import ttk
 
 from . import batchlog
 from . import content_review
@@ -21,7 +22,10 @@ class ReviewStep:
         self.app = app
         self._rows: list[dict] = []
         self._widgets: list[dict] = []
-        self._refs: list[tk.PhotoImage] = []
+        self._day_rows = []
+        self._covers = {}
+        self._view_job = None
+        self._drafts = {}
         self._loading = False
         self._loaded_once = False
         self.saving = False
@@ -44,6 +48,9 @@ class ReviewStep:
         self.rows_chip = tk.Label(bar, text="0 行 · 只显示有文案的行", bg="#FCFCFE",
                                   fg=T.T4, font=T.f(11.5))
         self.rows_chip.pack(side="left", padx=(10, 0))
+        self.day_box = ttk.Combobox(bar, state="readonly", width=19)
+        self.day_box.pack(side="left", padx=8)
+        self.day_box.bind("<<ComboboxSelected>>", lambda _: self._display_day())
         tk.Label(bar, text="标题建议 ≤30 字 · 正文（含话题）≤1000 字 · 点图片看高清大图",
                  bg="#FCFCFE", fg=T.T4, font=T.f(11.5)).pack(side="right", padx=(0, 14))
         tk.Frame(self.card.body, bg=T.LINE2, height=1).pack(fill="x")
@@ -53,6 +60,7 @@ class ReviewStep:
         self.head.pack(fill="x", padx=(14, 23), pady=(4, 0))
         self.rows = T.VScroll(self.card.body, bg=T.CARD)
         self.rows.pack(fill="both", expand=True, padx=14, pady=(6, 14))
+        self.rows.canvas.configure(yscrollcommand=self._queue_view)
         self._empty("正在读取主表…")
 
         # 兼容：日志（界面不显示）
@@ -84,6 +92,8 @@ class ReviewStep:
 
     # ---------- 空态 ----------
     def _empty(self, text: str) -> None:
+        self._day_rows = []
+        self.rows.inner.configure(height=1)
         for w in self.rows.inner.winfo_children():
             w.destroy()
         tk.Label(self.rows.inner, text=text, bg=T.CARD, fg=T.T4, font=T.f(12.5)
@@ -99,7 +109,7 @@ class ReviewStep:
             return
         self._loading = True
         for w in self._widgets:
-            w["frame"].destroy()
+            self._remove_editor(w)
         self._widgets.clear()
         self._empty("正在读取主表标题/正文…")
         self.count_chip.set("读取中…", "plain")
@@ -118,10 +128,15 @@ class ReviewStep:
         self._loading = False
         if err is not None:
             self.app.status_done("读表失败")
-            self._empty(f"读表失败：{err}")
+            self._empty(f"读表失败：{err}\n{diag.report_hint('读取待审文案', err)}")
             self.count_chip.set("读表失败", "bad")
             return
         self._rows, self._skipped = self._filter(rows or [])
+        self._day_map = batchlog.day_labels()
+        days = list(dict.fromkeys(self._day_map.values())) or ["本批全部"]
+        self.day_box.configure(values=days)
+        self.day_box.current(0)
+        self._drafts.clear()
         self._loaded_once = True
         for w in self.rows.inner.winfo_children():
             w.destroy()
@@ -135,18 +150,66 @@ class ReviewStep:
             self.rows_chip.configure(text="0 行 · 只显示有文案的行")
             self.app.status_done("没有待检查的行")
             return
-        for it in self._rows:
-            self._add_row(it)
+        self._display_day()
         note = "只显示刚写入的行" if self._batch_mode else "只显示未发布的行"
         extra = f"（已发布 {self._skipped} 行不显示）" if self._skipped else ""
         self.rows_chip.configure(text=f"{len(self._rows)} 行 · {note}{extra}")
         self.rows.reset()
         self.count_chip.set("未改动", "plain")
         self.app.status_done(f"读到 {len(self._rows)} 行")
+
+    def _display_day(self):
+        for w in self._widgets:
+            self._drafts[w["item"]["recordId"]] = (
+                w["title_var"].get(), w["body"].get("1.0","end-1c"), w["topic"].get())
+            self._remove_editor(w)
+        for w in self.rows.inner.winfo_children():
+            w.destroy()
+        self._widgets.clear()
+        day = self.day_box.get()
+        self._day_rows = [it for it in self._rows if self._day_map.get(it["recordId"], "本批全部") == day]
+        self.rows.inner.configure(height=max(1, len(self._day_rows) * 196))
+        self.rows.reset()
+        self._render_view()
+        self.count_chip.set("有改动，未保存" if self._changed() else "未改动", "plain")
         self._prefetch()
 
+    def _queue_view(self, *_):
+        if self._view_job is None:
+            self._view_job = self.rows.after_idle(self._scroll_view)
+
+    def _scroll_view(self):
+        self._view_job = None
+        self._render_view()
+
+    def _render_view(self):
+        cv = self.rows.canvas
+        first = max(0, int(cv.canvasy(0))//196 - 1)
+        stop = min(len(self._day_rows), int(cv.canvasy(cv.winfo_height()))//196 + 2)
+        kept = []
+        for w in self._widgets:
+            if first <= w["index"] < stop:
+                kept.append(w)
+            else:
+                self._drafts[w["item"]["recordId"]] = (
+                    w["title_var"].get(), w["body"].get("1.0","end-1c"), w["topic"].get())
+                self._remove_editor(w)
+        self._widgets = kept
+        drawn = {w["index"] for w in kept}
+        for idx in range(first, stop):
+            if idx not in drawn:
+                self._add_row(self._day_rows[idx], idx)
+        self._widgets.sort(key=lambda r:r["index"])
+
+    @staticmethod
+    def _remove_editor(editor):
+        # StringVar 的 Tcl 回调属于解释器，而非 Entry；滚出视口时也需解绑。
+        for var, trace in editor["traces"]:
+            var.trace_remove("write", trace)
+        editor["frame"].destroy()
+
     def _prefetch(self) -> None:
-        kuanhaos = [r.get("款号", "") for r in self._rows if r.get("款号")]
+        kuanhaos = [r["款号"] for r in self._day_rows if r.get("款号") and r["款号"] not in self._covers]
         if not kuanhaos:
             return
 
@@ -160,28 +223,27 @@ class ReviewStep:
         threading.Thread(target=work, daemon=True).start()
 
     def _apply_images(self, mapping: dict) -> None:
+        self._covers.update({k:v for k,v in mapping.items() if v})
         for rec in self._widgets:
-            kh = (rec["item"].get("款号") or "").strip().upper()
-            path = mapping.get(kh)
-            cell = rec.get("img")
-            if not path or cell is None:
-                continue
-            try:
-                img = tk.PhotoImage(file=str(path))
-                self._refs.append(img)
-                cell.delete("all")
-                cell.create_image(0, 0, image=img, anchor="nw")
-                cell.create_rectangle(4, 6, 40, 22, fill="#11131C", outline="")
-                cell.create_text(8, 14, text="1/1", fill="#FFFFFF", font=T.f(10), anchor="w")
-                cell.create_rectangle(56, 143, 118, 159, fill="#11131C", outline="")
-                cell.create_text(87, 151, text="🔍 高清大图", fill="#FFFFFF", font=T.f(10))
-            except Exception:
-                continue
+            self._show_cover(rec)
+
+    def _show_cover(self, rec):
+        path = self._covers.get((rec["item"].get("款号") or "").strip().upper())
+        if not path or rec.get("photo"):
+            return
+        try:
+            img = tk.PhotoImage(file=str(path))
+        except tk.TclError:
+            return
+        rec["photo"] = img
+        cell = rec["img"]
+        cell.delete("ph")
+        cell.tag_lower(cell.create_image(0, 0, image=img, anchor="nw"))
 
     # ---------- 行 ----------
-    def _add_row(self, it: dict) -> None:
+    def _add_row(self, it: dict, index: int) -> None:
         frame = tk.Frame(self.rows.inner, bg=T.CARD)
-        frame.pack(fill="x")
+        frame.place(x=0, y=index*196, relwidth=1, height=196)
         # 左：图片
         img = tk.Canvas(frame, width=124, height=165, bg="#F2F3F8", highlightthickness=0,
                         bd=0, cursor="hand2")
@@ -209,7 +271,8 @@ class ReviewStep:
         # 右：标题 + 正文 + 计数 + 话题
         right = tk.Frame(frame, bg=T.CARD)
         right.pack(side="left", fill="both", expand=True, padx=(14, 16), pady=12)
-        title_var = tk.StringVar(value=it.get("标题", ""))
+        t, b, tags = self._drafts.get(it["recordId"], (it.get("标题",""), it.get("正文",""), it.get("话题","")))
+        title_var = tk.StringVar(value=t)
         ent = tk.Entry(right, textvariable=title_var, relief="flat", bg=T.CARD,
                        fg=T.TEXT, font=T.f(12.5), highlightthickness=1,
                        highlightbackground=T.LINE, highlightcolor=T.PRIMARY_LINE,
@@ -219,50 +282,61 @@ class ReviewStep:
                        font=T.f(12.5), highlightthickness=1, highlightbackground=T.LINE,
                        highlightcolor=T.PRIMARY_LINE, insertbackground=T.TEXT,
                        padx=9, pady=7)
-        body.insert("1.0", it.get("正文", ""))
+        body.insert("1.0", b)
         body.pack(fill="x", pady=(6, 0))
 
         meta = tk.Frame(right, bg=T.CARD)
         meta.pack(fill="x", pady=(6, 0))
         cnt = tk.Label(meta, text="", bg=T.CARD, fg=T.T4, font=T.f(11.8))
         cnt.pack(side="left")
-        tag = tk.Label(meta, text=f"话题：{it.get('话题', '')}" if it.get("话题") else "话题：—",
-                       bg=T.LINE2, fg="#2E3240", font=T.f(13), padx=9, pady=2)
-        tag.pack(side="left", padx=(12, 0))
+        topic = tk.StringVar(value=tags)
+        tk.Label(meta, text="话题：", bg=T.CARD).pack(side="left", padx=(12,0))
+        ttk.Entry(meta, textvariable=topic).pack(side="left", fill="x", expand=True)
 
-        rec = {"frame": frame, "item": it, "title_var": title_var, "body": body,
-               "cnt": cnt, "img": img}
+        rec = {"index": index, "frame": frame, "item": it, "title_var": title_var, "body": body,
+               "cnt": cnt, "img": img, "topic": topic}
         self._widgets.append(rec)
-        img.bind("<Button-1>", lambda e, r=rec: self._lightbox(self._widgets.index(r)))
+        img.bind("<Button-1>", lambda e: self._lightbox(index))
+        self._show_cover(rec)
 
-        def refresh(_e=None, r=rec):
+        def refresh(_e=None, r=rec, *, edited=True):
             t = r["title_var"].get()
             b = r["body"].get("1.0", "end-1c")
             over = len(t) > content_review.TMALL_TITLE_MAX or len(b) > content_review.TMALL_DESC_MAX
             r["cnt"].configure(text=f"标题 {len(t)} 字 · 正文 {len(b)} 字"
                                     + ("  （超过 30 字）" if len(t) > 30 else ""),
                                fg=T.RED if over else T.T4)
-            self.count_chip.set("有改动，未保存", "warn")
-            self.btn_save.set_text("保存修改 →")
-            self.btn_save.set_command(self.save)
+            if edited:
+                self.count_chip.set("有改动，未保存", "warn")
+                self.btn_save.set_text("保存修改 →")
+                self.btn_save.set_command(self.save)
 
-        title_var.trace_add("write", lambda *_: refresh())
-        body.bind("<KeyRelease>", refresh)
-        refresh()
-        # 首屏不要把状态改成「有改动」
-        self.count_chip.set("未改动", "plain")
-        tk.Frame(self.rows.inner, bg=T.LINE2, height=1).pack(fill="x")
+        rec["traces"] = [(var, var.trace_add("write", lambda *_: refresh())) for var in (title_var, topic)]
+        body.edit_modified(False)
+        def body_changed(_event):
+            if body.edit_modified():
+                body.edit_modified(False)
+                refresh()
+        body.bind("<<Modified>>", body_changed)
+        refresh(edited=False)
+        tk.Frame(frame, bg=T.LINE2, height=1).place(x=0, rely=1, y=-1, relwidth=1)
 
     # ---------- 保存 ----------
     def _changed(self) -> list[dict]:
         out = []
+        drafts = dict(self._drafts)
         for r in self._widgets:
-            it = r["item"]
-            t = r["title_var"].get().strip()
-            b = r["body"].get("1.0", "end-1c").strip()
-            if t != (it.get("标题") or "") or b != (it.get("正文") or ""):
-                out.append({"recordId": it["recordId"], "标题": t, "正文": b,
-                            "_kw": it.get("款号")})
+            drafts[r["item"]["recordId"]] = (r["title_var"].get(), r["body"].get("1.0","end-1c"), r["topic"].get())
+        for it in self._rows:
+            values = drafts.get(it["recordId"])
+            if values is None:
+                continue
+            t, b, tags = (s.strip() for s in values)
+            if (t,b,tags) != (it.get("标题",""),it.get("正文",""),it.get("话题","")):
+                change = {"recordId": it["recordId"], "标题": t, "正文": b, "_kw": it.get("款号")}
+                if tags != it.get("话题",""):
+                    change["话题"] = tags
+                out.append(change)
         return out
 
     def save(self) -> None:
@@ -304,22 +378,28 @@ class ReviewStep:
             ui.error(self, "写回失败", diag.body(err, "写回失败"))
             return
         by_rid = {i["recordId"]: i for i in items}
-        for r in self._widgets:
-            it = r["item"]
+        for it in self._rows:
             new = by_rid.get(it["recordId"])
             if new:
                 it["标题"], it["正文"] = new["标题"], new["正文"]
-        self.count_chip.set("已保存", "green")
-        self.btn_save.set_text("下一步 →")
-        self.btn_save.set_command(lambda: self.app.after_step(5, 6))
+                if "话题" in new:
+                    it["话题"] = new["话题"]
+        if self._changed():
+            self.count_chip.set("仍有新改动，未保存", "warn")
+            self.btn_save.set_text("保存修改 →")
+            self.btn_save.set_command(self.save)
+        else:
+            self.count_chip.set("已保存", "green")
+            self.btn_save.set_text("下一步 →")
+            self.btn_save.set_command(lambda: self.app.after_step(5, 6))
         self.app.status_done(f"已写入 {res.get('written', 0)} 行")
 
     # ---------- 高清大图 ----------
     def _lightbox(self, i: int) -> None:
-        if not self._widgets:
+        if not self._day_rows:
             return
-        i = max(0, min(i, len(self._widgets) - 1))
-        it = self._widgets[i]["item"]
+        i = max(0, min(i, len(self._day_rows) - 1))
+        it = self._day_rows[i]
         LightBox(self.app, self, i, it)
 
 
@@ -373,7 +453,7 @@ class LightBox(tk.Toplevel):
         foot.pack_propagate(False)
         inner = tk.Frame(foot, bg="#14161C")
         inner.pack(fill="x", padx=16, pady=10)
-        tk.Label(inner, text=f"第 {idx + 1} / {len(step._widgets)} 个商品 · 可左右切换",
+        tk.Label(inner, text=f"第 {idx + 1} / {len(step._day_rows)} 个商品 · 可左右切换",
                  bg="#14161C", fg="#8A90A2", font=T.f(11.5)).pack(side="left")
         T.Btn(inner, "关闭", self.close, bg="#14161C").pack(side="right")
         T.Btn(inner, "下一张 ›", lambda: self._go(1), bg="#14161C"
@@ -387,7 +467,7 @@ class LightBox(tk.Toplevel):
 
     def _go(self, d: int) -> None:
         self.close()
-        n = len(self.step._widgets)
+        n = len(self.step._day_rows)
         self.step._lightbox((self.idx + d) % n)
 
     def close(self) -> None:

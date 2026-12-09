@@ -66,21 +66,32 @@ def save(items: list[dict]) -> dict:
 
     fid_t = MAIN_FIELD["标题"]
     fid_b = MAIN_FIELD["正文"]
-    payload = [{"recordId": it["recordId"],
-                "cells": {fid_t: it["标题"], fid_b: it["正文"]}}
-               for it in items if it.get("recordId")]
+    fid_tags = MAIN_FIELD["话题"]
+    payload = []
+    for it in items:
+        if it.get("recordId"):
+            cells = {fid_t: it["标题"], fid_b: it["正文"]}
+            if "话题" in it:
+                cells[fid_tags] = it["话题"]
+            payload.append({"recordId": it["recordId"], "cells": cells})
     if not payload:
         return {"ok": True, "written": 0}
-    dws_api.write_rows(payload, MAIN_TABLE_ID, allow_write=True)
+    dws_api.update_main_rows(payload)
 
-    want = {it["recordId"]: (it["标题"].strip(), it["正文"].strip()) for it in items}
-    got = {}
-    # 只读回刚写的行
-    for r in dws_api.read_records(list(want), [fid_t, fid_b]):
-        got[r.get("recordId", "")] = ((dws.row_value(r, "标题") or "").strip(),
-                                      (dws.row_value(r, "正文") or "").strip())
-    bad = {rid: {"期望": want[rid], "实际": got.get(rid, "(读不到)")}
-           for rid in want if got.get(rid) != want[rid]}
-    if bad:
+    want = {r["recordId"]: {fid: str(val).strip() for fid, val in r["cells"].items()} for r in payload}
+
+    def _check(records):
+        got = {}
+        for r in records:
+            rid = r.get("recordId", "")
+            if rid in want:
+                got[rid] = {fid: dws_api.cell_to_text((r.get("cells") or {}).get(fid)).strip()
+                            for fid in want[rid]}
+        bad = {rid: {"期望": want[rid], "实际": got.get(rid, "(读不到)")}
+               for rid in want if got.get(rid) != want[rid]}
+        return (not bad), bad
+
+    ok, bad = dws_api.poll_records(list(want), [fid_t, fid_b, fid_tags], _check, table_id=MAIN_TABLE_ID)
+    if not ok:
         raise RuntimeError(f"写回后读回不一致：{bad}")
     return {"ok": True, "written": len(payload), "verified": True}

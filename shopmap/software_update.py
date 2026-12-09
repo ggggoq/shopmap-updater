@@ -9,16 +9,19 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
+from http.client import IncompleteRead
 from base64 import b64encode
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from . import __version__ as CURRENT_VERSION
+from .settings import UPDATE_MIRROR
 
 
 _REPO = "ggggoq/shopmap-updater"
@@ -53,6 +56,32 @@ def _newer(version: str) -> bool:
                 tuple(map(int, CURRENT_VERSION.split("."))))
 
 
+def _mirror_base() -> str:
+    if not UPDATE_MIRROR or _office_share() is not None:
+        return ""
+    base = str(UPDATE_MIRROR).rstrip("/")
+    parts = urlsplit(base)
+    if (parts.scheme != "https" or not re.fullmatch(r"[a-zA-Z0-9.-]+(?::[0-9]+)?", parts.netloc)
+            or not re.fullmatch(r"(?:/[A-Za-z0-9._~-]+)*", parts.path)
+            or any(seg in (".", "..") for seg in parts.path.split("/"))
+            or parts.query or parts.fragment or not base.startswith("https://")):
+        raise ValueError("国内更新地址须为管理员指定的 HTTPS 目录，不能含账号、查询参数或相对路径。")
+    return base
+
+
+def _office_share() -> Path | None:
+    """Windows 文件共享走员工当前的访问权限，不接受清单提供的共享路径。"""
+    raw = str(UPDATE_MIRROR)
+    if not raw.startswith("\\\\"):
+        return None
+    parts = raw[2:].rstrip("\\").split("\\")
+    if (len(parts) < 2 or not re.fullmatch(r"[\w.-]+", parts[0]) or parts[0] in (".", "..")
+            or any(not part or part.endswith((".", " ")) or re.search(r'[/:*?"<>|\x00-\x1f]', part)
+                   for part in parts[1:]) or parts[1].endswith("$")):
+        raise ValueError(r"办公室更新地址须为普通共享文件夹，例如 \\文件服务器\软件更新。")
+    return Path(raw)
+
+
 def _validate(release: Release) -> None:
     if not _newer(release.version):
         raise ValueError("只能更新到更高的三段稳定版本。")
@@ -69,35 +98,81 @@ def _validate(release: Release) -> None:
 class _Redirects(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         target = urlsplit(newurl)
-        if (req.full_url == _LATEST or target.scheme != "https"
+        if (req.full_url == _LATEST or (_mirror_base() and req.full_url.startswith(_mirror_base() + "/"))
+                or target.scheme != "https"
                 or target.netloc.lower() not in _CDNS
                 or "\\" in newurl or target.fragment):
             raise ValueError("拒绝非官方更新重定向。")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def _open(url: str):
+def _open(url: str, offset: int = 0):
     headers = {"User-Agent": f"shopmap-updater/{CURRENT_VERSION}",
                "Accept-Encoding": "identity"}
     if url == _LATEST:
         headers.update({"Accept": "application/vnd.github+json",
                         "X-GitHub-Api-Version": "2022-11-28"})
-    return build_opener(_Redirects()).open(Request(url, headers=headers), timeout=30)
+    elif offset:
+        headers["Range"] = f"bytes={offset}-"
+    return build_opener(_Redirects()).open(Request(url, headers=headers), timeout=30 if url == _LATEST else 60)
+
+
+class _TransferUnavailable(ValueError):
+    pass
+
+
+def _retry_transfer(operation, stage):
+    for attempt in range(3):
+        try:
+            return operation()
+        except HTTPError as exc:
+            if exc.code not in (408, 500, 502, 503, 504):
+                raise
+            exc.close()
+            cause = exc
+        except (URLError, TimeoutError, ConnectionError, IncompleteRead) as exc:
+            cause = exc.reason if isinstance(exc, URLError) else exc
+            if not isinstance(cause, (TimeoutError, ConnectionError, IncompleteRead)):
+                raise
+        if attempt == 2:
+            raise _TransferUnavailable(f"{stage}时连接超时或中断，已尝试 3 次。原版本仍可使用；"
+                             "请稍后重试，或用浏览器下载完整安装包。") from cause
+        time.sleep(attempt + 1)
 
 
 def check_update() -> Release | None:
     """无更新返回 None；网络故障或新版附件不完整则抛出异常。"""
-    try:
-        response = _open(_LATEST)
-    except HTTPError as exc:
-        if exc.code != 404:
-            raise
-        exc.close()
-        return None
-    with response:
-        raw = response.read(_BLOCK + 1)
+    def read_metadata(url, stage):
+        def read():
+            with _open(url) as response:
+                return response.read(_BLOCK + 1)
+        return _retry_transfer(read, stage)
+
+    share = _office_share()
+    mirror = _mirror_base()
+    raw = None
+    if share is not None:
+        try:
+            with (share / "latest.json").open("rb") as f:
+                raw = f.read(_BLOCK + 1)
+        except OSError as exc:
+            raise ValueError(f"读不到办公室更新清单，请确认已连办公网络且可访问：{share}") from exc
+    elif mirror:
+        try:
+            raw = read_metadata(mirror + "/latest.json", "获取国内更新信息")
+        except (URLError, _TransferUnavailable) as exc:
+            if isinstance(exc, HTTPError):
+                exc.close()
+    if raw is None:
+        try:
+            raw = read_metadata(_LATEST, "获取 GitHub 版本信息")
+        except HTTPError as exc:
+            if exc.code != 404:
+                raise
+            exc.close()
+            return None
     if len(raw) > _BLOCK:
-        raise ValueError("GitHub 版本信息过大。")
+        raise ValueError("更新清单过大。")
     data = json.loads(raw)
     if data.get("draft") is not False or data.get("prerelease") is not False:
         return None
@@ -135,19 +210,63 @@ def download_update(release: Release, progress: Callable[[int], None]) -> Path:
     try:
         progress(0)
         digest = hashlib.sha256()
-        count = last = 0
-        with _open(release.url) as response, path.open("xb") as output:
-            while chunk := response.read(_BLOCK):
-                count += len(chunk)
-                if count > release.size:
-                    raise ValueError("下载内容超出 GitHub 标记的大小。")
-                output.write(chunk)
-                digest.update(chunk)
-                percent = min(99, count * 100 // release.size)
-                if percent != last:
-                    progress(percent)
-                    last = percent
-        if count != release.size or digest.hexdigest() != release.sha256:
+        last = 0
+        with path.open("xb") as output:
+            url = release.url
+            share = _office_share()
+            def receive():
+                nonlocal digest, last
+                offset = output.tell()
+                if share is not None:
+                    # _validate 已锁定为受支持的数字版本和两个固定文件名。
+                    tag = release.url.rsplit("/", 2)[1]
+                    try:
+                        source = (share / tag / release.name).open("rb")
+                    except OSError as exc:
+                        raise ValueError(f"无法读取办公室更新包：{share / tag / release.name}") from exc
+                else:
+                    source = _open(url, offset) if 0 < offset < release.size else _open(url)
+                with source as response:
+                    if share is not None:
+                        response.seek(offset)
+                    elif getattr(response, "status", 200) == 206:
+                        expected = f"bytes {offset}-{release.size - 1}/{release.size}"
+                        if response.headers.get("Content-Range") != expected:
+                            raise ValueError("更新服务器返回的续传范围不正确，请重新下载。")
+                    elif offset:
+                        # CDN 忽略 Range 时返回整个文件，不得拼在旧内容后。
+                        output.seek(0)
+                        output.truncate()
+                        digest = hashlib.sha256()
+                        last = 0
+                        progress(0)
+                    while chunk := response.read(_BLOCK):
+                        if output.tell() + len(chunk) > release.size:
+                            raise ValueError("下载内容超出 GitHub 标记的大小。")
+                        output.write(chunk)
+                        digest.update(chunk)
+                        percent = min(99, output.tell() * 100 // release.size)
+                        if percent != last:
+                            progress(percent)
+                            last = percent
+                    if output.tell() < release.size:
+                        raise IncompleteRead(b"", release.size - output.tell())
+
+            mirror = _mirror_base()
+            if share is not None:
+                _retry_transfer(receive, "从办公室共享文件夹复制更新包")
+            elif mirror:
+                # 从已验证的 GitHub URL 提取 tag/name，不接受清单指定的第三方跳转。
+                url = mirror + release.url[len(_DOWNLOAD):]
+                try:
+                    _retry_transfer(receive, "从国内地址下载更新包")
+                except (URLError, _TransferUnavailable) as exc:
+                    if isinstance(exc, HTTPError):
+                        exc.close()
+                    url = release.url
+            if share is None and url == release.url:
+                _retry_transfer(receive, "下载更新包")
+        if digest.hexdigest() != release.sha256:
             raise ValueError("下载不完整或 SHA-256 不符。")
         progress(100)
         return path

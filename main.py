@@ -6,8 +6,17 @@
 用顶层脚本 `from shopmap.launcher import main` 导入，shopmap 就以包的身份加载，相对导入正常。
 """
 import sys
+import threading
 
 from shopmap.launcher import main
 
 if __name__ == "__main__":
+    from shopmap import diag
+
+    def report_thread_error(args):
+        if not isinstance(args.exc_value, SystemExit):
+            diag.report_hint("后台线程未处理异常", args.exc_value)
+        threading.__excepthook__(args)
+
+    threading.excepthook = report_thread_error
     sys.exit(main())

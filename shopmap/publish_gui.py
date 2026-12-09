@@ -6,7 +6,9 @@ import contextlib
 import io
 import queue
 import threading
+import time
 import tkinter as tk
+from tkinter import ttk
 
 from . import batchlog
 from . import diag
@@ -110,6 +112,13 @@ class PublishPanel:
         self._row_kh: dict[str, str] = {}
         self._ui: dict[str, dict] = {}
         self._wrap = 420
+        self.day_var = tk.StringVar(value="本批全部")
+        self._day_boxes = []
+        self._day_map = {}
+        self._day_rows = []
+        self._view_job = None
+        self._cover_paths = {}
+        self.needs_reload = False
         self.q: "queue.Queue[tuple]" = queue.Queue()
         self.running = False
         self._loading = False
@@ -270,9 +279,14 @@ class PublishPanel:
             box.pack(fill="both", expand=True)
         else:
             box.pack(fill="both", expand=True)
+        days = ttk.Combobox(box, textvariable=self.day_var, state="readonly", width=22)
+        days.pack(anchor="w", padx=14)
+        days.bind("<<ComboboxSelected>>", lambda _: self._display_day())
+        self._day_boxes.append(days)
         head = T.ListHead(box, [(t, w) for t, w in self.COLS], h=32)
         head.pack(fill="x", padx=(14, 23), pady=(1, 0))
         rows = T.VScroll(box, bg=T.CARD)
+        rows.canvas.configure(yscrollcommand=self._queue_view)
         rows.pack(fill="both", expand=True, padx=14, pady=(16, 8))
         tk.Label(rows.inner, text="还没有读取", bg=T.CARD, fg=T.T2, font=T.f(13, "bold")
                  ).pack(pady=(44, 4))
@@ -340,6 +354,15 @@ class PublishPanel:
             ui.error(self, "读表失败", diag.body(err, "读表失败"))
             return
         self.rows = usable
+        self.needs_reload = False
+        self._day_map = batchlog.day_labels()
+        choices = list(dict.fromkeys(self._day_map.values())) or ["本批全部"]
+        if self._day_map and any(r["recordId"] not in self._day_map for r in usable):
+            choices.append("历史批次")
+        for box in self._day_boxes:
+            box.configure(values=choices)
+        if self.day_var.get() not in choices:
+            self.day_var.set(choices[0])
         self.by_rid = {r.get("recordId", ""): r for r in usable}
         self.checked = {}
         self.plat_on = {}
@@ -357,64 +380,95 @@ class PublishPanel:
             self.plat_on[rid] = {k: bool(self.app.plat.get(k, True))
                                  and (per.get(k, {}).get("action") == "run")
                                  and bool(pref.get(k, True)) for k in PLAT_SEL}
-            self.checked[rid] = False
-            self._add_row(r, idx)
+            self.checked[rid] = bool(self._day_map.get(rid) and any(self.plat_on[rid].values()))
         self.q.put(("log", f"主表共 {len(raw)} 行；已发布 {len(published)} 行不读取，"
                            f"列出 {len(usable)} 行"))
         self.q.put(("log", "勾选要发的行（点「发」列方格），再点【发布选中的】"))
         self.app.status_done(f"读到 {len(usable)} 行")
         self.list6._rows.reset()
         self.list7._rows.reset()
+        self._display_day()
+
+    def _display_day(self):
+        for box in (self.list6, self.list7):
+            for w in box._rows.inner.winfo_children():
+                w.destroy()
+        self._ui.clear()
+        self._row_kh.clear()
+        day = self.day_var.get()
+        other = "历史批次" if self._day_map else "本批全部"
+        self._day_rows = [row for row in self.rows if self._day_map.get(row["recordId"], other) == day]
+        self._row_kh = {row["recordId"]:ex.kuanhao_of(row) or "" for row in self._day_rows}
+        view = self._active_rows()
+        view.inner.configure(height=max(1,len(self._day_rows)*_PubRow.H))
+        view.reset()
+        self._draw_view()
         self._update_count()
         self._prefetch_thumbs()
 
     def _active_rows(self) -> tk.Frame:
         return self.list7._rows if self._step == 7 else self.list6._rows
 
+    def _queue_view(self, *_):
+        if self._view_job is None:
+            self._view_job = self.app.after_idle(self._draw_view_idle)
+
+    def _draw_view_idle(self):
+        self._view_job = None
+        self._draw_view()
+
+    def _draw_view(self):
+        view = self._active_rows()
+        cv = view.canvas
+        start = max(0,int(cv.canvasy(0))//_PubRow.H-1)
+        stop = min(len(self._day_rows),int(cv.canvasy(cv.winfo_height()))//_PubRow.H+2)
+        visible = {r["recordId"] for r in self._day_rows[start:stop]}
+        for rid in self._ui.keys()-visible:
+            for widget in self._ui.pop(rid)["rows"]:
+                widget.destroy()
+        for idx in range(start,stop):
+            row = self._day_rows[idx]
+            if row["recordId"] not in self._ui:
+                self._add_row(row,idx)
+
     def _prefetch_thumbs(self) -> None:
-        kuanhaos = sorted({kh for kh in self._row_kh.values() if kh})
+        kuanhaos = sorted({kh for kh in self._row_kh.values() if kh and kh not in self._cover_paths})
         if not kuanhaos:
             return
 
         def work():
             try:
                 m = thumbs.prepare_cover(kuanhaos, 42, 42)
-                self.q.put(("thumbs", {k: (str(v) if v else None) for k, v in m.items()}))
+                self.q.put(("thumbs", {k: str(thumbs.rounded(v,42,42,8) or v)
+                                       for k,v in m.items() if v}))
             except Exception:
                 pass
 
         threading.Thread(target=work, daemon=True).start()
 
     def _apply_thumbs(self, mapping: dict) -> None:
-        for rid, kh in self._row_kh.items():
-            path = mapping.get(kh)
-            ui_ = self._ui.get(rid)
-            if not path or not ui_:
-                continue
-            try:
-                img = self._thumbs.get(kh)
-                if img is None:
-                    rp = thumbs.rounded(path, 42, 42, 8)
-                    img = tk.PhotoImage(file=str(rp or path))
-                    self._thumbs[kh] = img
-                for row in ui_.get("rows", []):
+        self._cover_paths.update(mapping)
+        for rid, ui_ in self._ui.items():
+            img = self._thumbnail(self._row_kh[rid])
+            for row in ui_["rows"]:
+                if img is not row._thumb:
                     row._thumb = img
                     row.redraw()
-            except Exception:
-                continue
+
+    def _thumbnail(self, kh):
+        if kh not in self._thumbs and kh in self._cover_paths:
+            try:
+                self._thumbs[kh] = tk.PhotoImage(file=self._cover_paths[kh])
+            except tk.TclError:
+                self._cover_paths.pop(kh, None)
+        return self._thumbs.get(kh)
 
     def _add_row(self, r: dict, idx: int) -> str:
         rid = r.get("recordId", "")
-        kh = ex.kuanhao_of(r) or ""
-        self._row_kh[rid] = kh
-        rows = []
-        for box in (self.list6, self.list7):
-            row = _PubRow(box._rows.inner, self, rid, r, idx)
-            row.pack(fill="x")
-            rows.append(row)
-        self._ui[rid] = {"rows": rows}
-        for row in rows:
-            row.redraw()
+        row = _PubRow(self._active_rows().inner, self, rid, r, idx)
+        row._thumb = self._thumbnail(self._row_kh[rid])
+        row.place(x=0,y=idx*_PubRow.H,relwidth=1,height=_PubRow.H)
+        self._ui[rid] = {"rows": [row]}
         return rid
 
     # ---------- 勾选 / 平台 ----------
@@ -436,7 +490,8 @@ class PublishPanel:
         for r in self.rows:
             rid = r.get("recordId", "")
             self.checked[rid] = bool(v)
-            self._refresh_row(rid)
+            self._refresh_row(rid, recount=False)
+        self._update_count()
 
     def _bulk_plat(self, key: str) -> None:
         """顶部平台胶囊：整列开/关。打开时清掉行级关闭（能发的行全部亮起）。"""
@@ -517,7 +572,7 @@ class PublishPanel:
                 ready += 1
         total = len(self.rows)
         for tc, sc, rc in getattr(self, "_chip_sets", []):
-            tc.set(f"共 {total} 行 · 显示前 {total}", "plain")
+            tc.set(f"共 {total} 行 · 当前显示 {len(self._day_rows)}", "plain")
             sc.set(f"已选 {len(sel)} 行", "plain")
             rc.set(f"能发 {ready} 行", "plain")
         if self._step == 6:
@@ -539,8 +594,13 @@ class PublishPanel:
 
     # ---------- 步骤切换 ----------
     def on_show(self, n: int) -> None:
+        changed = self._step != n
         self._step = n
         self._update_count()
+        if self.needs_reload:
+            self._load_rows()
+        elif changed and self.rows:
+            self._display_day()
 
     def _to_publish(self) -> None:
         ready = [r for r in self.rows
@@ -563,7 +623,7 @@ class PublishPanel:
 
     # ---------- 执行 ----------
     def _start(self) -> None:
-        if self.running:
+        if self.running or self.needs_reload:
             return
         if not ui.is_headless() and not env_check.is_confirmed():
             ui.warn(self, "先在第 1 步确认环境",
@@ -680,7 +740,7 @@ class PublishPanel:
                                           ignore_status=True)
             except Exception as exc:  # noqa: BLE001
                 self.q.put(("result", (kh, "全部", "失败",
-                                       f"{type(exc).__name__}: {exc}", "")))
+                                       f"{type(exc).__name__}: {exc}", diag.report_hint("执行单行发布", exc))))
                 continue
             for key, res in outs.items():
                 if key == "tmall" and res.get("pause_account"):
@@ -696,25 +756,40 @@ class PublishPanel:
                 ok = bool(res.get("ok"))
                 note = res.get("error") or ("演练完成（未提交）" if res.get("dry_run")
                                             else f"作品id={res.get('work_id') or '-'}")
+                detail_log = res.get("log") or ""
+                if not ok and not detail_log:
+                    detail_log = diag.report_hint(f"{PLAT_LABEL[key]}发布失败", RuntimeError(note))
                 self.q.put(("result", (kh, PLAT_LABEL[key], res.get("display_status") or ("成功" if ok else "失败"),
-                                       note, res.get("log") or "")))
+                                       note, detail_log)))
 
     # ---------- 事件 ----------
     def _poll(self) -> None:
+        logs = []
+        deadline = time.perf_counter() + .012
+        last_status = None
+        def flush():
+            nonlocal last_status
+            if logs:
+                self.log.insert("end", "\n".join(logs) + "\n")
+                logs.clear()
+            if last_status is not None:
+                if isinstance(last_status, tuple):
+                    self.app.status(*last_status)
+                else:
+                    self.status_var.set(str(last_status))
+                last_status = None
         try:
-            while True:
+            while time.perf_counter() < deadline:
                 item = self.q.get_nowait()
                 kind, payload = item[0], item[1]
                 if kind == "log":
-                    self.log.insert("end", str(payload) + "\n")
-                elif kind == "status":
-                    # 两种用法：字符串 / (文本, 百分比)
-                    if isinstance(payload, tuple):
-                        text, pct = payload
-                        self.app.status(str(text), pct)
-                    else:
-                        self.status_var.set(str(payload))
-                elif kind == "result":
+                    logs.append(str(payload))
+                    continue
+                if kind == "status":
+                    last_status = payload
+                    continue
+                flush()
+                if kind == "result":
                     kh, plat, ok, note, shot = payload  # type: ignore[misc]
                     self.res_table.add((kh, plat, ok, note + ("  |  " + shot if shot else "")))
                     self.rtree.add((kh, plat, ok, note + ("  |  " + shot if shot else "")))
@@ -752,7 +827,8 @@ class PublishPanel:
         except queue.Empty:
             pass
         try:
-            self.app.after(120, self._poll)
+            flush()
+            self.app.after(1 if not self.q.empty() else 50, self._poll)
         except Exception:
             pass
 
@@ -888,10 +964,14 @@ def _clip(text: str, font, maxw: int) -> str:
         return ""
     if T.text_w(text, font) <= maxw:
         return text
-    out = text
-    while out and T.text_w(out + "…", font) > maxw:
-        out = out[:-1]
-    return out + "…"
+    low, high = 0, len(text)
+    while low < high:
+        mid = (low + high + 1) // 2
+        if T.text_w(text[:mid] + "…", font) <= maxw:
+            low = mid
+        else:
+            high = mid - 1
+    return text[:low] + "…"
 
 
 class _ResTable(tk.Frame):
@@ -901,38 +981,20 @@ class _ResTable(tk.Frame):
         super().__init__(master, bg=T.CARD)
         self.panel = panel
         self.pack(fill="both", expand=True)
-        head = tk.Frame(self, bg=T.HEAD_BG, height=30)
-        head.pack(fill="x", padx=8)
-        head.pack_propagate(False)
-        for txt, w in (("款号", 96), ("平台", 56), ("结果", 60), ("说明 / 日志·截图路径", 0)):
-            lbl = tk.Label(head, text=txt, bg=T.HEAD_BG, fg=T.HEAD_FG, font=T.f(11.5, "bold"),
-                           anchor="w", width=0)
-            lbl.pack(side="left", padx=(10, 0))
-            if w:
-                lbl.configure(width=max(4, int(w / 9)))
-        self.rows = T.VScroll(self, bg=T.CARD)
-        self.rows.pack(fill="both", expand=True, padx=8, pady=(0, 4))
-        self._empty = tk.Label(self.rows.inner, text="执行后，每一行的结果会列在这里",
-                               bg=T.CARD, fg=T.T4, font=T.f(12))
-        self._empty.pack(pady=30)
+        columns = ("款号", "平台", "结果", "说明 / 日志·截图路径")
+        self.rows = ttk.Treeview(self, columns=columns, show="headings", height=4)
+        scroll = ttk.Scrollbar(self, orient="vertical", command=self.rows.yview)
+        self.rows.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        self.rows.pack(fill="both", expand=True)
+        for col, width in zip(columns, (96, 56, 68, 220)):
+            self.rows.heading(col, text=col, anchor="w")
+            self.rows.column(col, width=width, stretch=col == columns[-1])
+        self.rows.tag_configure("成功", foreground=T.GREEN)
+        self.rows.tag_configure("失败", foreground=T.RED)
 
     def clear(self) -> None:
-        for w in self.rows.inner.winfo_children():
-            w.destroy()
+        self.rows.delete(*self.rows.get_children())
 
     def add(self, values: tuple) -> None:
-        kh, plat, ok, note = values[0], values[1], values[2], values[3]
-        row = tk.Frame(self.rows.inner, bg=T.CARD)
-        row.pack(fill="x")
-        inner = tk.Frame(row, bg=T.CARD)
-        inner.pack(fill="x", padx=10, pady=8)
-        tk.Label(inner, text=kh, bg=T.CARD, fg=T.T2, font=T.f(12), width=11,
-                 anchor="w").pack(side="left")
-        tk.Label(inner, text=plat, bg=T.CARD, fg=T.T2, font=T.f(12), width=6,
-                 anchor="w").pack(side="left")
-        okbg = T.GREEN_SOFT if ok == "成功" else (T.RED_SOFT if ok == "失败" else T.WARN_SOFT)
-        okfg = "#12795A" if ok == "成功" else (T.RED if ok == "失败" else T.WARN)
-        tk.Label(inner, text=ok, bg=okbg, fg=okfg, font=T.f(10.5), padx=8).pack(side="left")
-        tk.Label(inner, text=str(note)[:80], bg=T.CARD, fg=T.T3, font=T.f(11.5),
-                 anchor="w").pack(side="left", padx=(10, 0), fill="x", expand=True)
-        tk.Frame(row, bg=T.LINE2, height=1).pack(fill="x")
+        self.rows.insert("", "end", values=values, tags=(values[2],))

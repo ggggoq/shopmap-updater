@@ -6,6 +6,7 @@ import json
 import os
 import queue
 import threading
+from datetime import timedelta
 import tkinter as tk
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -111,6 +112,11 @@ class ImportStep:
 
         st = _load_state()
         self.folder_var = tk.StringVar(value=st.get("folder") or DEFAULT_FOLDER)
+        self.day_count = tk.IntVar(value=1)
+        self.day = 0
+        self.day_paths = [self.folder_var.get()]
+        self.scans = {}
+        self.scan_folder = None
         self.img_var = tk.BooleanVar(value=True)
         self.ai_var = tk.BooleanVar(value=True)
 
@@ -126,8 +132,24 @@ class ImportStep:
 
         sec = tk.Frame(body, bg=T.CARD)
         sec.pack(fill="x", padx=16, pady=(7, 10))
-        tk.Label(sec, text="素材文件夹", bg=T.CARD, fg=T.T4, font=T.f(11.5),
-                 anchor="w").pack(fill="x", pady=(0, 6))
+        days = tk.Frame(sec, bg=T.CARD)
+        days.pack(fill="x", pady=(0, 6))
+        tk.Label(days, text="要发布多少天的任务", bg=T.CARD, font=T.f(12, "bold")).pack(side="left")
+        count = ttk.Combobox(days, state="readonly", width=4, textvariable=self.day_count,
+                             values=list(range(1, 32)))
+        count.pack(side="left", padx=8)
+        count.bind("<<ComboboxSelected>>", lambda _: self._resize_days())
+        tk.Label(days, text="天　·　每天选一个独立文件夹，点日期切换勾选素材", bg=T.CARD,
+                 fg=T.T3, font=T.f(11.5)).pack(side="left")
+        self.day_list = ttk.Treeview(sec, columns=("day", "folder", "count"),
+                                     show="headings", height=1, selectmode="browse")
+        for key, label, width in (("day", "任务日", 82), ("folder", "素材文件夹", 400),
+                                  ("count", "扫描 / 已选", 110)):
+            self.day_list.heading(key, text=label)
+            self.day_list.column(key, width=width, stretch=key == "folder")
+        self.day_list.pack(fill="x", pady=(0, 5))
+        self.day_list.bind("<<TreeviewSelect>>", self._select_day)
+        self.day_list.bind("<Double-1>", lambda _: self._pick())
         path = tk.Frame(sec, bg=T.CARD)
         path.pack(fill="x")
         self.entry = tk.Entry(path, textvariable=self.folder_var, relief="flat",
@@ -170,6 +192,8 @@ class ImportStep:
 
         # --gui-run 要读 .log；第 3 步界面不放日志框（Demo 没有），但保留控件
         self.log = T.LogBox(self.card.body, h=40)
+        self.folder_var.trace_add("write", self._path_changed)
+        self._resize_days()
         self._refresh_hint()
         self._poll()
 
@@ -180,6 +204,70 @@ class ImportStep:
             self.hint.set("还没有扫描", "plain")
         else:
             self.hint.set(f"{len(self.items)} 个视频 · 已勾选 {n}", "plain")
+        if self.day_list.exists(str(self.day)):
+            text = f"{len(self.items)} / {n}" if self.scan_folder else "待扫描"
+            self.day_list.item(str(self.day), values=(f"第 {self.day+1} 天",
+                               self.folder_var.get() or "请选择文件夹", text))
+
+    def _path_changed(self, *_):
+        path = self.folder_var.get().strip()
+        self.day_paths[self.day] = path
+        if self.scan_folder and Path(path) != Path(self.scan_folder):
+            self.items, self.checked, self.scan_folder = [], {}, None
+            self.tree.clear()
+            self.scans.pop(self.day, None)
+            self._render_rows()
+        self._refresh_hint()
+
+    def _resize_days(self):
+        n = self.day_count.get()
+        if self._scanning:
+            self.day_count.set(len(self.day_list.get_children()))
+            return
+        while len(self.day_paths) < n:
+            self.day_paths.append("")
+        if self.day >= n:
+            self._switch_day(n - 1)
+        for iid in self.day_list.get_children()[n:]:
+            self.day_list.delete(iid)
+        for i in range(n):
+            if not self.day_list.exists(str(i)):
+                self.day_list.insert("", "end", iid=str(i), values=(
+                    f"第 {i+1} 天", self.day_paths[i] or "请选择文件夹", "待扫描"))
+        self.day_list.configure(height=min(n, 5))
+        self.day_list.selection_set(str(self.day))
+        self._refresh_hint()
+
+    def _select_day(self, _event):
+        ids = self.day_list.selection()
+        if not ids or int(ids[0]) == self.day:
+            return
+        if self._scanning:
+            self.day_list.selection_set(str(self.day))
+            return
+        self._switch_day(int(ids[0]))
+
+    def _switch_day(self, index):
+        if self.scan_folder:
+            self.scans[self.day] = (self.items, self.checked, self.tree)
+        self.day = index
+        self.scan_folder = None
+        self.folder_var.set(self.day_paths[index])
+        self.items, self.checked, self.tree = self.scans.get(index, ([], {}, TreeShim()))
+        self.scan_folder = self.day_paths[index] if index in self.scans else None
+        self._render_rows()
+
+    def sources(self):
+        """None 表示尚未扫描；空集合表示用户明确全不选。"""
+        result = []
+        for i, folder in enumerate(self.day_paths[:self.day_count.get()]):
+            scan = self.scans.get(i)
+            if i == self.day:
+                scan = (self.items, self.checked, self.tree) if self.scan_folder else None
+            chosen = None if scan is None else frozenset(
+                it.abs_path for it in scan[0] if scan[1].get(it._iid))
+            result.append((folder, chosen))
+        return tuple(result)
 
     def _clear_rows(self) -> None:
         for w in self.rows.inner.winfo_children():
@@ -202,15 +290,15 @@ class ImportStep:
         self._refresh_hint()
 
     def _next(self) -> None:
-        if not self.items:
-            self.app.toast("先点【扫描文件夹】")
+        if self.running:
             return
-        n = sum(1 for v in self.checked.values() if v)
-        if not n:
-            self.app.toast("一个视频都没勾选")
-            return
+        seen = set()
+        for i, (folder, selected) in enumerate(self.sources(), 1):
+            if not folder or Path(folder) in seen or selected == frozenset():
+                self.app.toast(f"第 {i} 天：请选择独立文件夹，并至少保留一条素材")
+                return
+            seen.add(Path(folder))
         self.app.after_step(3, 4)
-        self.app.toast(f"已勾选 {n} 个视频，下一步定日期和条数")
 
     def on_show(self) -> None:
         self._refresh_hint()
@@ -220,7 +308,8 @@ class ImportStep:
         p = filedialog.askdirectory(title="选择素材文件夹", initialdir=self.folder_var.get())
         if p:
             self.folder_var.set(p)
-            _save_state({"folder": p})
+            if self.day == 0:
+                _save_state({**_load_state(), "folder": p})
 
     def _toggle(self, iid: str) -> None:
         self.checked[iid] = not self.checked.get(iid, False)
@@ -244,6 +333,7 @@ class ImportStep:
         if self._scanning:
             return
         self._scanning = True
+        self._scanning_path = folder
         self.running = True          # --gui-run 的 pump 靠这个判断扫描结束
         self.btn_scan.set_text("扫描中…")
         self.btn_scan.state(["disabled"])
@@ -273,6 +363,10 @@ class ImportStep:
             self.app.status_done("扫描失败")
             ui.error(self, "扫描失败", diag.body(err, "扫描失败"))
             return
+        if Path(self.folder_var.get()) != Path(self._scanning_path):
+            self.app.status_done("文件夹已更换，请重新扫描")
+            return
+        self.scan_folder = self._scanning_path
         self.items = items
         self.checked = {}
         self.tree.clear()
@@ -341,11 +435,21 @@ class ImportStep:
             self.q.put(("log", f"❌ {type(exc).__name__}: {exc}"))
             self.q.put(("error", exc))
 
-    def _media(self, need: dict, ids: list, with_image: bool, with_ai: bool) -> None:
-        """补抖店主图 + 跑表格 AI 生成（第 4 步写入时也走这里）。"""
+    def _media(self, need: dict, ids: list, with_image: bool, with_ai: bool) -> dict:
+        """补抖店主图 + 提交表格 AI 任务（第 4 步写入时也走这里），返回结果汇总供界面显式提示。"""
+        summary = {
+            "pic_total": len(need) if with_image else 0,
+            "pic_ok": 0,
+            "pic_failed": 0,
+            "pic_no_source": 0,
+            "ai_batches": 0,
+            "ai_submitted": 0,
+            "ai_failed": 0,
+        }
         if with_image and need:
             shim_ok, shim_msg = mi.shim_status()
             if not shim_ok:
+                summary["pic_failed"] = len(need)
                 self.q.put(("log", f"⚠ 跳过主图上传：{shim_msg}"))
             else:
                 self.q.put(("progress", (4, "正在准备抖店主图…")))
@@ -353,10 +457,12 @@ class ImportStep:
                     log=lambda m: self.q.put(("log", "  " + str(m))),
                     progress=lambda p, msg: self.q.put(("progress", (min(p, 4), msg))))
                 if not pics:
+                    summary["pic_no_source"] = len(need)
                     self.q.put(("log", "⚠ 没有拿到抖店目录（主图一个都没有）。"
                                        "请先点【刷新抖店目录】。"))
                 else:
                     ok = 0
+                    failed = 0
                     no_pic = 0
                     # 只并行下载不同款号；钉钉附件仍在当前线程按原行序逐条替换。
                     with ThreadPoolExecutor(max_workers=4) as pool:
@@ -371,20 +477,39 @@ class ImportStep:
                             elif mi.attach_pic(rid, p):
                                 ok += 1
                             else:
-                                self.q.put(("log", f"  ! 上传失败 recordId={rid} 款号={kh}"))
+                                failed += 1
+                                self.q.put(("log", f"  ! 主图上传未确认 recordId={rid} 款号={kh}"))
                             self.q.put(("progress", (5 + int(85 * i / len(need)),
                                                     f"上传主图 {i}/{len(need)}")))
-                    self.q.put(("log", f"主图已上传 {ok}/{len(need)} 行"
+                    summary["pic_ok"] = ok
+                    summary["pic_failed"] = failed
+                    summary["pic_no_source"] = no_pic
+                    self.q.put(("log", f"主图已确认上传 {ok}/{len(need)} 行"
+                                       + (f"（{failed} 行未确认，请核对钉钉主表）" if failed else "")
                                        + (f"（{no_pic} 行款号在抖店目录里没主图）" if no_pic else "")))
         if with_ai and ids:
             shim_ok, shim_msg = mi.shim_status()
             if not shim_ok:
-                self.q.put(("log", f"⚠ 跳过 AI 生成：{shim_msg}"))
+                summary["ai_batches"] = (len(ids) + 9) // 10
+                summary["ai_failed"] = summary["ai_batches"]
+                self.q.put(("log", f"⚠ 跳过 AI 任务提交：{shim_msg}"))
             else:
-                self.q.put(("progress", (90, f"正在请求钉钉生成 {len(ids)} 行 AI 文案…")))
-                self.q.put(("log", f"跑 AI 生成（{len(ids)} 行）…"))
-                self.q.put(("log", "  " + ("OK" if mi.run_ai(ids)
-                                          else "失败，可在表里手动点「生成」")))
+                self.q.put(("progress", (90, f"正在提交 {len(ids)} 行 AI 文案任务…")))
+                self.q.put(("log", f"提交 AI 文案任务（{len(ids)} 行，每批 10 行；受理后钉钉后台异步生成）…"))
+                for start in range(0, len(ids), 10):
+                    end = min(start + 10, len(ids))
+                    summary["ai_batches"] += 1
+                    self.q.put(("progress", (90 + int(8 * start / max(1, len(ids))),
+                                             f"提交 AI 文案任务 {start + 1}–{end}/{len(ids)}…")))
+                    ok = mi.run_ai(ids[start:end])
+                    if ok:
+                        summary["ai_submitted"] += 1
+                    else:
+                        summary["ai_failed"] += 1
+                    self.q.put(("log", f"  第 {start + 1}–{end} 行："
+                                + ("已受理（后台异步生成中，请下一步检查实际文案）"
+                                   if ok else "未确认受理，请先核对钉钉主表再决定是否手动点「生成」")))
+        return summary
 
     # ---------- 写入表格（预览窗 → 建行 + 主图 + AI + 定时 + 平台 + 关键词） ----------
     def _write_plan(self, plan: list[dict], prefs: dict, kw_pairs: list,
@@ -397,14 +522,18 @@ class ImportStep:
         no_plat = [rid for rid, f in prefs.items() if not any(f.values())]
         with_image = bool(self.img_var.get())
         with_ai = bool(self.ai_var.get())
+        metadata = self.app.sched_step._pv_payload[0]
 
         def worker():
+            stage = "匹配视频路径与记录行号"
             try:
                 prefs_use = prefs
                 kw_use = kw_pairs
                 ai_use = list(ai_pairs or [])
                 pend = [p for p in plan
                         if str(p.get("recordId", "")).startswith("pending:")]
+                need_image = {p["recordId"]: p.get("款号", "") for p in plan if p.get("待补主图")}
+                need_ai = [p["recordId"] for p in plan if p.get("待补文案")]
                 if pend:
                     self.q.put(("log", f"先建行：{len(pend)} 个新视频写进主表…"))
                     self.q.put(("progress", (2, "正在匹配并写入钉钉主表…")))
@@ -425,7 +554,7 @@ class ImportStep:
                         real = rid_of.get(rid[len("pending:"):], "")
                         if not real:
                             raise pb.BatchError(
-                                f"建行后没回读到 recordId：款号 {p.get('款号') or '-'}")
+                                f"未核对到视频的行号：{rid[len('pending:'):]}")
                         remap[rid] = real
                         p["recordId"] = real
                     prefs_use = {remap.get(k, k): v for k, v in prefs.items()}
@@ -433,40 +562,46 @@ class ImportStep:
                     ai_use = [(remap.get(r, r), v) for r, v in ai_use]
                     no_plat[:] = [remap.get(r, r) for r in no_plat]
                     need = {p["recordId"]: p.get("款号", "") for p in pend}
-                    self._media(need, list(need), with_image, with_ai)
+                    need_image.update(need)
+                    need_ai.extend(need)
+                media_summary = {}
+                if need_image or need_ai:
+                    stage = "上传主图及提交 AI 任务"
+                    media_summary = self._media(need_image, need_ai, with_image, with_ai)
 
+                stage = "写入排期、关键词和 AI 标注并读回核对"
                 self.q.put(("progress", (90, "正在写入定时发布并读回核对…")))
-                res = pb.apply(plan, commit=True)
-                self.q.put(("log", f"✅ 定时发布已写入 {res.get('written', 0)} 行（逐行读回核对通过）"))
+                res = pb.write_reviewed_plan(plan, kw_use, ai_use)
+                self.q.put(("log", f"✅ {res['written']} 行的定时、活动关键词和 AI 标注已逐行读回核对"))
+                media_warns = self._media_warnings(media_summary)
+                if media_warns:
+                    self.q.put(("log", f"⚠ 排期已写入，但媒体步骤未全部确认：{'、'.join(media_warns)}，请先核对钉钉主表"))
+                stage = "保存本机批次及平台选择"
                 if prefs_use:
                     platpref.save(prefs_use)
                     self.q.put(("log", f"✅ 平台勾选已记住 {len(prefs_use)} 行"))
-                if kw_use:
-                    self.q.put(("progress", (94, "正在写入活动关键词并读回核对…")))
-                    kw = activity.apply(kw_use, commit=True)
-                    self.q.put(("log", f"✅ 活动关键词已写入 {kw.get('written', 0)} 行"
-                                       "（逐行读回核对通过）"))
-                if ai_use:
-                    self.q.put(("progress", (97, "正在核对 AI 标注…")))
-                    # AI 标注写两列（光合AI标注 / 抖音AI标注）；空值也会落一次实值，
-                    # 否则执行器读空值走它自己的保守默认，和界面上显示的「不标注」不一致。
-                    try:
-                        r2 = ailabel.apply(ai_use, commit=True)
-                        self.q.put(("log", f"✅ AI 标注已写入 {r2.get('written', 0)} 行"
-                                           f"（和表里一样的行跳过 {r2.get('skipped', 0)} 行）"))
-                    except Exception as exc:  # noqa: BLE001
-                        self.q.put(("log", f"⚠ AI 标注没写进去：{type(exc).__name__}: {exc}"))
-                        self.q.put(("log", "  不影响定时发布；可以到钉钉表里补「光合AI标注 / 抖音AI标注」"))
                 if no_plat:
                     self.q.put(("log", f"⚠ {len(no_plat)} 行一个平台都没勾，③ 发布时不会发它们"))
-                self.q.put(("written", (plan, prefs_use, res.get("written", 0))))
+                batchlog.save(list(prefs_use), meta={
+                    "count": len(plan), "base_date": metadata["base_date"], "days": metadata["days"],
+                    "day_by_id": {row["recordId"]: row["day"] for row in plan}})
+                self.q.put(("written", (plan, prefs_use, res.get("written", 0), media_summary)))
             except Exception as exc:  # noqa: BLE001
+                exc.batch_diagnostic = f"排期阶段：{stage}；计划 {len(plan)} 条；任务 {len(metadata.get('days') or [])} 天"
                 self.q.put(("log", "❌ 写入失败"))
+                self.q.put(("log", diag.report_hint("写入表格", exc)))
                 for line in diag.log_lines(exc):
                     self.q.put(("log", line))
                 self.q.put(("schedule_error", ("写入失败", exc)))
 
         threading.Thread(target=worker, daemon=True).start()
+
+    @staticmethod
+    def _media_warnings(summary):
+        return [f"{label} {summary[key]} {unit}" for key, label, unit in (
+            ("pic_failed", "主图未确认", "行"), ("pic_no_source", "缺主图来源", "行"),
+            ("ai_failed", "AI 未确认受理", "批"),
+        ) if summary.get(key)]
 
     def _goto_publish(self) -> None:
         self.app._switch("publish")
@@ -482,43 +617,65 @@ class ImportStep:
         self.app.status_done(text)
 
     def _poll(self) -> None:
+        # 连续进度消息只绘制最新值，日志与完成/错误事件仍原序处理。
+        pending = None
+        def progress():
+            if pending is not None:
+                pct, msg = pending
+                self.app.status(str(msg), pct)
+                if self.app.sched_step.writing:
+                    self.app.sched_step.summary.configure(text=str(msg))
         try:
-            for _ in range(32):
+            for _ in range(256):
                 item = self.q.get_nowait()
                 kind, payload = item[0], item[1]
+                if kind == "scan_prog":
+                    i, n, kh = payload
+                    pending = (int(i * 100 / max(1, n)), f"查对照表 {i}/{n} 款号（{kh}）…")
+                    continue
+                if kind == "progress":
+                    pending = payload
+                    continue
+                progress()
+                pending = None
                 if kind == "log":
                     self.log.insert("end", str(payload) + "\n")
-                elif kind == "progress":
-                    pct, msg = payload  # type: ignore[misc]
-                    self.app.status(str(msg), pct)
-                    if self.app.sched_step.writing:
-                        self.app.sched_step.summary.configure(text=str(msg))
                 elif kind == "done":
                     self.running = False
                     self.btn_next.state(["!disabled"])
-                elif kind == "scan_prog":
-                    i, n, kh = payload  # type: ignore[misc]
-                    self.app.status(f"查对照表 {i}/{n} 款号（{kh}）…",
-                                    int(i * 100 / max(1, n)))
                 elif kind == "scanned":
                     self._apply_scan(payload)
                 elif kind == "preview":
                     self.app.sched_step._set_busy("")
-                    self.app.status_done("排期已生成")
-                    self.app.sched_step._open_preview(payload)
+                    if self.app.sched_step.inputs_changed():
+                        self.app.status_done("素材或排期已更改，请重新生成")
+                    else:
+                        self.app.status_done("排期已生成")
+                        self.app.sched_step._open_preview(payload)
                 elif kind == "written":
-                    plan, prefs_use, n = payload
+                    if len(payload) >= 4:
+                        plan, prefs_use, n, media_summary = payload[:4]
+                    else:
+                        plan, prefs_use, n = payload
+                        media_summary = {}
                     self.app.sched_step._plan[:] = plan
                     self.app.sched_step._set_busy("")
                     self.app.sched_step._after_write(prefs_use)
-                    self.app.toast(f"排期已写入（{n} 条）")
-                    self.app.status_done("排期已写入钉钉表格")
+                    warns = self._media_warnings(media_summary)
+                    if warns:
+                        tip = f"排期已写入（{n} 条），但 {'、'.join(warns)}，请先核对主表"
+                        self.app.toast(tip)
+                        self.app.status_done(tip)
+                    else:
+                        self.app.toast(f"排期已写入（{n} 条）")
+                        self.app.status_done("排期已写入钉钉表格")
                 elif kind == "schedule_error":
                     title, exc = payload
                     step = self.app.sched_step
                     step._set_busy("")
                     step.summary.configure(text=f"{title}：{str(exc)[:100]}")
                     self.app.status_done(f"{title}，详情见素材导入日志")
+                    ui.error(self, title, diag.body(exc, title))
                 elif kind == "error":
                     self.running = False
                     self.btn_next.state(["!disabled"])
@@ -527,7 +684,8 @@ class ImportStep:
         except queue.Empty:
             pass
         try:
-            self.app.after(120, self._poll)
+            progress()
+            self.app.after(1 if not self.q.empty() else 50, self._poll)
         except Exception:
             pass
 
@@ -631,13 +789,14 @@ class SchedStep:
         self._plan: list[dict] = []
         self._plan_written = False
         self._pv_payload = None
+        self._inputs = None
         self._busy = False
         self.writing = False
 
         self.card = T.Card(app.stage, pad=0, shadow=False)
         head, act = T.panel_head(
             self.card.body, "第 4 步", "定日期和条数",
-            "光合按「排序」依次分配时间点；抖音不吃定时，点发布就发")
+            "每天使用自己的素材文件夹，07:00 起每半小时一条；抖店定时须在未来 2 小时至 14 天内")
         self.btn_write = T.Btn(act, "写入钉钉表格 →", self._primary, kind="primary")
         self.btn_write.pack(side="left")
 
@@ -700,6 +859,14 @@ class SchedStep:
 
         wrap = tk.Frame(body, bg=T.CARD)
         wrap.pack(fill="both", expand=True, padx=16, pady=(8, 14))
+        self.day_overview = ttk.Treeview(wrap, show="headings", columns=("date","folder","count","time"),
+                                         height=3, selectmode="browse")
+        for key, label, width in (("date","任务日 / 日期",165),("folder","素材文件夹",240),
+                                  ("count","勾选 / 计划",110),("time","时段",280)):
+            self.day_overview.heading(key, text=label)
+            self.day_overview.column(key, width=width, stretch=key=="folder")
+        self.day_overview.pack(fill="x")
+        self.day_overview.bind("<<TreeviewSelect>>", lambda _: self._render_plan())
         top = tk.Frame(wrap, bg=T.CARD)
         top.pack(fill="x", pady=(6, 6))
         tk.Label(top, text="本次排期", bg=T.CARD, fg=T.T4, font=T.f(11.5)).pack(side="left")
@@ -724,35 +891,82 @@ class SchedStep:
             cur = 1
         self.n_var.set(str(max(1, min(ps.DAY_LIMIT, cur + delta))))
 
+    def on_show(self):
+        if self._pv_payload and self.inputs_changed() and not self._busy:
+            self._pv_payload, self._plan_written, self._plan = None, False, []
+            self._set_busy("")
+            self._render_plan()
+        if not hasattr(self, "_overview_traces"):
+            self._overview_traces = [v.trace_add("write", lambda *_: self.on_show())
+                                     for v in (self.date_var, self.n_var)]
+        try:
+            n = int(self.n_var.get())
+            base = ps.review_date(self.date_var.get())
+            if not 1 <= n <= ps.MAX_PER_DAY:
+                return
+        except (ValueError, ps.ScheduleError):
+            return
+        sources = self.import_step.sources()
+        for iid in self.day_overview.get_children()[len(sources):]:
+            self.day_overview.delete(iid)
+        for i, (folder, chosen) in enumerate(sources):
+            day = base + timedelta(days=i*((n*ps.SLOT_STEP_MIN+1439)//1440))
+            values = (f"第 {i+1} 天 · {day}", folder, f"{len(chosen) if chosen is not None else '待扫描'} / {n}",
+                      ps.range_text(n))
+            if self.day_overview.exists(str(i+1)):
+                self.day_overview.item(str(i+1), values=values)
+            else:
+                self.day_overview.insert("", "end", iid=str(i+1), values=values)
+        if not self.day_overview.selection():
+            self.day_overview.selection_set("1")
+
     def _pick_date(self) -> None:
         from .datepicker import DatePicker
         DatePicker(self.app, self.date_var, min_date=ps.review_date(),
                    anchor=self.date_btn)
 
     def _schedule(self) -> None:
-        if self._busy:
+        if self._busy or self.import_step.running or self.app.tab_publish.running or self.app.review_step.saving:
+            self.app.toast("请等当前任务完成后再生成排期")
             return
-        folder = self.import_step.folder_var.get().strip()
+        sources = self.import_step.sources()
         try:
             per_day = int(str(self.n_var.get()).strip())
         except ValueError:
             ui.warn(self.import_step, "条数不对", "每日条数要填数字")
             return
         base = self.date_var.get().strip()
+        if not 1 <= per_day <= ps.MAX_PER_DAY:
+            ui.warn(self.import_step, "条数不对", f"每日条数须在 1–{ps.MAX_PER_DAY} 之间")
+            return
+        self._inputs = (sources, self.n_var.get(), self.date_var.get())
+        self._pv_payload = None
+        self._plan_written = False
+        self._plan = []
+        self._render_plan()
         self._set_busy("扫描中…")
         self.app.status("正在读取素材文件夹…")
 
         def scan():
             try:
-                path = Path(folder)
-                if not path.is_dir():
-                    raise pb.BatchError(f"文件夹不可达：{folder}")
-                items = mi.scan_folder(path)
+                groups, seen = [], set()
+                for i, (folder, selected) in enumerate(sources, 1):
+                    path = Path(folder)
+                    if not folder or not path.is_dir():
+                        raise pb.BatchError(f"第 {i} 天的文件夹不可达：{folder or '未选择'}")
+                    real = path.resolve()
+                    if real in seen:
+                        raise pb.BatchError(f"第 {i} 天重复使用文件夹：{folder}")
+                    seen.add(real)
+                    items = mi.scan_folder(path)
+                    if selected is not None:
+                        items = [it for it in items if it.abs_path in selected]
+                    groups.append((folder, items))
             except Exception as exc:
                 self.import_step.q.put(("log", f"读取文件夹失败：{exc}"))
                 self.import_step.q.put(("schedule_error", ("读取文件夹失败", exc)))
                 return
-            self.app._ui(lambda: self._confirm_scan(folder, per_day, base, items))
+            self.app._ui(lambda: self._confirm_scan(groups, per_day, base))
 
         threading.Thread(target=scan, daemon=True).start()
 
@@ -764,37 +978,40 @@ class SchedStep:
         self.btn_write.state(state)
         self.btn_write.set_text(label or ("下一步：检查内容 →" if self._plan_written else "写入钉钉表格 →"))
 
-    def _confirm_scan(self, folder, per_day, base, items) -> None:
-        chk = pb.check_count(len(items), per_day)
-        if not chk["enough"]:
-            self._set_busy("")
-            self.app.status_done("视频不足")
-            ui.error(self.import_step, "视频不足", chk["message"])
-            return
-        if chk["kind"] == "over" and not ui.confirm(self.import_step, "确认取前几条", chk["message"]):
+    def inputs_changed(self):
+        return self._inputs != (self.import_step.sources(), self.n_var.get(), self.date_var.get())
+
+    def _confirm_scan(self, groups, per_day, base) -> None:
+        extra = []
+        for i, (folder, items) in enumerate(groups, 1):
+            chk = pb.check_count(len(items), per_day)
+            if not chk["enough"]:
+                self._set_busy("")
+                self.app.status_done("视频不足")
+                ui.error(self.import_step, f"第 {i} 天视频不足", f"{folder}\n{chk['message']}")
+                return
+            if chk["kind"] == "over":
+                extra.append(f"第 {i} 天：{len(items)} 条")
+        if extra and not ui.confirm(self.import_step, "确认取前几条",
+                                   "；".join(extra) + f"\n各文件夹只取前 {per_day} 条可排视频，是否继续？"):
             self._set_busy("")
             self.app.status_done("已取消生成排期")
             return
-        _save_state({"folder": folder, "per_day": per_day, "base_date": base})
+        _save_state({"folder": groups[0][0], "per_day": per_day, "base_date": base})
         self.app.status("生成排期：扫文件夹 → 查对应表 → 算时间 → 取预览图…")
-        threading.Thread(target=self._worker, args=(items, per_day, base), daemon=True
+        threading.Thread(target=self._worker, args=(groups, per_day, base), daemon=True
                          ).start()
 
-    def _worker(self, items: list, per_day: int, base: str) -> None:
+    def _worker(self, groups: list, per_day: int, base: str) -> None:
         q = self.import_step.q
         try:
-            q.put(("log", f"扫到 {len(items)} 个视频，正在查「商品对应表」…"))
+            items = [item for _, videos in groups for item in videos]
+            q.put(("log", f"{len(groups)} 天，共 {len(items)} 个视频，正在查「商品对应表」…"))
             goods = mi.resolve_goods(
                 items, progress=lambda i, n, kh: q.put(("scan_prog", (i, n, kh))))
             mi.annotate(items, goods)
-            res = pb.build_from_scan(items, per_day, base)
+            res = pb.build_days(groups, per_day, base)
             # 只读回本批要排的这些行
-            labels = ailabel.load_for([p.get("recordId", "") for p in res["plan"]])
-            for p in res["plan"]:
-                raw = labels.get(p.get("recordId", "")) or {}
-                # 定稿 B：表里空的 = 不标注
-                p["_ai_t"] = ailabel.checked(raw.get("tmall", ""))
-                p["_ai_d"] = ailabel.checked(raw.get("douyin", ""))
             kuanhaos = [p.get("款号", "") for p in res["plan"]]
             imgs = thumbs.prepare_cover(kuanhaos, 96, 128)
             try:
@@ -811,6 +1028,9 @@ class SchedStep:
 
     def _primary(self) -> None:
         if self._busy:
+            return
+        if self.inputs_changed():
+            self._schedule()
             return
         if self._plan_written:
             self.app.after_step(4, 5)
@@ -839,21 +1059,21 @@ class SchedStep:
                      bg=T.CARD, fg=T.T4, font=T.f(11.8)).pack(pady=26)
             self.summary.configure(text="还没生成")
             return
+        selected = int((self.day_overview.selection() or ("1",))[0])
         for i, p in enumerate(self._plan):
-            _PlanRow(self.rows.inner, p, self._plan_written, i).pack(fill="x")
+            if p.get("day",1) == selected:
+                _PlanRow(self.rows.inner, p, self._plan_written, i).pack(fill="x")
         a, b = self._plan[0].get("text", ""), self._plan[-1].get("text", "")
         self.summary.configure(text=f"{len(self._plan)} 条：{a} → {b}（每 30 分钟一条）")
 
     def _after_write(self, prefs: dict) -> None:
-        self._plan_written = True
         self.app.review_step._loaded_once = False
-        # 记住「刚刚写入的是哪一批」：第 5/6/7 步只回读这些行
-        try:
-            batchlog.save(list(prefs.keys()),
-                          meta={"count": len(self._plan),
-                                "base_date": self._pv_payload[0]["base_date"]})
-        except Exception:
-            pass
+        self._plan_written = True
+        publish = self.app.tab_publish
+        publish.needs_reload = True
+        publish.checked.clear()
+        publish.all_rows_var.set(False)
+        publish.chk_all.set(False)
         self.btn_write.set_text("下一步：检查内容 →")
         self.btn_write.set_command(self._primary)
         self._render_plan()
@@ -911,7 +1131,7 @@ class _PlanRow(tk.Canvas):
             txt = "需要标注" if on else "不标注"
             self.create_text(x[4 + i], cy, text=txt, anchor="w",
                              fill="#B45309" if on else T.T4, font=T.f(11.8, "bold" if on else ""))
-        self.create_text(x[6], cy, text=p.get("hm") or p.get("text", ""), anchor="w",
+        self.create_text(x[6], cy, text=p.get("text", ""), anchor="w",
                          fill=T.T2, font=T.f(11.8))
         txt = "已写入" if self.written else "待写入"
         fnt = T.f(10.5)
@@ -932,14 +1152,18 @@ class SchedPreview(T.Modal):
     """
 
     def __init__(self, step: SchedStep, res: dict, imgs: dict, names=None):
-        super().__init__(step.app, 1176, 752, mask=True)
+        width = min(1680, step.app.winfo_screenwidth()-32)
+        height = min(1040, step.app.winfo_screenheight()-84)
+        super().__init__(step.app, width, height, mask=True)
         self.step = step
         self.app = step.app
         self.res, self.imgs = res, imgs
-        self.plan: list[dict] = res["plan"]
+        self.plan = [p.copy() for p in res["plan"]]
+        self.visible = self.plan
+        self.days = res.get("days") or [{"label": "第 1 天", "folder": ""}]
+        self._view_job = None
         self._img_cache: dict[str, object] = {}
         self._rowrefs: list[dict] = []
-        self._pending: list[tuple[int, dict]] = []
         saved = platpref.load()
         if names is None:
             try:
@@ -957,7 +1181,7 @@ class SchedPreview(T.Modal):
             p["_dy_ok"] = dy_ok
             p.setdefault("_kw", (p.get("关键词") or "").strip())
             p.setdefault("_ai_t", False)
-            p.setdefault("_ai_d", False)
+            p["_ai_d"] = bool(p.get("_ai_d")) and dy_ok
 
         self._kw_menu = tk.Menu(self, tearoff=0)
         for name in ["（空）"] + self._kw_names:
@@ -970,6 +1194,12 @@ class SchedPreview(T.Modal):
         self._start_render()
 
     # ---------- 头部 + 工具行 ----------
+    def show(self):
+        super().show()
+        x = max(0, min(self.winfo_x(), self.winfo_screenwidth()-self._mw))
+        y = max(0, min(self.winfo_y(), self.winfo_screenheight()-self._mh-46))
+        self.geometry(f"+{x}+{y}")
+
     def _build_head_bar(self):
         head = tk.Frame(self.body, bg=T.CARD)
         head.pack(fill="x", padx=18, pady=(15, 10))
@@ -983,6 +1213,7 @@ class SchedPreview(T.Modal):
                      pady=3, cursor="hand2")
         x.pack(side="right")
         x.bind("<Button-1>", lambda e: self.close())
+        T.Btn(title, "一键设置所有天数", self._global_settings, kind="primary").pack(side="right", padx=10)
         tk.Label(head, text=f"{n} 条：{a} → {b}（每 30 分钟一条）", bg=T.CARD, fg=T.T4,
                  font=T.f(11.8), anchor="w").pack(fill="x", pady=(4, 0))
         tk.Label(head, text="确认后写入主表「定时发布」；平台勾选决定 ③ 发布时发哪几个平台；"
@@ -991,6 +1222,20 @@ class SchedPreview(T.Modal):
         tk.Frame(self.body, bg=T.LINE2, height=1).pack(fill="x")
         # 标题区可拖动（无系统标题栏）
         self.make_draggable(head, title)
+        nav = tk.Frame(self.body, bg=T.CARD)
+        nav.pack(fill="x", padx=16, pady=4)
+        self.day_buttons = []
+        columns = max(4, self._cw // 150)
+        per_day = self.res.get("per_day", n)
+        for i, caption in enumerate(["全部天数"] + [
+                f"{day['label']}\n{Path(day['folder']).name[:12]} · {per_day} 条"
+                for day in self.days]):
+            b = tk.Button(nav, text=caption, relief="flat", font=T.f(10), bd=0, cursor="hand2",
+                          command=lambda day=i: self._filter_day(day),
+                          bg=T.PRIMARY if i == 0 else T.LINE2, fg="white" if i == 0 else T.T2)
+            b.grid(row=i//columns, column=i%columns, padx=2, pady=1, sticky="ew")
+            nav.columnconfigure(i%columns, weight=1, uniform="day")
+            self.day_buttons.append(b)
 
         sbar = tk.Frame(self.body, bg=T.CARD)
         sbar.pack(fill="x", padx=18, pady=(0, 11))
@@ -1006,6 +1251,8 @@ class SchedPreview(T.Modal):
         T.Btn(sbar, "全部不标注", lambda: self._set_ai(False), size="sm").pack(side="left")
         self.ai_stat = tk.Label(sbar, text="", bg=T.CARD, fg=T.T4, font=T.f(11.5))
         self.ai_stat.pack(side="left", padx=(10, 0))
+        sbar = tk.Frame(self.body, bg=T.CARD)
+        sbar.pack(fill="x", padx=18, pady=(0, 5))
         tk.Label(sbar, text="活动关键词：", bg=T.CARD, fg=T.T3, font=T.f(12)
                  ).pack(side="left", padx=(16, 0))
         self.kw_box = ttk.Combobox(sbar, state="readonly", width=14,
@@ -1028,17 +1275,20 @@ class SchedPreview(T.Modal):
         area.pack(fill="both", expand=True, padx=18, pady=(0, 8))
         head = tk.Frame(area, bg=T.HEAD_BG, height=30)
         head.pack(fill="x")
-        head.pack_propagate(False)
+        head.grid_propagate(False)
         for col, (txt, w) in enumerate(self.HEAD):
             lbl = tk.Label(head, text=txt, bg=T.HEAD_BG,
                            fg="#B45309" if "AI标注" in txt else T.HEAD_FG,
                            font=T.f(11, "bold"), anchor="w")
-            if w:
-                lbl.place(x=8 + sum(h[1] for h in self.HEAD[:col]) + 8 * col, y=8)
-            else:
-                lbl.place(x=8 + sum(h[1] for h in self.HEAD[:col]) + 8 * col, y=8)
-        self.rows = T.VScroll(area, bg=T.CARD)
-        self.rows.pack(fill="both", expand=True)
+            head.columnconfigure(col, minsize=w, weight=int(w == 0))
+            lbl.grid(row=0, column=col, sticky="w", padx=(8,0))
+        self.viewport = tk.Canvas(area, bd=0, highlightthickness=0, bg=T.CARD, yscrollincrement=24)
+        self.scrollbar = ttk.Scrollbar(area, orient="vertical", command=self.viewport.yview)
+        self.scrollbar.pack(side="right", fill="y")
+        self.viewport.pack(side="left", fill="both", expand=True)
+        self.viewport.configure(yscrollcommand=self._queue_view)
+        self.viewport.bind("<Configure>", lambda _: self._queue_view())
+        self.bind("<MouseWheel>", lambda e: self.viewport.yview_scroll(-int(e.delta/120)*3, "units"))
 
     def _build_foot(self):
         tk.Frame(self.body, bg=T.LINE2, height=1).pack(fill="x", side="bottom")
@@ -1052,21 +1302,49 @@ class SchedPreview(T.Modal):
         T.Btn(inner, "取消", self.close).pack(side="right", padx=(0, 8))
 
     # ---------- 渲染（分批，先出窗口再填行） ----------
-    def _start_render(self):
-        for w in self.rows.inner.winfo_children():
-            w.destroy()
-        self._rowrefs = []
-        self._pending = list(enumerate(self.plan))
-        self._flush()
+    def _filter_day(self, day):
+        self.visible = [p for p in self.plan if p.get("day", 1) == day] if day else self.plan
+        for i, b in enumerate(self.day_buttons):
+            b.configure(bg=T.PRIMARY if i == day else T.LINE2, fg="white" if i == day else T.T2)
+        self._start_render()
 
-    def _flush(self):
-        for _ in range(6):
-            if not self._pending:
-                return
-            idx, p = self._pending.pop(0)
-            self._row(p, idx).pack(fill="x")
-        if self._pending:
-            self.after(1, self._flush)
+    def _start_render(self):
+        for ref in self._rowrefs:
+            self.viewport.delete(ref["window"])
+            ref["frame"].destroy()
+        self._rowrefs.clear()
+        # 只创建视口附近的控件，31×96 条也能直接滚到最后一天。
+        self.viewport.configure(scrollregion=(0, 0, 1, len(self.visible)*144))
+        self.viewport.yview_moveto(0)
+        self._queue_view()
+        self._update_stat()
+
+    def _queue_view(self, *fractions):
+        if fractions:
+            self.scrollbar.set(*fractions)
+        if self._view_job is None:
+            self._view_job = self.after_idle(self._draw_view)
+
+    def _draw_view(self):
+        self._view_job = None
+        canvas = self.viewport
+        start = max(0, int(canvas.canvasy(0))//144 - 1)
+        end = min(len(self.visible), int(canvas.canvasy(canvas.winfo_height()))//144 + 3)
+        keep = []
+        for ref in self._rowrefs:
+            if start <= ref["index"] < end:
+                canvas.itemconfigure(ref["window"], width=canvas.winfo_width())
+                keep.append(ref)
+            else:
+                canvas.delete(ref["window"])
+                ref["frame"].destroy()
+        self._rowrefs = keep
+        drawn = {ref["index"] for ref in keep}
+        for i in range(start, end):
+            if i not in drawn:
+                row = self._row(self.visible[i], i)
+                self._rowrefs[-1]["window"] = canvas.create_window(
+                    0, i*144, window=row, anchor="nw", width=canvas.winfo_width(), height=144)
 
     def _img(self, kh: str):
         kh = (kh or "").strip()
@@ -1084,7 +1362,7 @@ class SchedPreview(T.Modal):
 
     def _row(self, p: dict, idx: int) -> tk.Frame:
         bg = T.CARD if idx % 2 == 0 else "#FAFAFC"
-        row = tk.Frame(self.rows.inner, bg=bg, height=144)
+        row = tk.Frame(self.viewport, bg=bg, height=144)
         row.pack_propagate(False)
         for col, w in ((0, 46), (1, 112), (3, 132), (4, 100), (5, 100),
                        (6, 170), (7, 140)):
@@ -1117,6 +1395,8 @@ class SchedPreview(T.Modal):
                  anchor="w").pack(fill="x")
         tk.Label(info, text=p.get("标题") or "", bg=bg, fg=T.T3, font=T.f(11.5),
                  anchor="w", justify="left", wraplength=330).pack(fill="x", pady=(2, 0))
+        tk.Label(info, text=f"第 {p.get('day', 1)} 天 · {Path(p.get('视频', '')).name}",
+                 bg=bg, fg=T.T4, font=T.f(10), anchor="w", wraplength=270).pack(fill="x")
 
         plats = tk.Frame(row, bg=bg)
         plats.grid(row=0, column=3, sticky="nw", pady=10)
@@ -1148,10 +1428,9 @@ class SchedPreview(T.Modal):
                  anchor="w").grid(row=0, column=7, sticky="nw", pady=12, padx=(0, 8))
 
         tk.Frame(row, bg=T.LINE2, height=1).grid(row=1, column=0, columnspan=8, sticky="ew")
-        self._rowrefs.append({"p": p, "tm": cv_t, "dy": cv_d, "kw": cb,
+        self._rowrefs.append({"p": p, "index": idx, "frame": row, "tm": cv_t, "dy": cv_d, "kw": cb,
                               "lbl_t": "光合", "lbl_d": lbl_dy, "dy_ok": bool(p["_dy_ok"]),
                               "ai_t": cv_at, "ai_d": cv_ad})
-        self._update_stat()
         return row
 
     # ---------- 平台小方块 ----------
@@ -1245,7 +1524,7 @@ class SchedPreview(T.Modal):
                 return
 
     def _set_ai(self, val: bool):
-        for p in self.plan:
+        for p in self.visible:
             p["_ai_t"] = bool(val)
             p["_ai_d"] = bool(val) and bool(p["_dy_ok"])
         for ref in self._rowrefs:
@@ -1256,15 +1535,16 @@ class SchedPreview(T.Modal):
 
     def _update_stat(self):
         try:
-            t = sum(1 for p in self.plan if p.get("_ai_t"))
-            d = sum(1 for p in self.plan if p.get("_ai_d"))
-            self.ai_stat.configure(text=f"光合标注 {t} / {len(self.plan)}　抖音标注 {d}")
+            t = sum(1 for p in self.visible if p.get("_ai_t"))
+            d = sum(1 for p in self.visible if p.get("_ai_d"))
+            scope = "全部天数" if self.visible is self.plan else f"第 {self.visible[0]['day']} 天"
+            self.ai_stat.configure(text=f"{scope} · {len(self.visible)} 条｜光合标注 {t} · 抖音标注 {d}")
         except Exception:
             pass
 
     # ---------- 批量 ----------
     def _set_plats(self, key: str, val: bool):
-        for p in self.plan:
+        for p in self.visible:
             if key in ("", "tmall"):
                 p["_tmall"] = val
             if key in ("", "douyin") and p["_dy_ok"]:
@@ -1272,7 +1552,7 @@ class SchedPreview(T.Modal):
         self._repaint_all()
 
     def _only_tmall(self):
-        for p in self.plan:
+        for p in self.visible:
             p["_tmall"] = True
             p["_douyin"] = False
         self._repaint_all()
@@ -1300,26 +1580,73 @@ class SchedPreview(T.Modal):
         if not name:
             self.app.toast("先在上面下拉里选一个活动关键词")
             return
-        for ref in self._rowrefs:
-            p = ref["p"]
-            if self.only_empty.get() and p["_kw"]:
-                continue
-            p["_kw"] = name
-            _paint_kw(ref["kw"], name)
+        self._assign_keywords(self.visible, [name], self.only_empty.get())
 
     def _kw_round(self):
         pool = [n for n in self._kw_names if n]
         if not pool:
             self.app.toast("表里「活动关键词」没有选项")
             return
-        i = 0
-        for ref in self._rowrefs:
-            p = ref["p"]
-            if self.only_empty.get() and p["_kw"]:
-                continue
+        self._assign_keywords(self.visible, pool, self.only_empty.get())
+
+    def _assign_keywords(self, rows, pool, empty_only):
+        targets = (p for p in rows if not empty_only or not p["_kw"])
+        for i, p in enumerate(targets):
             p["_kw"] = pool[i % len(pool)]
-            _paint_kw(ref["kw"], p["_kw"])
-            i += 1
+        for ref in self._rowrefs:
+            _paint_kw(ref["kw"], ref["p"]["_kw"])
+
+    def _global_settings(self):
+        dialog = T.Modal(self, 540, 420, mask=False, title="一键设置所有天数",
+                         subtitle=[f"应用范围：全部 {len(self.days)} 天，共 {len(self.plan)} 条视频。"])
+        fields = {}
+        def choice(label, options):
+            line = tk.Frame(dialog.body, bg=T.CARD)
+            line.pack(fill="x", padx=24, pady=4)
+            tk.Label(line, text=label, width=14, anchor="w", bg=T.CARD).pack(side="left")
+            box = ttk.Combobox(line, state="readonly", values=["保持原设置", *options], width=24)
+            box.current(0)
+            box.pack(side="left")
+            return box
+        for key, label in (("_ai_t", "光合 AI 标注"), ("_ai_d", "抖音 AI 标注"),
+                           ("_tmall", "光合平台"), ("_douyin", "抖音平台")):
+            fields[key] = choice(label, ["标注", "不标注"] if key.startswith("_ai") else ["发布", "不发布"])
+        kw = choice("活动关键词", ["按顺序轮流分配", *self._kw_names])
+        empty = T.Check(dialog.body, "只改空着的关键词", value=True)
+        empty.pack(anchor="w", padx=24, pady=4)
+        tk.Label(dialog.body, text="不可发抖音的行自动跳过抖音设置。", bg=T.CARD, fg=T.T4).pack(anchor="w", padx=24)
+        def apply():
+            if kw.current() == 1 and not self._kw_names:
+                self.app.toast("表里没有活动关键词可分配")
+                return
+            for key, box in fields.items():
+                if box.current():
+                    on = box.current() == 1
+                    for p in self.plan:
+                        p[key] = on and (key not in ("_douyin", "_ai_d") or p["_dy_ok"])
+            if kw.current():
+                self._assign_keywords(self.plan, self._kw_names if kw.current()==1 else [kw.get()], empty.get())
+            self._repaint_all()
+            for ref in self._rowrefs:
+                self._repaint_ai(ref["p"])
+            self._update_stat()
+            dialog.close()
+            self.app.toast(f"已应用到全部 {len(self.days)} 天，点【写入表格】后保存")
+        buttons = tk.Frame(dialog.body, bg=T.CARD)
+        buttons.pack(fill="x", padx=22, pady=12)
+        submit = T.Btn(buttons, f"应用到全部 {len(self.days)} 天", apply, kind="primary")
+        submit.pack(side="right")
+        submit.state(["disabled"])
+        choices = [*fields.values(), kw]
+        def enable_submit(_event):
+            submit.state(["!disabled"] if any(box.current() for box in choices) else ["disabled"])
+        for box in choices:
+            box.bind("<<ComboboxSelected>>", enable_submit)
+        T.Btn(buttons, "取消", dialog.close).pack(side="right", padx=8)
+        dialog.show()
+        self.wait_window(dialog)
+        if self.winfo_exists():
+            self.grab_set()
 
     def _open_image(self, src: str):
         if not src:
@@ -1333,6 +1660,10 @@ class SchedPreview(T.Modal):
     def _write(self):
         if self.step._busy:
             return
+        if self.step.inputs_changed():
+            self.close()
+            self.app.toast("素材或日期已变更，请重新生成排期")
+            return
         plan = [p.copy() for p in self.plan]
         prefs = {}
         kws = []
@@ -1342,7 +1673,7 @@ class SchedPreview(T.Modal):
                 continue
             prefs[rid] = {"tmall": bool(p["_tmall"]), "douyin": bool(p["_douyin"])}
             cur = (p.get("关键词") or "").strip()
-            if p["_kw"] and p["_kw"] != cur:
+            if p["_kw"] != cur:
                 kws.append((rid, p["_kw"]))
             p["douyin"] = bool(p["_douyin"])
             p["tmall"] = bool(p["_tmall"])

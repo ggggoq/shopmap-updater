@@ -6,6 +6,8 @@
 
   "_说明2": "淘宝源表（xlsx）默认路径；留空则每次在界面上选。",
   "taobao_xlsx": "",
+  "_更新说明": "可选：办公室 Windows 共享文件夹（UNC 路径，JSON 内反斜杠需转义）或自有 HTTPS 下载目录；留空使用 GitHub。",
+  "update_mirror": "",
 
   "_说明3": "对应表的字段 ID。只有换了表结构才需要改。",
   "map_field": {

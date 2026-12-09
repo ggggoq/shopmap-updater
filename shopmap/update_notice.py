@@ -95,7 +95,7 @@ class UpdateNotice:
     def render(self):
         version = "v" + self.release.version if self.release else ""
         views = {
-            "checking": ("检查中…", "正在检查更新", "正在查询 GitHub 上的最新正式版。", ""),
+            "checking": ("检查中…", "正在检查更新", "正在查询最新正式版。", ""),
             "latest": ("已是最新", "已是最新版本", f"当前版本 v{update.CURRENT_VERSION}", "完成"),
             "installed": ("已是最新", f"已更新到 v{update.CURRENT_VERSION}", "更新完成，可以继续使用分发工具。", "完成"),
             "available": ("● 有新版本 ›", f"发现新版本 {version}",

@@ -410,11 +410,16 @@ def _execute_douyin_doudian(row: dict, plan: dict, *, dry_run: bool, commit: boo
     return {**plan, "ok": False, "verify": hit, "error": note}
 
 
-class TmallWriteError(RuntimeError):
-    def __init__(self, message, status, work_id):
+class PlatformWriteError(RuntimeError):
+    def __init__(self, message, status, work_id, platform: str = "tmall"):
         super().__init__(message)
         self.status = status
         self.work_id = work_id
+        self.platform = platform
+
+
+# 保持向后兼容（测试与外部模块仍可引用 TmallWriteError）
+TmallWriteError = PlatformWriteError
 
 
 def write_platform(row: dict, platform: str, status: str, *, work_id: str = "", note: str = "",
@@ -425,9 +430,6 @@ def write_platform(row: dict, platform: str, status: str, *, work_id: str = "", 
         cells[pf["workid"]] = work_id
     if link and pf.get("link"):
         cells[pf["link"]] = link
-    if platform != "tmall":
-        dws.write_cells(row["recordId"], cells, allow_write=True)
-        return
     if work_id or note.startswith(_VERIFY_HINT):
         row.setdefault("cells", {}).update(cells)
     try:
@@ -447,18 +449,19 @@ def write_platform(row: dict, platform: str, status: str, *, work_id: str = "", 
                         return
             except Exception:
                 pass
+        label = pf["label"]
         if status == "发布中":
-            context = "发布前未能确认钉钉状态，本次未向光合提交"
+            context = f"发布前未能确认钉钉状态，本次未向{label}提交"
         elif work_id:
-            context = f"光合已核实成功，作品 ID={work_id}，请补录到钉钉，不要重发"
+            context = f"{label}已核实成功，作品 ID={work_id}，请补录到钉钉，不要重发"
             try:
-                with (LOG_DIR / "tmall_待补录.txt").open("a", encoding="utf-8") as receipt:
+                with (LOG_DIR / f"{platform}_待补录.txt").open("a", encoding="utf-8") as receipt:
                     receipt.write(f"{_now_str()}  钉钉记录={row['recordId']}  作品ID={work_id}\n")
             except OSError:
                 pass
         else:
             context = note or status
-        raise TmallWriteError(f"{context}｜钉钉写回未确认：{exc}", status, work_id) from exc
+        raise PlatformWriteError(f"{context}｜钉钉写回未确认：{exc}", status, work_id, platform) from exc
 
 
 def execute_platform(row: dict, platform: str, *, mode: str, commit: bool,
@@ -510,6 +513,8 @@ def execute_platform(row: dict, platform: str, *, mode: str, commit: bool,
         # 抖音走抖店后台「挂车短视频」，不走 mpau 创作者中心（那边没有商品入口）
         try:
             return _execute_douyin_doudian(row, plan, dry_run=dry_run, commit=commit)
+        except PlatformWriteError:
+            raise
         except PlatformError as exc:
             if commit:
                 write_platform(row, platform, "失败", note=f"发布前校验：{exc}")
@@ -636,8 +641,8 @@ def execute_row(row: dict, *, mode: str, commit: bool, confirm_public: bool,
             outs[key] = execute_platform(row, key, mode=mode, commit=commit,
                                          confirm_public=confirm_public,
                                          ignore_status=ignore_status)
-        except TmallWriteError as exc:
-            print(f"[{rid}][光合] {exc}")
+        except PlatformWriteError as exc:
+            print(f"[{rid}][{PLATFORMS[key]['label']}] {exc}")
             outs[key] = {"ok": bool(exc.work_id), "work_id": exc.work_id, "error": str(exc),
                          "pause_account": isinstance(exc.__cause__, (DwsNetworkError, subprocess.TimeoutExpired)),
                          "display_status": "已发布·待补录" if exc.work_id else "回写未确认"}

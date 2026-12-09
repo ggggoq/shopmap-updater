@@ -40,6 +40,14 @@
 `OneClickDistributorSetup.exe`。关闭旧程序后双击安装，再点【重新自检】。完整离线包自带
 Chromium、dws、ffmpeg 和 mpau 运行环境；抖店和光合的账号仍需在目标电脑登录。
 
+### 国内更新目录（可选）
+
+只在办公室使用时，同一个 `update_mirror` 也接受 Windows UNC 路径，例如 JSON 配置项 `"update_mirror": "\\\\文件服务器\\软件更新"`。这种模式直接用当前 Windows 账号读共享目录中的 `latest.json` 和版本子目录，不访问 GitHub。普通员工只需读取权限，仅发布者应能更改该目录的文件。旧版需先手动安装一次带共享目录支持的版本。
+
+在支持国内更新的客户端，把自有 HTTPS 下载目录填入 exe 旁 `settings.json` 的 `update_mirror` 字段（保留原有配置）。客户端优先从该目录检查版本和下载文件，网络不可用时尝试 GitHub；不配置则沿用 GitHub。目录允许客户端下载，写权限仅给发布者。
+
+发布新版时，先把 GitHub Release 的两个原始 `.exe` 上传到 `<目录>/<原始标签>/`（例如 `v1.2.3/`），再把 GitHub API `https://api.github.com/repos/ggggoq/shopmap-updater/releases/latest` 返回的正式版本 JSON 上传为 `<目录>/latest.json`。确认清单里的 `tag_name` 是本次发布标签。不要改清单内的 GitHub 附件 URL 或 SHA-256。所有文件须支持直接 HTTPS GET，不需要客户端登录或网页跳转。
+
 ### 旧版单文件程序的手动配置
 
 1. **装「千问办公」客户端**（提供读表格用的 `dws.exe`）。

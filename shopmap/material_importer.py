@@ -20,6 +20,9 @@
 from __future__ import annotations
 
 import csv
+import sqlite3
+import time
+from contextlib import closing
 import re
 import shutil
 import subprocess
@@ -154,14 +157,21 @@ def annotate(items: list[VideoItem], goods: dict) -> None:
             it.note = ""
 
 
+def path_key(path) -> str:
+    return str(path or "").strip().replace("/", "\\").rstrip("\\").lower()
+
+
 def existing_paths() -> dict:
     """主表里已有的「视频绝对路径」→ recordId（用于重复导入保护）。"""
     out: dict[str, str] = {}
-    for row in dws.read_table_rows(MAIN_TABLE_ID):
+    for row in dws.read_table_rows(MAIN_TABLE_ID, field_ids=[MAIN_FIELD["视频路径"]]):
         cells = row.get("cells") or {}
         v = dws.cell_to_text(cells.get(MAIN_FIELD["视频路径"])).strip()
         if v:
-            out[v] = row.get("recordId", "")
+            key = path_key(v)
+            rid = row.get("recordId") or ""
+            # 空值标记歧义，只拦截本次选中的路径。
+            out[key] = rid if out.get(key, rid) == rid else ""
     return out
 
 
@@ -198,11 +208,30 @@ def import_items(items: list[VideoItem], *, dry_run: bool = True) -> dict:
     已存在相同「视频绝对路径」的行 → **更新**那一行（补商品ID/主图），不重复建行。
     rid_by_path 只包含本次输入中已确定 recordId 的路径；预演时仅包含已有行。
     """
+    if dry_run or not items:
+        return _import_items(items, dry_run, None)
+    with closing(sqlite3.connect(work_dir() / "import_pending.sqlite3")) as db:
+        db.execute("CREATE TABLE IF NOT EXISTS pending (base TEXT, tbl TEXT, path TEXT, "
+                   "PRIMARY KEY (base, tbl, path))")
+        return _import_items(items, False, db)
+
+
+def _import_items(items, dry_run, db):
+    # 另一实例在读取路径后提交过导入时，不用旧快照继续建行。
+    version = db.execute("PRAGMA data_version").fetchone() if db is not None else None
+    scope = (BASE_ID, MAIN_TABLE_ID)
     dup = existing_paths()
     plan, updates = [], []
+    selected = set()
     for it in items:
-        if it.abs_path in dup:
-            updates.append((dup[it.abs_path], it))
+        key = path_key(it.abs_path)
+        if key in selected:
+            raise dws.DwsError(f"本批次重复选择了同一个视频：{it.abs_path}")
+        selected.add(key)
+        if key in dup:
+            if not dup[key]:
+                raise dws.DwsError(f"主表中该路径没有唯一行号，请先核对：{it.abs_path}")
+            updates.append((dup[key], it))
         else:
             plan.append(it)
 
@@ -212,27 +241,91 @@ def import_items(items: list[VideoItem], *, dry_run: bool = True) -> dict:
     rid_by_path = {it.abs_path: rid for rid, it in updates if rid}
     if not dry_run:
         if plan:
-            res = dws.write_rows([{"cells": _cells_with_note(it)} for it in plan],
-                                 MAIN_TABLE_ID, allow_write=True)
-            created = res.get("written", len(plan))
-            # 按路径独立回读，不依赖 create 回执或记录顺序。
-            path2rid = existing_paths()
-            new_aligned = [path2rid.get(it.abs_path, "") for it in plan]
-            new_ids = [r for r in new_aligned if r]
-            # new_aligned 有空串占位，和 plan 配对时不会因中间缺行而错位。
-            rid_by_path.update((it.abs_path, rid) for it, rid in zip(plan, new_aligned) if rid)
+            pending = {r[0] for r in db.execute("SELECT path FROM pending WHERE base=? AND tbl=?", scope)}
+            for it in plan:
+                if path_key(it.abs_path) in pending:
+                    raise dws.DwsError(f"上次建行结果仍待核对，未重复提交：{it.abs_path}")
+            created_ids: list[str] = []
+            for start in range(0, len(plan), dws.WRITE_CHUNK):
+                group = plan[start:start + dws.WRITE_CHUNK]
+                rows = [{"cells": _cells_with_note(it)} for it in group]
+                with db:
+                    db.execute("BEGIN IMMEDIATE")
+                    if version != db.execute("PRAGMA data_version").fetchone():
+                        raise dws.DwsError("另一窗口正在导入，请等待完成后再核对")
+                    db.executemany("INSERT INTO pending VALUES (?,?,?)",
+                                   [(*scope, path_key(it.abs_path)) for it in group])
+                try:
+                    res = dws.write_rows(rows, MAIN_TABLE_ID, allow_write=True)
+                    if isinstance(res, dict) and isinstance(res.get("created_ids"), list):
+                        created_ids.extend(str(x) for x in res["created_ids"] if x)
+                except dws.DwsNetworkError:
+                    # 写回执丢失不代表没建行：按只读核对本组是否其实已落库，已落库则平滑恢复，绝不重放 create。
+                    confirmed = False
+                    for delay in (1.0, 2.5, 5.0):
+                        time.sleep(delay)
+                        try:
+                            path2rid = existing_paths()
+                        except dws.DwsError:
+                            break
+                        if all(path2rid.get(path_key(it.abs_path), "") for it in group):
+                            confirmed = True
+                            break
+                    if not confirmed:
+                        raise
+                created += len(group)
+            # 优先用 create 返回的 recordId 精准读回（免翻全表）；拿不到或不齐再回退全表扫描。
+            if len(created_ids) == len(plan) and len(set(created_ids)) == len(created_ids):
+                try:
+                    by_id_paths: dict[str, str] = {}
+                    for delay in (0, 1.0, 2.5):
+                        if delay:
+                            time.sleep(delay)
+                        by_id_paths.clear()
+                        for record in dws.read_records(created_ids, [MAIN_FIELD["视频路径"]], table_id=MAIN_TABLE_ID):
+                            cells = record.get("cells") or {}
+                            v = dws.cell_to_text(cells.get(MAIN_FIELD["视频路径"])).strip()
+                            rid = record.get("recordId") or ""
+                            if v and rid:
+                                k = path_key(v)
+                                by_id_paths[k] = rid if by_id_paths.get(k, rid) == rid else ""
+                        cand = [by_id_paths.get(path_key(it.abs_path), "") for it in plan]
+                        if all(cand):
+                            new_aligned = cand
+                            break
+                except dws.DwsError:
+                    new_aligned = []
+            # 正常情况只读一次；延迟时只重复查询，绝不重放 create。
+            if not (new_aligned and all(new_aligned)):
+                for delay in (0, 1.0, 2.5, 5.0):
+                    if delay:
+                        time.sleep(delay)
+                    path2rid = existing_paths()
+                    new_aligned = [path2rid.get(path_key(it.abs_path), "") for it in plan]
+                    if all(new_aligned):
+                        break
+                else:
+                    missing = [it.abs_path for it, rid in zip(plan, new_aligned) if not rid]
+                    raise dws.DwsError(f"已提交建行，仍有 {len(missing)} 个视频未读到唯一行号。"
+                                       f"可稍后用同一素材核对，不会重新建行。首个路径：{missing[0]}")
+            new_ids = list(new_aligned)
+            rid_by_path.update((it.abs_path, rid) for it, rid in zip(plan, new_aligned))
+        if items:
+            with db:
+                db.executemany("DELETE FROM pending WHERE base=? AND tbl=? AND path=?",
+                               [(*scope, key) for key in selected])
         # 一次命令只更新不同记录；若输入两次命中同一行，仍按原顺序分别提交。
         batch = []
         seen = set()
         for rid, it in updates:
-            if batch and (len(batch) >= 40 or rid in seen or not rid):
-                dws.write_rows(batch, MAIN_TABLE_ID, allow_write=True)
+            if batch and (len(batch) >= dws.WRITE_CHUNK or rid in seen or not rid):
+                dws.update_main_rows(batch)
                 batch.clear()
                 seen.clear()
             batch.append({"recordId": rid, "cells": _cells_with_note(it)})
             seen.add(rid)
         if batch:
-            dws.write_rows(batch, MAIN_TABLE_ID, allow_write=True)
+            dws.update_main_rows(batch)
     return {"planned": len(plan), "updated": len(updates),
             "created": created, "dry_run": dry_run,
             "plan": plan, "updates": updates,
@@ -322,14 +415,22 @@ def download_pic(kuanhao: str, url: str) -> Path | None:
 @lru_cache(maxsize=8)
 def _supports_shortcuts(path: str, modified_ns: int) -> bool:
     # 用文件修改时间作为缓存键，升级后重新自检即可识别。
-    result = subprocess.run([path, "aitable", "--help"], capture_output=True,
-                            timeout=15, env=dws.clean_env(), creationflags=NO_WINDOW)
+    del modified_ns
+    result = subprocess.run(
+        [path, "aitable", "--help"],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=15,
+        env=dws.clean_env(),
+        creationflags=NO_WINDOW,
+    )
     return result.returncode == 0 and all(
         flag in result.stdout for flag in (b"+attachment-put", b"+field-run-ai"))
 
 
 def _shim_binary() -> str | None:
-    candidates = (dws_binary(), shutil.which("dws.cmd"), *bundled_dws_paths())
+    # 优先用独立原生 dws.exe（如项目 bin\dws.exe v1.0.71），最后才回退依赖会话环境变量的 dws.cmd。
+    candidates = (dws_binary(), *bundled_dws_paths(), shutil.which("dws.cmd"))
     for path in dict.fromkeys(str(p) for p in candidates if p):
         try:
             if _supports_shortcuts(path, Path(path).stat().st_mtime_ns):
@@ -339,42 +440,168 @@ def _shim_binary() -> str | None:
     return None
 
 
+def _receipt_layers(payload, *, wrappers, statuses):
+    """只展开协议封装（不把 plan / knownSideEffects 等解释为成功证据）。"""
+    pending = [payload]
+    layers = []
+    while pending:
+        layer = pending.pop()
+        if not isinstance(layer, dict) or len(layers) >= 8:
+            return []
+        if (layer.get("status", "success") not in statuses or layer.get("error")
+                or any(layer.get(k, True) is not True for k in ("success", "ok", "executed"))
+                or any(layer.get(k, 0) != 0 for k in (
+                    "failedCount", "unconfirmedCount", "conflictCount", "unknownCount", "errorCount"))):
+            return []
+        layers.append(layer)
+        pending.extend(layer[k] for k in wrappers if k in layer)
+    return layers
+
+
+def _attachment_receipt_ok(payload, *, record_id: str, field_id: str) -> tuple[bool, str]:
+    """按 +attachment-put 回执协议判定确认态；空、非 JSON、未执行或未确认一律拒绝。"""
+    confirmed = False
+    for layer in _receipt_layers(payload, wrappers=("data",), statuses=("ok", "success", "recovered", "verified")):
+        if layer.get("operation", "attachment_put") != "attachment_put":
+            return False, "回执不是附件上传结果"
+        verification = layer.get("verification", {})
+        if (not isinstance(verification, dict)
+                or verification.get("status", "verified") != "verified"
+                or verification.get("readback", "verified") != "verified"
+                or verification.get("verified", True) is not True
+                or layer.get("verified", True) is not True
+                or layer.get("attachmentVerification", "verified") != "verified"):
+            return False, "附件读回核验未通过"
+        resolved = layer.get("resolved", {})
+        if not isinstance(resolved, dict) or any(
+            resolved.get(key, value) != value for key, value in
+            (("recordId", record_id), ("fieldId", field_id), ("baseId", BASE_ID), ("tableId", MAIN_TABLE_ID))
+        ):
+            return False, "附件回执目标与请求不一致"
+        if (resolved.get("recordId") == record_id and resolved.get("fieldId") == field_id
+                and (verification.get("status") == "verified" or layer.get("attachmentVerification") == "verified")):
+            confirmed = True
+    return (True, "") if confirmed else (False, "未取得目标记录和字段的附件读回确认")
+
+
+def _ai_receipt_ok(payload, *, expected_field_ids: list[str]) -> tuple[bool, str]:
+    """按 +field-run-ai / field run-ai 契约判定「已受理」，不把空/未知/部分成功/冲突当成功。"""
+    expected = set(expected_field_ids)
+    task_lists = []
+    for layer in _receipt_layers(payload, wrappers=("data", "receipt"), statuses=("success", "ok", "submitted")):
+        if "fieldIds" in layer:
+            ids = layer["fieldIds"]
+            if (not isinstance(ids, list) or not all(isinstance(i, str) for i in ids)
+                    or len(ids) != len(expected) or set(ids) != expected):
+                return False, "AI 回执目标字段与请求不符"
+        task_lists.extend(layer[k] for k in ("tasks", "results", "items", "fields") if k in layer)
+    if len(task_lists) != 1 or not isinstance(task_lists[0], list):
+        return False, "缺少唯一、有效的逐字段 AI 任务列表"
+    remaining = expected.copy()
+    for item in task_lists[0]:
+        if not isinstance(item, dict) or item.get("status") != "submitted" or item.get("error"):
+            return False, "AI 字段未确认受理"
+        field = item.get("fieldId")
+        task = item.get("taskId")
+        if not isinstance(field, str) or field not in remaining:
+            return False, "AI 字段缺失、重复或与请求不符"
+        if not isinstance(task, str) or not task.strip():
+            return False, "AI 字段缺少有效任务号"
+        remaining.remove(field)
+    if remaining or not expected:
+        return False, "AI 逐字段任务未覆盖所请求字段"
+    return True, ""
+
+
 def attach_pic(record_id: str, pic_path: Path) -> bool:
     """把本地图片上传到该记录的「图片」字段（+attachment-put）。"""
     shim = _shim_binary()
     if not shim:
         return False
-    cmd = [shim, "aitable", "+attachment-put",
-           "--base-id", BASE_ID, "--table-id", MAIN_TABLE_ID,
-           "--record-id", record_id, "--field-id", MAIN_FIELD["图片"],
-           "--file", str(pic_path), "--mode", "replace",
-           "--yes", "--format", "json"]
-    try:
-        r = subprocess.run(cmd, capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", timeout=300,
-                           creationflags=NO_WINDOW)
-        return r.returncode == 0
-    except Exception:
-        return False
+    field_id = MAIN_FIELD["图片"]
+    args = ["aitable", "+attachment-put",
+            "--base-id", BASE_ID, "--table-id", MAIN_TABLE_ID,
+            "--record-id", record_id, "--field-id", field_id,
+            "--file", str(pic_path), "--mode", "replace",
+            "--yes", "--format", "json"]
+    args.extend(dws.cli_network_args(shim, args, http_timeout=60))
+    return _media_command(
+        [shim, *args], 120, "上传主图", f"记录：{record_id}",
+        validator=lambda p: _attachment_receipt_ok(p, record_id=record_id, field_id=field_id),
+    )
 
 
 def run_ai(record_ids: list[str]) -> bool:
-    """对指定记录跑 AI 生成（标题/正文/话题三个 AI 字段）。"""
+    """对指定记录提交 AI 生成任务（标题/正文/话题三个 AI 字段；仅代表受理，不代表已完成）。"""
     if not record_ids:
         return False
     shim = _shim_binary()
     if not shim:
         return False
-    fields = f"{MAIN_FIELD['标题']},{MAIN_FIELD['正文']},{MAIN_FIELD['话题']}"
-    cmd = [shim, "aitable", "+field-run-ai",
-           "--base-id", BASE_ID, "--table-id", MAIN_TABLE_ID,
-           "--field-ids", fields,
-           "--record-ids", ",".join(record_ids[:500]),
-           "--yes", "--format", "json"]
-    try:
-        r = subprocess.run(cmd, capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", timeout=1800,
-                           creationflags=NO_WINDOW)
-        return r.returncode == 0
-    except Exception:
-        return False
+    field_ids = [MAIN_FIELD["标题"], MAIN_FIELD["正文"], MAIN_FIELD["话题"]]
+    args = ["aitable", "+field-run-ai",
+            "--base-id", BASE_ID, "--table-id", MAIN_TABLE_ID,
+            "--field-ids", ",".join(field_ids),
+            "--record-ids", ",".join(record_ids[:500]),
+            "--yes", "--format", "json"]
+    args.extend(dws.cli_network_args(shim, args, http_timeout=120))
+    return _media_command(
+        [shim, *args], 240, "提交 AI 文案任务", f"本组记录数：{len(record_ids[:500])}",
+        validator=lambda p: _ai_receipt_ok(p, expected_field_ids=field_ids),
+    )
+
+
+def _media_command(cmd, timeout, title, context, *, validator) -> bool:
+    from . import diag
+
+    started = time.monotonic()
+    for attempt in (1, 2):
+        try:
+            with dws._DWS_LOCK:
+                proc = dws.run_process_tree(cmd, timeout=timeout, env=dws.clean_env())
+            text = (proc.stdout or proc.stderr or "").strip()
+            payload = dws.parse_json_payload(text)
+            if proc.returncode == 0:
+                ok, why = validator(payload)
+                if ok:
+                    return True
+                # 进程返回 0 但回执无效/未确认：绝不误报成功，也绝不自动重放。
+                exc: Exception = dws.DwsError(f"{title}未确认：{why}", payload)
+                exc.request_diagnostic = (
+                    f"dws media：{title}；尝试 {attempt}；耗时 {time.monotonic() - started:.1f} 秒；"
+                    f"单次进程时限 {timeout} 秒；退出码 0（回执未确认）"
+                )
+                exc.batch_diagnostic = context
+                diag.report_hint(title, exc)
+                return False
+
+            msg = dws.payload_error_message(payload) or proc.stderr or text
+            reason = next((r for pattern, r in dws._CONNECTION_ERRORS if re.search(pattern, msg, re.I)), None)
+            if attempt == 1 and dws.is_proven_pre_execution_failure(payload, reason):
+                time.sleep(0.8)
+                continue
+            if reason:
+                exc = dws.DwsNetworkError(f"{title}：{reason}。", payload)
+            else:
+                exc = dws.DwsError(f"{title}退出码 {proc.returncode}：{msg[:300]}", payload)
+            exc.request_diagnostic = (
+                f"dws media：{title}；尝试 {attempt}；耗时 {time.monotonic() - started:.1f} 秒；"
+                f"单次进程时限 {timeout} 秒；退出码 {proc.returncode}"
+            )
+            exc.batch_diagnostic = context
+            diag.report_hint(title, exc)
+            return False
+        except subprocess.TimeoutExpired:
+            exc = dws.DwsNetworkError(f"{title}：钉钉命令在 {timeout} 秒内没有返回。")
+            exc.request_diagnostic = (
+                f"dws media：{title}；尝试 {attempt}；耗时 {time.monotonic() - started:.1f} 秒；"
+                f"单次进程时限 {timeout} 秒；退出码 未返回"
+            )
+            exc.batch_diagnostic = context
+            diag.report_hint(title, exc)
+            return False
+        except Exception as exc:
+            exc.batch_diagnostic = context
+            diag.report_hint(title, exc)
+            return False
+    return False

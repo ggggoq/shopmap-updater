@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import sys
 import tkinter as tk
-import tkinter.font as tkfont
+from functools import lru_cache
 from pathlib import Path
 
 # ---------- 色板（与 Demo :root 完全一致） ----------
@@ -87,7 +87,14 @@ def _mix(c1: str, c2: str, t: float) -> str:
 
 
 def text_w(text: str, font) -> int:
-    return tkfont.Font(font=font).measure(text)
+    root = tk._get_default_root("measure text")
+    return _measure(root.tk, text, font)
+
+
+@lru_cache(maxsize=4096)
+def _measure(interpreter, text, font):
+    # 本界面的字体按像素指定。按 Tk 实例缓存，避免每截掉一个字就创建/销毁一个命名字体。
+    return int(interpreter.call("font", "measure", font, text))
 
 
 def icon_path() -> "Path | None":
@@ -252,7 +259,7 @@ class Btn(tk.Canvas):
                          width=w + 2, height=h + 2, **kw)
         self._text, self._cmd, self._kind = text, command, kind
         self._enabled, self._hover = True, False
-        self.bind("<Configure>", lambda e: self._draw())
+        self.bind("<Configure>", lambda e: self._draw() if e.widget is self else None)
         self.bind("<Enter>", self._enter)
         self.bind("<Leave>", self._leave)
         self.bind("<Button-1>", self._click)
@@ -771,7 +778,7 @@ class Modal(tk.Toplevel):
         self.cv.pack(fill="both", expand=True)
         self.body = tk.Frame(self.cv, bg=CARD)
         self._win = self.cv.create_window(0, 0, window=self.body, anchor="nw")
-        self.bind("<Configure>", lambda e: self._draw())
+        self.bind("<Configure>", lambda e: self._draw() if e.widget is self else None)
         self.bind("<Escape>", lambda e: self.close())
         if close_on_mask and self.mask:
             self.mask.top.bind("<Button-1>", lambda e: self.close())
