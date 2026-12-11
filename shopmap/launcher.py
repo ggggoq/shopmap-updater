@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import sys
+import subprocess
 import traceback
 from pathlib import Path
 
@@ -715,6 +716,13 @@ def _cli_schedule(argv: list[str]) -> int:
 
 def main() -> int:
     try:
+        if "--recheck-tmall" in sys.argv:
+            from .publish.recheck import run_once
+            return run_once()
+        if "--install-tmall-recheck" in sys.argv:
+            from .publish.recheck import ensure_task
+            ensure_task()
+            return 0
         if "--selftest" in sys.argv:
             return _selftest()
         if "--schedule-batch" in sys.argv:
@@ -724,6 +732,9 @@ def main() -> int:
         if "--import-materials" in sys.argv:
             return _cli_import(sys.argv)
         if "--publish" in sys.argv:
+            if "--commit" in sys.argv and "--confirm-public" in sys.argv:
+                from .publish.recheck import ensure_task
+                ensure_task()
             return _cli_publish(sys.argv)
         if "--gui-run" in sys.argv:
             return _gui_run(sys.argv)
@@ -731,6 +742,12 @@ def main() -> int:
         work_dir().mkdir(parents=True, exist_ok=True)
         from .app import App
         app = App()
+        from .publish.recheck import ensure_task
+        try:
+            ensure_task()
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            from tkinter import messagebox
+            messagebox.showwarning("光合自动复查未启用", str(exc), parent=app)
         if not chromium_path():
             # 不阻断：界面里点【准备浏览器】即可
             pass

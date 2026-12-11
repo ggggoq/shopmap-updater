@@ -162,7 +162,7 @@ def build(folder: str | Path, per_day: int, base_date: str | None = None,
             "plan": plan, "info": chk, "skipped": skipped}
 
 
-def _existing_index() -> dict:
+def existing_index() -> dict:
     """主表「视频路径」→ {rid, workid, row}，用来判断"已建行 / 已发过"。"""
     out = {}
     for r in dws.read_rows():
@@ -175,9 +175,34 @@ def _existing_index() -> dict:
             out[key] = {"ambiguous": True}
             continue
         out[key] = {"rid": rid,
-                         "workid": (dws.row_value(r, "作品id") or "").strip(),
+                          "workid": dws.published_work_id(r),
                          "row": r}
     return out
+
+
+def skip_published(items, index, *, delete):
+    """只清理本次扫描到、且在主表唯一匹配到作品 ID 的文件。"""
+    keep, skipped, retained = [], [], []
+    for item in items:
+        entry = index.get(_norm(item.abs_path), {})
+        if not entry.get("workid") or entry.get("ambiguous"):
+            keep.append(item)
+            continue
+        skipped.append(item.name)
+        if not delete:
+            retained.append(f"{item.name}（演练）")
+            continue
+        try:
+            st = item.path.stat()
+            if item.path.is_symlink() or (st.st_size, st.st_mtime) != (item.size, item.mtime):
+                retained.append(f"{item.name}（文件已变更或为链接）")
+                continue
+            item.path.unlink()
+        except FileNotFoundError:
+            pass  # 同一文件已由另一实例清理
+        except OSError as exc:
+            retained.append(f"{item.name}（{exc.strerror or exc}）")
+    return keep, skipped, retained
 
 
 def build_from_scan(videos, per_day: int, base_date: str | None = None,
@@ -199,7 +224,7 @@ def build_from_scan(videos, per_day: int, base_date: str | None = None,
         info = {"count": n, "enough": True, "kind": "exact",
                 "message": f"文件夹内视频为{n}条，正好{per_day}条"}
 
-    idx = existing if existing is not None else _existing_index()
+    idx = existing if existing is not None else existing_index()
     publishable, skipped = [], []
     for it in videos:
         ex = idx.get(_norm(it.abs_path)) or {}
@@ -266,24 +291,25 @@ def build_from_scan(videos, per_day: int, base_date: str | None = None,
             "from_scan": True}
 
 
-def build_days(groups, per_day: int, base_date: str, existing=None) -> dict:
+def build_days(groups, per_day: int, base_date: str, existing=None, *, cleaned_folders=()) -> dict:
     """同一次读表快照，按文件夹分别挑行；不让前一天跨夜的时间与后一天重合。"""
     if not 1 <= len(groups) <= 31 or not 1 <= per_day <= sched.MAX_PER_DAY:
         raise BatchError(f"请选择 1–31 天，每天 1–{sched.MAX_PER_DAY} 条")
     first = sched.review_date(base_date)
-    index = _existing_index() if existing is None else existing
+    index = existing_index() if existing is None else existing
     stride = (per_day * sched.SLOT_STEP_MIN + 1439) // 1440
     plan, days = [], []
     seen = set()
     for number, (folder, items) in enumerate(groups, 1):
         day = first + timedelta(days=(number - 1) * stride)
+        target = min(len(items), per_day) if folder in cleaned_folders else per_day
         try:
-            part = build_from_scan(items, per_day, day.isoformat(), index)
+            rows = build_from_scan(items, target, day.isoformat(), index)["plan"] if target else []
         except BatchError as exc:
             raise BatchError(f"第 {number} 天 · {folder}：{exc}") from exc
         label = f"第 {number} 天 · {day:%m-%d}"
-        days.append({"label": label, "date": day.isoformat(), "folder": str(folder)})
-        for row in part["plan"]:
+        days.append({"label": label, "date": day.isoformat(), "folder": str(folder), "count": len(rows)})
+        for row in rows:
             if row["recordId"] in seen:
                 raise BatchError(f"第 {number} 天重复使用同一条视频：{row['视频']}")
             seen.add(row["recordId"])

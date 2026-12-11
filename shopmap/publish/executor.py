@@ -19,6 +19,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import re
 import traceback
 import subprocess
@@ -166,9 +167,10 @@ def plan_for(row: dict, platform: str, *, ignore_status: bool = False) -> dict:
         plan["reason"] = (f"该行已有{pf['label']}作品id={_cell(row, pf['workid'])}，判定已发布过，"
                           f"拒绝重复发布；确要重发请先清空该列并把状态改回待发布")
         return plan
-    if (platform == "tmall" and status == "需人工处理"
-            and _cell(row, pf["fail"]).startswith(_VERIFY_HINT)):
-        plan["reason"] = "上一轮光合提交结果待核对。请到作品管理核对；确认没有作品后，将该行光合状态改回待发布并刷新。"
+    if platform == "tmall" and (
+            status == "需人工处理" and _cell(row, pf["fail"]).startswith(_VERIFY_HINT)
+            or status == "发布中" and _cell(row, pf["fail"]).startswith(_SUBMIT_MARK)):
+        plan["reason"] = "上一轮光合正在提交或待核对，程序会每半小时复查，不重复发布。"
         return plan
     if not video:
         plan["reason"] = "视频绝对路径为空"
@@ -253,6 +255,32 @@ def _doudian_publish_time(row: dict) -> str:
 # 这种情况的修复动作就是更新商品对应表 → 表格里标【请更新商品对应表】。
 _DOUYIN_GOODS_MARKERS = ("筛选后没有商品卡片", "没找到商品勾选控件", "商品编号可能不存在")
 _VERIFY_HINT = "光合提交结果待核对："
+_SUBMIT_MARK = "光合提交起点 "
+
+
+def verification_identity(row):
+    values = [account_for(row, "tmall"), dws.row_value(row, "标题"),
+              dws._cmp_key(dws.row_value(row, "定时发布")), dws.row_value(row, "视频路径")]
+    return hashlib.sha256("\0".join(values).encode()).hexdigest()[:16]
+
+
+def pending_note(marker, reason):
+    return f"{_VERIFY_HINT}{marker}；最近核对 {_now_str()}：{reason}；每半小时自动复查，不重发。"
+
+
+def confirmed_tmall(row, hit, commit):
+    audit = getattr(hit, "audit_status", "")
+    rejected = any(word in audit for word in ("不通过", "未通过", "违规", "驳回"))
+    note = f"光合作品已确认；{audit}。不要重发。" if rejected else ""
+    if commit:
+        status = "需人工处理" if rejected else "成功"
+        if "公域审核不通过" in audit or "公域审核未通过" in audit:
+            status = "公域审核不通过"
+        link = ("https://creator.guanghe.taobao.com/page/unify/contentDetail"
+                f"?contentId={hit.work_id}&tab=2&mode=0&contentType=video&source=guanghe")
+        write_platform(row, "tmall", status, work_id=hit.work_id,
+                       note=note, link={"text": "光合数据页", "link": link})
+    return note
 # mpau 的 cookie 失效提示。光合的会话令牌实测只活几天，过期后 mpau 只说这一句，
 # 不翻译成人话的话，用户会去查视频/编码，方向完全错。
 
@@ -433,7 +461,9 @@ def write_platform(row: dict, platform: str, status: str, *, work_id: str = "", 
     if work_id or note.startswith(_VERIFY_HINT):
         row.setdefault("cells", {}).update(cells)
     try:
-        dws.write_cells(row["recordId"], cells, allow_write=True)
+        result = dws.write_cells(row["recordId"], cells, allow_write=True)
+        if platform == "tmall" and isinstance(result, dict) and result.get("skipped"):
+            raise RuntimeError(f"钉钉表缺少写回字段：{result['skipped']}")
     except Exception as exc:
         # 写请求断线不代表服务端没写；仅对已经拿到作品 ID 的终态做只读确认。
         if work_id and isinstance(exc, (DwsNetworkError, subprocess.TimeoutExpired)):
@@ -506,8 +536,11 @@ def execute_platform(row: dict, platform: str, *, mode: str, commit: bool,
         print(f"[{rid}][{pf['label']}] 手动发布模式：脚本只填表并弹窗，"
               f"最后的「发布」必须由真人在浏览器里点（平台禁止工具代点发布）")
 
+    started = datetime.now(TZ8)
+    marker = f"{_SUBMIT_MARK}{started:%Y-%m-%d %H:%M} [{verification_identity(row)}]"
     if commit:
-        write_platform(row, platform, "发布中", note=f"执行中 {_now_str()}")
+        note = marker if platform == "tmall" and not dry_run else f"执行中 {_now_str()}"
+        write_platform(row, platform, "发布中", note=note)
 
     if platform == "douyin":
         # 抖音走抖店后台「挂车短视频」，不走 mpau 创作者中心（那边没有商品入口）
@@ -571,7 +604,7 @@ def execute_platform(row: dict, platform: str, *, mode: str, commit: bool,
             note, pause = _tmall_failure(result, account_for(row, platform))
             pending = not dry_run and result.get("submit_attempted", False)
             if pending:
-                note = _VERIFY_HINT + "上传器已尝试点发布，请先核对作品管理，不要重发。 " + note
+                note = pending_note(marker, "上传器已尝试提交；" + note)
         if commit:
             write_platform(row, platform, "需人工处理" if pending else "失败", note=note)
         print(f"[{rid}][{pf['label']}] 命令失败：{note}")
@@ -588,7 +621,8 @@ def execute_platform(row: dict, platform: str, *, mode: str, commit: bool,
     # mpau 的"成功"只是走到了某个页面，必须去各自后台反查
     if platform == "tmall":
         try:
-            hit = lookup_by_title(plan["标题"], account=account_for(row, platform),
+            hit = lookup_by_title(plan["标题"], account=account_for(row, platform), since=started,
+                                  scheduled=dws._cmp_key(dws.row_value(row, "定时发布")),
                                   shot=LOG_DIR / f"verify_{platform}_{rid}.png")
         except Exception as exc:
             hit = {"found": False, "reason": f"作品管理页核对异常：{str(exc).splitlines()[0] if str(exc) else type(exc).__name__}"}
@@ -596,16 +630,13 @@ def execute_platform(row: dict, platform: str, *, mode: str, commit: bool,
             w = hit["hit"]
             when = getattr(w, "published_at", "") or ""
             wid = w.work_id
-            # 用户要求：成功时不往「失败原因」列写任何内容（该列只记失败/待处理原因）
-            if commit:
-                write_platform(row, platform, "成功", work_id=wid, note="",
-                               link={"text": "光合数据页",
-                                     "link": ("https://creator.guanghe.taobao.com/page/unify/contentDetail"
-                                              f"?contentId={wid}&tab=2&mode=0&contentType=video&source=guanghe")})
+            note = confirmed_tmall(row, w, commit)
             print(f"[{rid}][光合] 反查命中：作品id={wid} 时间={when}")
-            return {**plan, "result": result, "verify": hit, "ok": True, "work_id": wid}
+            return {**plan, "result": result, "verify": hit, "ok": True, "work_id": wid,
+                    "display_status": "审核未通过" if note else "成功",
+                    "error": f"作品id={wid}；{note}" if note else ""}
 
-        note = f"{_VERIFY_HINT}{hit.get('reason')}。请先到作品管理核对，不要直接重发。"
+        note = pending_note(marker, hit.get("reason"))
         if commit:
             write_platform(row, platform, "需人工处理", note=note)
         print(f"[{rid}][光合] 反查不命中：{hit.get('reason')}")

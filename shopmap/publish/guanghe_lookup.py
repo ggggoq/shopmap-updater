@@ -38,7 +38,7 @@ class WorkHit:
 
 
 def _norm(text: str) -> str:
-    return re.sub(r"\s+", "", text or "")
+    return re.sub(r"\s+|\ufe0f", "", text or "")
 
 
 def search_key(title: str) -> str:
@@ -71,7 +71,7 @@ def _parse_row(text: str) -> WorkHit | None:
         mm = re.search(r"(定时发布)?\s*(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2})(:\d{2})?", p)
         if mm:
             scheduled = bool(mm.group(1))
-            published = f"{mm.group(2)} {mm.group(3)}:{mm.group(4) or '00'}"
+            published = f"{mm.group(2)} {mm.group(3)}{mm.group(4) or ':00'}"
             break
     audit = ""
     for p in parts:
@@ -90,13 +90,59 @@ def _parse_row(text: str) -> WorkHit | None:
                    audit_status=audit, raw=joined, scheduled=scheduled)
 
 
-def lookup_by_title(title: str, *, since: datetime | None = None, headless: bool = True,
+def match_work(hits, title, scheduled, since):
+    """关键词只用于找候选；完整标题和本次排期/提交时间都必须匹配。"""
+    matches = {}
+    for hit in hits:
+        if not title or _norm(hit.title) != _norm(title) or not hit.published_at:
+            continue
+        if scheduled:
+            if hit.published_at[:16] != scheduled:
+                continue
+        else:
+            if not since or hit.scheduled:
+                continue
+            when = _to_dt(hit.published_at)
+            if not since.replace(second=0, microsecond=0) <= when <= since + timedelta(minutes=35):
+                continue
+        matches[hit.work_id] = hit
+    if len(matches) == 1:
+        return {"found": True, "hit": next(iter(matches.values())), "reason": "ok"}
+    return {"found": False, "reason": "多个作品的完整标题和时间均吻合" if matches
+            else "未找到完整标题和时间都吻合的作品"}
+
+
+async def _search(page, kw, btn, key):
+    await kw.fill(key)
+    await btn.click()
+    await page.wait_for_timeout(8000)
+    m = TOTAL_RE.search(await page.inner_text("body"))
+    total = int(m.group(1)) if m else None
+    hits = {}
+    rows = page.locator("table tbody tr")
+    while True:
+        before = len(hits)
+        for i in range(await rows.count()):
+            hit = _parse_row(await rows.nth(i).inner_text())
+            if hit:
+                hits[hit.work_id] = hit
+        if total is None or len(hits) >= total or len(hits) == before:
+            break
+        nxt = page.locator('.next-pagination-item[title="下一页"], button:has-text("下一页")').first
+        if not await nxt.count() or not await nxt.is_enabled():
+            break
+        await nxt.click(timeout=5000)
+        await page.wait_for_timeout(2000)
+    return total, hits
+
+
+def lookup_by_title(title: str, *, scheduled: str = "", since: datetime | None = None, headless: bool = True,
                     shot: Path | None = None, account: str = "main") -> dict:
     """同步入口（执行器是同步流程，这里包一层 asyncio.run）。"""
-    return asyncio.run(_lookup_async(title, since=since, headless=headless, shot=shot, account=account))
+    return asyncio.run(_lookup_async(title, scheduled=scheduled, since=since, headless=headless, shot=shot, account=account))
 
 
-async def _lookup_async(title: str, *, since: datetime | None = None, headless: bool = True,
+async def _lookup_async(title: str, *, scheduled: str = "", since: datetime | None = None, headless: bool = True,
                         shot: Path | None = None, account: str = "main") -> dict:
     """返回 {'found': bool, 'hit': WorkHit|None, 'total': int|None, 'reason': str}"""
     cookie = mpau_cookie("tmall", account)
@@ -128,66 +174,27 @@ async def _lookup_async(title: str, *, since: datetime | None = None, headless: 
 
             kw = page.locator('input[placeholder*="关键字"], input[placeholder*="作品ID"]').first
             if await kw.count() == 0:
+                if "login.taobao.com/" in page.url:
+                    return {"found": False, "pause_account": True, "reason": "光合登录已失效，请扫码登录"}
                 return {"found": False, "hit": None, "total": None, "reason": "作品管理页找不到搜索框，页面可能改版"}
 
-            await kw.click()
-            await kw.fill(search_key(title))
-            await page.wait_for_timeout(1500)
-
             btn = page.get_by_role("button", name="搜索").first
-            if await btn.count() > 0:
-                await btn.click()
-            else:
+            if not await btn.count():
                 return {"found": False, "hit": None, "total": None, "reason": "找不到「搜索」按钮（回车不生效，已验证）"}
-            await page.wait_for_timeout(8000)
-
-            body = await page.inner_text("body")
-            m = TOTAL_RE.search(body)
-            total = int(m.group(1)) if m else None
-
-            hits: list[WorkHit] = []
-            rows = page.locator("table tbody tr")
-            for i in range(await rows.count()):
-                parsed = _parse_row(await rows.nth(i).inner_text())
-                if parsed:
-                    hits.append(parsed)
-
+            segments = re.findall(r"[0-9A-Za-z\u4e00-\u9fff]+", title)
+            keys = dict.fromkeys(s[:12] for s in sorted(segments, key=len, reverse=True))
+            result = {"found": False, "reason": "没有可检索的标题"}
+            for key in list(keys)[:2]:
+                total, hits = await _search(page, kw, btn, key)
+                result = match_work(hits.values(), title, scheduled, since)
+                result["total"] = total
+                if result["found"]:
+                    if total is not None and len(hits) == total:
+                        break
+                    result = {"found": False, "reason": "结果列表未完整加载，暂不能确认唯一作品"}
             if shot:
                 await page.screenshot(path=str(shot), full_page=True)
-
-            # 匹配一律用去 emoji 的 key，完整标题含 emoji 时精确等值会永远不成立（实测）
-            key = search_key(title)
-            exact = [h for h in hits if search_key(h.title) == key]
-            pool = exact or [h for h in hits if key and key in _norm(h.title)]
-            if since:
-                # 只排除"明确早于本次执行开始时间"的行；取不到时间的行保留，交给上层人工判断。
-                # 不做 or pool 回退，否则会把同名的历史作品静默当成本次成功。
-                fresh = []
-                for h in pool:
-                    if not h.published_at:
-                        fresh.append(h)
-                        continue
-                    try:
-                        if _to_dt(h.published_at) >= since:
-                            fresh.append(h)
-                    except ValueError:
-                        fresh.append(h)
-                pool = fresh
-            if not pool:
-                return {
-                    "found": False,
-                    "hit": None,
-                    "total": total,
-                    "reason": f"搜索返回 {total} 个作品，但没有标题匹配「{title}」的行",
-                }
-            if len(pool) > 1:
-                def _key(h: WorkHit):
-                    try:
-                        return _to_dt(h.published_at)
-                    except (ValueError, TypeError):
-                        return datetime.min.replace(tzinfo=timezone(timedelta(hours=8)))
-                pool.sort(key=_key, reverse=True)  # 同名多条时取最新，避免命中历史作品
-            return {"found": True, "hit": pool[0], "total": total, "reason": "ok"}
+            return result
         finally:
             await ctx.close()
             await browser.close()

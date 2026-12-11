@@ -40,6 +40,14 @@ def error(panel, title: str, text: str) -> None:
     messagebox.showerror(title, text)
 
 
+def info(panel, title: str, text: str) -> None:
+    if _HEADLESS:
+        panel.log.insert("end", f"{title}：{text}\n")
+        return
+    from tkinter import messagebox
+    messagebox.showinfo(title, text)
+
+
 def warn(panel, title: str, text: str) -> None:
     """提醒：headless 写日志，否则弹模态框。"""
     if _HEADLESS:

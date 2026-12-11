@@ -116,6 +116,7 @@ class ImportStep:
         self.day = 0
         self.day_paths = [self.folder_var.get()]
         self.scans = {}
+        self.cleaned_folders = {}  # 文件夹 → 清理后剩余的路径，仅用于本批排期允许少排
         self.scan_folder = None
         self.img_var = tk.BooleanVar(value=True)
         self.ai_var = tk.BooleanVar(value=True)
@@ -201,7 +202,7 @@ class ImportStep:
     def _refresh_hint(self) -> None:
         n = sum(1 for k, v in self.checked.items() if v)
         if not self.items:
-            self.hint.set("还没有扫描", "plain")
+            self.hint.set("没有待发布视频" if self.scan_folder else "还没有扫描", "plain")
         else:
             self.hint.set(f"{len(self.items)} 个视频 · 已勾选 {n}", "plain")
         if self.day_list.exists(str(self.day)):
@@ -277,7 +278,7 @@ class ImportStep:
     def _render_rows(self) -> None:
         self._clear_rows()
         if not self.items:
-            tk.Label(self.rows.inner, text="还没有扫描", bg=T.CARD, fg=T.T4,
+            tk.Label(self.rows.inner, text="没有待发布视频" if self.scan_folder else "还没有扫描", bg=T.CARD, fg=T.T4,
                      font=T.f(13, "bold")).pack(pady=(44, 6))
             tk.Label(self.rows.inner, text="选好素材文件夹后点【扫描文件夹】，程序会按款号匹配商品",
                      bg=T.CARD, fg=T.T4, font=T.f(12.5)).pack()
@@ -294,7 +295,8 @@ class ImportStep:
             return
         seen = set()
         for i, (folder, selected) in enumerate(self.sources(), 1):
-            if not folder or Path(folder) in seen or selected == frozenset():
+            only_published = self.cleaned_folders.get(Path(folder)) == frozenset()
+            if not folder or Path(folder) in seen or (selected == frozenset() and not only_published):
                 self.app.toast(f"第 {i} 天：请选择独立文件夹，并至少保留一条素材")
                 return
             seen.add(Path(folder))
@@ -325,9 +327,29 @@ class ImportStep:
             w.redraw()
         self._refresh_hint()
 
+    def _scan_unpublished(self, folder, index):
+        items = mi.scan_folder(Path(folder).absolute())
+        keep, skipped, retained = pb.skip_published(items, index, delete=not ui.is_headless())
+        self.q.put(("cleanup", (folder, frozenset(it.abs_path for it in keep), skipped, retained)))
+        return keep
+
+    def _show_cleanup(self, folder, remaining, skipped, retained):
+        path = Path(folder)
+        if not skipped:
+            if not remaining.issubset(self.cleaned_folders.get(path, ())):
+                self.cleaned_folders.pop(path, None)
+            return
+        self.cleaned_folders[path] = remaining
+        msg = f"{folder}\n已跳过 {len(skipped)} 个已发布视频，已清理 {len(skipped) - len(retained)} 个。"
+        if retained:
+            msg += "\n未删除：" + "、".join(retained[:6])
+            if len(retained) > 6:
+                msg += f" 等 {len(retained)} 个"
+        ui.info(self, "已发布视频提醒", msg)
+
     def _scan(self) -> None:
         folder = self.folder_var.get().strip()
-        if not Path(folder).is_dir():
+        if not folder or not Path(folder).is_dir():
             ui.warn(self, "文件夹不可达", folder)
             return
         if self._scanning:
@@ -342,7 +364,7 @@ class ImportStep:
 
         def work():
             try:
-                items = mi.scan_folder(Path(folder))
+                items = self._scan_unpublished(folder, pb.existing_index())
                 self.q.put(("log", f"扫到 {len(items)} 个视频，正在查「商品对应表」…"))
                 goods = mi.resolve_goods(
                     items, progress=lambda i, n, kh: self.q.put(("scan_prog", (i, n, kh))))
@@ -645,6 +667,10 @@ class ImportStep:
                     self.btn_next.state(["!disabled"])
                 elif kind == "scanned":
                     self._apply_scan(payload)
+                elif kind == "cleanup":
+                    self._show_cleanup(*payload)
+                elif kind == "schedule_scanned":
+                    self.app.sched_step._confirm_scan(*payload)
                 elif kind == "preview":
                     self.app.sched_step._set_busy("")
                     if self.app.sched_step.inputs_changed():
@@ -950,6 +976,7 @@ class SchedStep:
         def scan():
             try:
                 groups, seen = [], set()
+                index = pb.existing_index()
                 for i, (folder, selected) in enumerate(sources, 1):
                     path = Path(folder)
                     if not folder or not path.is_dir():
@@ -958,7 +985,7 @@ class SchedStep:
                     if real in seen:
                         raise pb.BatchError(f"第 {i} 天重复使用文件夹：{folder}")
                     seen.add(real)
-                    items = mi.scan_folder(path)
+                    items = self.import_step._scan_unpublished(folder, index)
                     if selected is not None:
                         items = [it for it in items if it.abs_path in selected]
                     groups.append((folder, items))
@@ -966,7 +993,7 @@ class SchedStep:
                 self.import_step.q.put(("log", f"读取文件夹失败：{exc}"))
                 self.import_step.q.put(("schedule_error", ("读取文件夹失败", exc)))
                 return
-            self.app._ui(lambda: self._confirm_scan(groups, per_day, base))
+            self.import_step.q.put(("schedule_scanned", (groups, per_day, base, index)))
 
         threading.Thread(target=scan, daemon=True).start()
 
@@ -981,17 +1008,23 @@ class SchedStep:
     def inputs_changed(self):
         return self._inputs != (self.import_step.sources(), self.n_var.get(), self.date_var.get())
 
-    def _confirm_scan(self, groups, per_day, base) -> None:
+    def _confirm_scan(self, groups, per_day, base, index) -> None:
+        cleaned = {folder for folder, _ in groups if Path(folder) in self.import_step.cleaned_folders}
         extra = []
         for i, (folder, items) in enumerate(groups, 1):
             chk = pb.check_count(len(items), per_day)
-            if not chk["enough"]:
+            if not chk["enough"] and folder not in cleaned:
                 self._set_busy("")
                 self.app.status_done("视频不足")
                 ui.error(self.import_step, f"第 {i} 天视频不足", f"{folder}\n{chk['message']}")
                 return
             if chk["kind"] == "over":
                 extra.append(f"第 {i} 天：{len(items)} 条")
+        if not any(items for _, items in groups):
+            self._set_busy("")
+            self.summary.configure(text="没有待排期的视频")
+            self.app.status_done("没有待排期的视频")
+            return
         if extra and not ui.confirm(self.import_step, "确认取前几条",
                                    "；".join(extra) + f"\n各文件夹只取前 {per_day} 条可排视频，是否继续？"):
             self._set_busy("")
@@ -999,10 +1032,10 @@ class SchedStep:
             return
         _save_state({"folder": groups[0][0], "per_day": per_day, "base_date": base})
         self.app.status("生成排期：扫文件夹 → 查对应表 → 算时间 → 取预览图…")
-        threading.Thread(target=self._worker, args=(groups, per_day, base), daemon=True
+        threading.Thread(target=self._worker, args=(groups, per_day, base, index, cleaned), daemon=True
                          ).start()
 
-    def _worker(self, groups: list, per_day: int, base: str) -> None:
+    def _worker(self, groups: list, per_day: int, base: str, index, cleaned) -> None:
         q = self.import_step.q
         try:
             items = [item for _, videos in groups for item in videos]
@@ -1010,7 +1043,7 @@ class SchedStep:
             goods = mi.resolve_goods(
                 items, progress=lambda i, n, kh: q.put(("scan_prog", (i, n, kh))))
             mi.annotate(items, goods)
-            res = pb.build_days(groups, per_day, base)
+            res = pb.build_days(groups, per_day, base, index, cleaned_folders=cleaned)
             # 只读回本批要排的这些行
             kuanhaos = [p.get("款号", "") for p in res["plan"]]
             imgs = thumbs.prepare_cover(kuanhaos, 96, 128)
@@ -1228,7 +1261,7 @@ class SchedPreview(T.Modal):
         columns = max(4, self._cw // 150)
         per_day = self.res.get("per_day", n)
         for i, caption in enumerate(["全部天数"] + [
-                f"{day['label']}\n{Path(day['folder']).name[:12]} · {per_day} 条"
+                f"{day['label']}\n{Path(day['folder']).name[:12]} · {day.get('count', per_day)} 条"
                 for day in self.days]):
             b = tk.Button(nav, text=caption, relief="flat", font=T.f(10), bd=0, cursor="hand2",
                           command=lambda day=i: self._filter_day(day),

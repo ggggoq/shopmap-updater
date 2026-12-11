@@ -31,27 +31,10 @@ def _split_published(rows: list[dict]) -> tuple[list[dict], list[dict]]:
     任一平台有作品id 就当这行已经发过，不再读进清单（用户要求：
     之前已发布过的行不要读取）。列不存在时按未发布处理，不误删。
     """
-    from .settings import PLATFORM_FIELD
-
-    ids = [(PLATFORM_FIELD.get(p) or {}).get("workid") for p in ("tmall", "douyin")]
-    ids = [i for i in ids if i]
     keep, done = [], []
     for r in rows:
-        cells = r.get("cells") or {}
-        hit = False
-        for i in ids:
-            val = dws_text(cells.get(i))
-            if val:
-                hit = True
-                break
-        (done if hit else keep).append(r)
+        (done if ex.dws.published_work_id(r) else keep).append(r)
     return keep, done
-
-
-def dws_text(val) -> str:
-    from . import dws_client
-
-    return (dws_client.cell_to_text(val) or "").strip()
 
 
 class _Tee(io.TextIOBase):

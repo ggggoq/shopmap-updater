@@ -15,7 +15,7 @@ import time
 from datetime import datetime, timedelta, timezone
 
 from .. import dws_client as _dws
-from ..settings import MAIN_FIELD, MAIN_TABLE_ID
+from ..settings import MAIN_FIELD, MAIN_TABLE_ID, PLATFORM_FIELD
 
 # 与原 publish_executor/dws_client.py 同名，便于 executor 直接沿用
 _cell_to_text = _dws.cell_to_text
@@ -35,6 +35,16 @@ def row_value(row: dict, key: str) -> str:
     """按**列名**取单元格文本（列名 → fieldId 走 MAIN_FIELD）。"""
     fid = MAIN_FIELD.get(key, "")
     return _cell_to_text((row.get("cells") or {}).get(fid)).strip()
+
+
+def published_work_id(row: dict) -> str:
+    cells = row.get("cells") or {}
+    for platform in ("tmall", "douyin"):
+        field = PLATFORM_FIELD[platform]["workid"]
+        value = _cell_to_text(cells.get(field)).strip()
+        if value:
+            return value
+    return ""
 
 
 def existing_field_ids(*, force: bool = False) -> set[str]:
