@@ -12,8 +12,8 @@ from __future__ import annotations
 from datetime import timedelta
 from pathlib import Path
 
-from ..settings import MAIN_FIELD, MAIN_TABLE_ID
-from ..material_importer import path_key as _norm
+from ..settings import MAIN_FIELD, MAIN_TABLE_ID, PLATFORM_FIELD
+from ..material_importer import is_invalid_ai_text, path_key as _norm
 from . import rowstore as dws
 from . import schedule as sched
 
@@ -207,6 +207,20 @@ def skip_published(items, index, *, delete):
     return keep, skipped, retained
 
 
+def _is_tmall_in_flight(row: dict) -> bool:
+    """已提交光合正在核对/发布中的行，不能再卷入排期改写定时时间（会破坏复查指纹）。"""
+    if not row:
+        return False
+    cells = row.get("cells") or {}
+    pf = PLATFORM_FIELD["tmall"]
+    status = dws._cell_to_text(cells.get(pf["status"])).strip()
+    note = dws._cell_to_text(cells.get(pf["fail"])).strip()
+    return (
+        (status == "发布中" and note.startswith("光合提交起点 "))
+        or (status == "需人工处理" and note.startswith("光合提交结果待核对："))
+    )
+
+
 def build_from_scan(videos, per_day: int, base_date: str | None = None,
                     existing: dict | None = None) -> dict:
     """按**文件夹扫描结果**生成排期——不要求先导入主表。
@@ -238,6 +252,9 @@ def build_from_scan(videos, per_day: int, base_date: str | None = None,
         if ex.get("workid"):
             skipped.append((it.kuanhao or it.name, "已发过（表里有作品id）"))
             continue
+        if _is_tmall_in_flight(ex.get("row") or {}):
+            skipped.append((it.kuanhao or it.name, "已提交光合待核对（不重复排期）"))
+            continue
         g = it.goods or {}
         if not g.get("光合商品ID"):
             skipped.append((it.kuanhao or it.name, "缺光合商品ID"))
@@ -268,12 +285,13 @@ def build_from_scan(videos, per_day: int, base_date: str | None = None,
         p["视频"] = it.abs_path
         p["标题"] = (g.get("商品标题") or it.name or "").strip()
         p["待建行"] = not bool(ex.get("rid"))
-        # 上次可能已经建行，但在上传主图/生成文案前退出。
+        # 只要已有行还没发过，且图片列为空或文案为空/含 AI 缺图报错句，
+        # 无论以前是否写过定时发布，都应允许补传主图并重跑 AI。
         old = ex.get("row") or {}
-        unscheduled = bool(old) and not dws.row_value(old, "定时发布")
-        p["待补主图"] = unscheduled and not (old.get("cells") or {}).get(MAIN_FIELD["图片"])
-        p["待补文案"] = unscheduled and not any(
-            dws.row_value(old, field) for field in ("标题", "正文", "话题"))
+        has_pic = bool((old.get("cells") or {}).get(MAIN_FIELD["图片"]))
+        texts = [dws.row_value(old, field) for field in ("标题", "正文", "话题")] if old else []
+        p["待补主图"] = bool(old) and not has_pic
+        p["待补文案"] = bool(old) and (not any(texts) or any(is_invalid_ai_text(t) for t in texts))
         dy_ok = bool(g.get("抖音商品ID")) and bool(g.get("小黄车标题"))
         p["抖音可发"] = dy_ok
         p["抖音原因"] = "" if dy_ok else ("缺小黄车标题" if g.get("抖音商品ID") else "缺抖音商品")

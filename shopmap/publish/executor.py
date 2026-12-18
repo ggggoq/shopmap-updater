@@ -179,9 +179,14 @@ def plan_for(row: dict, platform: str, *, ignore_status: bool = False) -> dict:
         plan["reason"] = "标题为空——先在表里「点击生成」"
         return plan
 
-    plan["note"] = ""
+    from ..material_importer import is_invalid_ai_text
     desc = dws.row_value(row, "正文")
     tags = dws.row_value(row, "话题").strip()
+    if any(is_invalid_ai_text(v) for v in (title, desc, tags)):
+        plan["reason"] = "标题/正文/话题是 AI 缺图报错文本，请先补传主图并重新生成文案"
+        return plan
+
+    plan["note"] = ""
     if desc and ("#" in desc or "＃" in desc) and tags:
         plan["note"] = "正文已自带 # 话题，将忽略话题列，避免重复堆两套"
 

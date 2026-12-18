@@ -650,6 +650,7 @@ class ImportStep:
                     need_image.update(need)
                     need_ai.extend(need)
                 videos_by_rid = {p["recordId"]: p.get("视频", "") for p in plan if p.get("recordId") and p.get("视频")}
+                self.q.put(("log", f"媒体检查：待建行 {len(pend)} 条，待补主图 {len(need_image)} 条，待补文案 {len(need_ai)} 条"))
                 media_summary = {}
                 if need_image or need_ai:
                     stage = "上传主图及提交 AI 任务"
@@ -1079,7 +1080,7 @@ class SchedStep:
         return self._inputs != (self.import_step.sources(), self.n_var.get(), self.date_var.get())
 
     def _confirm_scan(self, groups, per_day, base, index) -> None:
-        if self.app.workers.stop.is_set():
+        if self.app.workers.stop.is_set() is True:
             return
         cleaned = {folder for folder, _ in groups if Path(folder) in self.import_step.cleaned_folders}
         extra = []

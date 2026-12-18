@@ -50,6 +50,20 @@ SEQ_RE = re.compile(r"\((\d+)\)\s*$")
 
 VIDEO_EXTS = (".mp4", ".mov", ".m4v")
 
+# 钉钉表格 AI 字段在「图片」列为空或损坏时自动生成的报错占位文本。
+INVALID_AI_TEXT_MARKERS = (
+    "请你提供有效的图片",
+    "请提供有效的图片",
+    "以便我为您进行图片理解",
+    "无法识别图片",
+    "未检测到有效图片",
+)
+
+
+def is_invalid_ai_text(text: str | None) -> bool:
+    s = (text or "").strip()
+    return bool(s) and any(marker in s for marker in INVALID_AI_TEXT_MARKERS)
+
 # 三个平台的「失败原因」列。
 # 小红书 2026-11-30 起改为手动发布，程序不再负责它，
 # 所以**不往小红书那列写任何东西**（更新行时顺手清空旧内容，免得留过时信息误导人工发布）。

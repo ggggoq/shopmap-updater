@@ -67,6 +67,50 @@ class ImportRecoveryTest(TestCase):
         self.assertTrue(first["待补主图"] and first["待补文案"])
         self.assertFalse(second["待补主图"] or second["待补文案"])
 
+    def test_scheduled_row_missing_pic_or_invalid_ai_copy_still_repairs_media_and_ai(self):
+        self.rows[0]["cells"].update({
+            mi.MAIN_FIELD["定时发布"]: "2030-01-01T07:00:00+08:00",
+            mi.MAIN_FIELD["标题"]: "请你提供有效的图片，以便我为您进行图片理解。",
+            mi.MAIN_FIELD["正文"]: "请你提供有效的图片，以便我为您进行图片理解。",
+            mi.MAIN_FIELD["话题"]: "请你提供有效的图片，以便我为您进行图片理解。",
+        })
+        self.rows[1]["cells"].update({
+            mi.MAIN_FIELD["定时发布"]: "2030-01-01T07:30:00+08:00",
+            mi.MAIN_FIELD["图片"]: [{"fileToken": "pic"}],
+            mi.MAIN_FIELD["标题"]: "正常标题",
+        })
+        self.read.return_value = self.rows
+        first, second = batch.build_from_scan(self.items, 2, "2030-01-02")["plan"]
+        self.assertTrue(first["待补主图"])
+        self.assertTrue(first["待补文案"])
+        self.assertFalse(second["待补主图"])
+        self.assertFalse(second["待补文案"])
+
+    def test_tmall_in_flight_rows_skipped_from_reschedule_and_invalid_ai_blocked_in_publish(self):
+        from shopmap.publish import executor as ex
+        from shopmap.settings import PLATFORM_FIELD
+
+        pf = PLATFORM_FIELD["tmall"]
+        self.rows[0]["cells"].update({
+            pf["status"]: "需人工处理",
+            pf["fail"]: "光合提交结果待核对：光合提交起点 2026-12-18 13:37 [231cc3255706e657]",
+        })
+        self.read.return_value = self.rows
+        res = batch.build_from_scan(self.items, 1, "2030-01-02")
+        self.assertEqual([p["recordId"] for p in res["plan"]], ["r1"])
+        self.assertTrue(any("待核对" in reason for _, reason in res["skipped"]))
+
+        bad_row = {
+            "recordId": "r_bad",
+            "cells": {
+                mi.MAIN_FIELD["视频路径"]: r"C:\demo.mp4",
+                mi.MAIN_FIELD["标题"]: "请你提供有效的图片，以便我为您进行图片理解。",
+            },
+        }
+        plan = ex.plan_for(bad_row, "tmall", ignore_status=True)
+        self.assertEqual(plan["action"], "skip")
+        self.assertIn("AI 缺图报错", plan["reason"])
+
 
 class PathQueryTest(TestCase):
     def test_empty_intermediate_page_and_invalid_response(self):
