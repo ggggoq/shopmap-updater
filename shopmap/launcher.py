@@ -721,7 +721,7 @@ def main() -> int:
             return run_once()
         if "--install-tmall-recheck" in sys.argv:
             from .publish.recheck import ensure_task
-            ensure_task()
+            ensure_task(resume=True)
             return 0
         if "--selftest" in sys.argv:
             return _selftest()
@@ -740,18 +740,38 @@ def main() -> int:
             return _gui_run(sys.argv)
         from .settings import app_dir, chromium_path, work_dir
         work_dir().mkdir(parents=True, exist_ok=True)
-        from .app import App
-        app = App()
-        from .publish.recheck import ensure_task
+        from .process_state import GuiInstance
+        instance = GuiInstance()
+        if not instance.acquire_or_restore():
+            return 0
+        app = None
         try:
-            ensure_task()
-        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
-            from tkinter import messagebox
-            messagebox.showwarning("光合自动复查未启用", str(exc), parent=app)
-        if not chromium_path():
-            # 不阻断：界面里点【准备浏览器】即可
-            pass
-        app.mainloop()
+            from .app import App
+            from .lifecycle import CloseController
+            from .publish.recheck import ensure_task, pause_task
+            app = App()
+            def register_recheck():
+                try:
+                    ensure_task(resume=True, state=instance.state)
+                except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                    from tkinter import messagebox
+                    app._ui(lambda message=str(exc): messagebox.showwarning(
+                        "光合自动复查未启用", message, parent=app))
+            registration = app.workers.start(register_recheck, name="启用光合复查")
+            def pause_recheck():
+                instance.state.pause()
+                # 注册先完成，再暂停，防止注册晚返回把刚禁用的任务重新启用。
+                if registration is not None:
+                    registration.join()
+                pause_task(instance.state)
+            app.close_controller = CloseController(
+                app, instance, pause=pause_recheck,
+                idle=instance.state.recheck_idle)
+            app.mainloop()
+        finally:
+            if app is not None and app.close_controller is not None:
+                app.close_controller.dispose()
+            instance.close()
         return 0
     except Exception as exc:  # noqa: BLE001
         from . import diag

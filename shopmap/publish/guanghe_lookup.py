@@ -156,9 +156,10 @@ async def _lookup_async(title: str, *, scheduled: str = "", since: datetime | No
             headless=headless,
             args=["--no-proxy-server", "--disable-blink-features=AutomationControlled"],
         )
-        ctx = await browser.new_context(storage_state=storage, viewport={"width": 1440, "height": 900})
-        page = await ctx.new_page()
+        ctx = None
         try:
+            ctx = await browser.new_context(storage_state=storage, viewport={"width": 1440, "height": 900})
+            page = await ctx.new_page()
             for attempt in range(2):
                 try:
                     await page.goto(GUANGHE_WORKS_URL, wait_until="domcontentloaded", timeout=45000)
@@ -196,8 +197,11 @@ async def _lookup_async(title: str, *, scheduled: str = "", since: datetime | No
                 await page.screenshot(path=str(shot), full_page=True)
             return result
         finally:
-            await ctx.close()
-            await browser.close()
+            try:
+                if ctx is not None:
+                    await ctx.close()
+            finally:
+                await browser.close()
 
 
 def _to_dt(text: str) -> datetime:

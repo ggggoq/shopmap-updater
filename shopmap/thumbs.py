@@ -28,28 +28,32 @@ def _src_file(kuanhao: str) -> Path | None:
     return None
 
 
-def _fetch_src(kuanhao: str, log=None) -> Path | None:
-    """本地没有就从抖店目录现下一张。"""
+def _fetch_src(kuanhao: str, log=None, video_path=None) -> Path | None:
+    """本地没有就从抖店目录现下一张，仍没有时从视频抽帧兜底。"""
     try:
         from . import material_importer as mi
         pics = mi.catalog_pics(auto_fetch=False)
         url = (pics or {}).get(kuanhao, "")
-        if not url:
-            return None
-        if log:
-            log(f"  正在下载款号 {kuanhao} 的主图…")
-        return mi.download_pic(kuanhao, url)
+        if url:
+            if log:
+                log(f"  正在下载款号 {kuanhao} 的主图…")
+            p = mi.download_pic(kuanhao, url, log=log)
+            if p is not None:
+                return p
+        if video_path:
+            return mi.extract_video_frame(video_path, kuanhao, log=log)
+        return None
     except Exception:
         return None
 
 
-def thumb(kuanhao: str, size: int = THUMB_SIZE, log=None) -> Path | None:
+def thumb(kuanhao: str, size: int = THUMB_SIZE, log=None, *, video_path=None) -> Path | None:
     """返回缩略图 PNG 路径；拿不到图返回 None（预览窗会用占位图）。"""
     kh = (kuanhao or "").strip().upper()
     if not kh:
         return None
     key = f"{kh}_{size}"
-    if key in _cache:
+    if key in _cache and _cache[key] is not None:
         return _cache[key]
 
     out = work_dir() / "thumbs" / f"{key}.png"
@@ -57,15 +61,13 @@ def thumb(kuanhao: str, size: int = THUMB_SIZE, log=None) -> Path | None:
         _cache[key] = out
         return out
 
-    src = _src_file(kh) or _fetch_src(kh, log=log)
+    src = _src_file(kh) or _fetch_src(kh, log=log, video_path=video_path)
     if not src:
-        _cache[key] = None
         return None
 
     try:
         from PIL import Image
     except Exception:
-        _cache[key] = None
         return None
 
     try:
@@ -79,12 +81,12 @@ def thumb(kuanhao: str, size: int = THUMB_SIZE, log=None) -> Path | None:
         _cache[key] = out
         return out
     except Exception:
-        _cache[key] = None
         return None
 
 
-def prepare(kuanhaos: list[str], size: int = THUMB_SIZE, log=None) -> dict:
+def prepare(kuanhaos: list[str], size: int = THUMB_SIZE, log=None, *, videos: dict | None = None) -> dict:
     """批量生成（同款号只做一次），返回 {款号: 路径或 None}。"""
+    videos = videos or {}
     out: dict[str, Path | None] = {}
     todo = []
     for kh in kuanhaos:
@@ -92,29 +94,28 @@ def prepare(kuanhaos: list[str], size: int = THUMB_SIZE, log=None) -> dict:
         if kh and kh not in out and kh not in todo:
             todo.append(kh)
     for kh in todo:
-        out[kh] = thumb(kh, size, log=log)
+        out[kh] = thumb(kh, size, log=log, video_path=videos.get(kh))
     return out
 
-def cover(kuanhao: str, w: int, h: int, log=None) -> Path | None:
+
+def cover(kuanhao: str, w: int, h: int, log=None, *, video_path=None) -> Path | None:
     """按 object-fit:cover 裁成 w×h（排期弹窗 96×128、检查内容 124×165 用）。"""
     kh = (kuanhao or "").strip().upper()
     if not kh:
         return None
     key = f"{kh}_{w}x{h}"
-    if key in _cache:
+    if key in _cache and _cache[key] is not None:
         return _cache[key]
     out = work_dir() / "thumbs" / f"{key}.png"
     if out.is_file() and out.stat().st_size > 512:
         _cache[key] = out
         return out
-    src = _src_file(kh) or _fetch_src(kh, log=log)
+    src = _src_file(kh) or _fetch_src(kh, log=log, video_path=video_path)
     if not src:
-        _cache[key] = None
         return None
     try:
         from PIL import Image
     except Exception:
-        _cache[key] = None
         return None
     try:
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -129,16 +130,18 @@ def cover(kuanhao: str, w: int, h: int, log=None) -> Path | None:
         _cache[key] = out
         return out
     except Exception:
-        _cache[key] = None
         return None
 
 
-def prepare_cover(kuanhaos: list[str], w: int, h: int, log=None) -> dict:
+def prepare_cover(kuanhaos: list[str], w: int, h: int, log=None, *, videos: dict | None = None) -> dict:
+    from .lifecycle import checkpoint
+    videos = videos or {}
     out: dict[str, Path | None] = {}
     for kh in kuanhaos:
+        checkpoint()
         kh = (kh or "").strip().upper()
         if kh and kh not in out:
-            out[kh] = cover(kh, w, h, log=log)
+            out[kh] = cover(kh, w, h, log=log, video_path=videos.get(kh))
     return out
 
 def rounded(path, w: int, h: int, r: int) -> "Path | None":

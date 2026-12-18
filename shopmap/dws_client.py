@@ -102,8 +102,9 @@ def kill_process_tree(pid: int) -> None:
 
 
 def run_process_tree(cmd: list[str], *, timeout: int, env: dict | None = None) -> subprocess.CompletedProcess:
-    """以关闭 stdin + 超时杀进程树的方式运行外部命令，彻底杜绝 .cmd/子进程卡死不返回。"""
-    proc = subprocess.Popen(
+    """用独占 Job 运行 wrapper，确认其后代全部结束后才返回。"""
+    from .owned_process import run as run_owned
+    return run_owned(
         cmd,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
@@ -113,26 +114,8 @@ def run_process_tree(cmd: list[str], *, timeout: int, env: dict | None = None) -
         errors="replace",
         env=env if env is not None else clean_env(),
         creationflags=NO_WINDOW,
+        timeout=timeout,
     )
-    try:
-        stdout, stderr = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        kill_process_tree(proc.pid)
-        try:
-            proc.kill()
-        except OSError:
-            pass
-        try:
-            proc.communicate(timeout=5)
-        except Exception:
-            for stream in (proc.stdout, proc.stderr):
-                try:
-                    if stream is not None:
-                        stream.close()
-                except OSError:
-                    pass
-        raise subprocess.TimeoutExpired(cmd, timeout) from None
-    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 
 def _subcommand_key(args: list[str]) -> tuple[str, ...]:

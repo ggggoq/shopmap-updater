@@ -666,6 +666,9 @@ def execute_row(row: dict, *, mode: str, commit: bool, confirm_public: bool,
     rid = row["recordId"]
     outs = {}
     for key in PLATFORM_ORDER:
+        from ..lifecycle import stopping
+        if stopping():
+            break
         if platforms is not None and key not in platforms:
             continue
         try:

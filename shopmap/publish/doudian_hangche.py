@@ -433,9 +433,10 @@ async def run(video: str, goods_id: str = "", xhc_title: str = "", title: str = 
             headless=False,
             args=["--no-proxy-server", "--disable-blink-features=AutomationControlled"],
         )
-        ctx = await browser.new_context(storage_state=storage, viewport={"width": 1700, "height": 1050})
-        page = await ctx.new_page()
+        ctx = None
         try:
+            ctx = await browser.new_context(storage_state=storage, viewport={"width": 1700, "height": 1050})
+            page = await ctx.new_page()
             await page.goto(SHORT_VIDEO_URL, wait_until="domcontentloaded", timeout=60000)
             await asyncio.sleep(8)
             emit("1. 已打开抖店短视频运营")
@@ -599,8 +600,6 @@ async def run(video: str, goods_id: str = "", xhc_title: str = "", title: str = 
             else:
                 emit("16. dry-run：未点击「发布」，不消耗挂车额度")
 
-            await ctx.close()
-            await browser.close()
             return 0
         except Exception as e:
             import traceback
@@ -611,12 +610,13 @@ async def run(video: str, goods_id: str = "", xhc_title: str = "", title: str = 
                 await page.screenshot(path=str(SHOT_DIR / "doudian_hangche_error.png"))
             except Exception:
                 pass
-            try:
-                await ctx.close()
-                await browser.close()
-            except Exception:
-                pass
             return 9
+        finally:
+            try:
+                if ctx is not None:
+                    await ctx.close()
+            finally:
+                await browser.close()
 
 
 def publish_sync(**kw) -> dict:

@@ -13,9 +13,11 @@ import queue
 import os
 import threading
 import tkinter as tk
+from pathlib import Path
+from tkinter import filedialog
 from typing import Callable
 
-from . import diag, env_check
+from . import diag, env_check, runlog
 from . import theme as T
 from . import ui_mode as ui
 from .update_notice import UpdateNotice
@@ -23,6 +25,7 @@ from .gui import MapStep
 from .importer_gui import ImportStep, SchedStep
 from .publish_gui import PublishPanel
 from .review_gui import ReviewStep
+from .lifecycle import Workers, checkpoint
 
 NAV = [("home", "首页", "⌂", None), ("map", "商品对照表", "①", 2),
        ("import", "素材导入", "②", 3), ("review", "检查内容", "✎", 5),
@@ -454,8 +457,8 @@ class EnvStep:
                     self.app.toast(message)
                 else:
                     ui.error(self.app, "钉钉主表 · 只读测试", message)
-            self.app.after(0, finish)
-        threading.Thread(target=work, daemon=True).start()
+            self.app._ui(finish)
+        self.app.workers.start(work, name="测试钉钉读表")
 
     def recheck(self) -> None:
         if self._busy:
@@ -494,6 +497,7 @@ class EnvStep:
             self.app._ui(apply_snap)
             if err is not None or ui.is_headless():
                 return
+            checkpoint()
 
             by = {name: ok for name, ok, _detail, _must in snap.get("items", [])}
             if not by.get("mpau", False):
@@ -520,7 +524,7 @@ class EnvStep:
 
             self.app._ui(apply_tmall)
 
-        threading.Thread(target=work, daemon=True).start()
+        self.app.workers.start(work, name="环境自检")
 
     def login_douyin(self) -> None:
         self.app.status("正在打开抖店登录窗口（浏览器启动约 5~10 秒）…")
@@ -553,7 +557,7 @@ class EnvStep:
 
             self.app._ui(apply)
 
-        threading.Thread(target=work, daemon=True).start()
+        self.app.workers.start(work, name="抖店扫码登录")
 
     def install_browser(self) -> None:
         self.app.status("正在准备浏览器运行时（Chromium）…")
@@ -571,7 +575,7 @@ class EnvStep:
             self.app._ui(lambda: (self.app.status_done("浏览器准备完成" if ok else "浏览器准备失败"),
                                   self.recheck()))
 
-        threading.Thread(target=work, daemon=True).start()
+        self.app.workers.start(work, name="准备浏览器")
 
     def login_tmall(self) -> None:
         self.app.status("正在打开光合登录窗口，请在浏览器里扫码…")
@@ -594,7 +598,7 @@ class EnvStep:
                 self.app.status_done("光合登录成功" if ok else "光合登录失败")
             self.app._ui(apply)
 
-        threading.Thread(target=work, daemon=True).start()
+        self.app.workers.start(work, name="光合扫码登录")
 
     def next_step(self) -> None:
         if self.app.plat.get("tmall") and not self._tmall_ok:
@@ -691,6 +695,8 @@ class App(tk.Tk):
 
     def __init__(self) -> None:
         super().__init__()
+        self.workers = Workers()
+        self.close_controller = None
         self.title("馋嘴狗 · 一键分发工具")
         max_w, max_h = self.maxsize()
         self.minsize(min(1120, max_w), min(720, max_h))
@@ -765,11 +771,18 @@ class App(tk.Tk):
 
         self.after(60, self._pump_ui)
         self.update_notice = UpdateNotice(self, self.rail.footer)
+        tk.Frame(self.rail.footer, bg="#F2F3F8", height=1).pack(fill="x", padx=4, pady=(8, 6))
+        self.btn_export_log = T.Btn(self.rail.footer, "导出当前日志", self.export_current_log,
+                                    kind="ghost", size="sm")
+        self.btn_export_log.pack(fill="x", padx=4)
+        runlog.record("系统", "主窗口已就绪")
         self.show(1)
         self.after(300, self.env_step.recheck)
 
     # ---------- 步骤切换 ----------
     def show(self, n: int) -> None:
+        if self.workers.stop.is_set():
+            return
         if n >= 5 and self.sched_step.writing:
             self.toast("正在写入本批排期，核对完成后即可检查或发布")
             return
@@ -873,7 +886,7 @@ class App(tk.Tk):
         self._ui(apply)
 
     def status_idle(self) -> None:
-        if getattr(self, "_foot_busy", False):
+        if self.workers.stop.is_set() or getattr(self, "_foot_busy", False):
             return
         try:
             self.foot.set(f"第 {self._step} / 7 步 · {STEPS[self._step - 1]}",
@@ -885,6 +898,8 @@ class App(tk.Tk):
         ui.error(self, "界面操作失败", diag.body(exc, "界面操作失败"))
 
     def _ui(self, fn) -> None:
+        if self.workers.stop.is_set():
+            return
         if threading.current_thread() is threading.main_thread():
             try:
                 fn()
@@ -897,6 +912,8 @@ class App(tk.Tk):
         try:
             while True:
                 fn = self._uiq.get_nowait()
+                if self.workers.stop.is_set():
+                    continue
                 try:
                     fn()
                 except Exception as exc:
@@ -904,6 +921,32 @@ class App(tk.Tk):
         except queue.Empty:
             pass
         self.after(60, self._pump_ui)
+
+    # ---------- 导出当批日志 ----------
+    def export_current_log(self, dest: str | Path | None = None) -> Path | None:
+        """导出当批运行日志（默认保存到桌面，供排查修复 bug 使用）。"""
+        target = Path(dest) if dest else None
+        if target is None:
+            initial_dir = str(diag.error_folder())
+            chosen = filedialog.asksaveasfilename(
+                parent=self,
+                title="导出当前批次运行日志",
+                initialdir=initial_dir,
+                initialfile=runlog.default_export_name(),
+                defaultextension=".txt",
+                filetypes=[("文本日志", "*.txt"), ("所有文件", "*.*")],
+            )
+            if not chosen:
+                return None
+            target = Path(chosen)
+        try:
+            info = runlog.export_current_batch(target)
+        except Exception as exc:  # noqa: BLE001
+            ui.error(self, "导出日志失败", diag.body(exc, "导出当前日志"))
+            return None
+        self.foot.set(f"已导出当前日志：{info['path']}")
+        self.toast(f"已导出当前日志：{info['path'].name}")
+        return info["path"]
 
     # ---------- toast ----------
     def toast(self, msg: str) -> None:

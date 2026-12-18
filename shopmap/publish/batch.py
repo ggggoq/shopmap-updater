@@ -184,6 +184,8 @@ def skip_published(items, index, *, delete):
     """只清理本次扫描到、且在主表唯一匹配到作品 ID 的文件。"""
     keep, skipped, retained = [], [], []
     for item in items:
+        from ..lifecycle import checkpoint
+        checkpoint()
         entry = index.get(_norm(item.abs_path), {})
         if not entry.get("workid") or entry.get("ambiguous"):
             keep.append(item)
@@ -321,6 +323,8 @@ def build_days(groups, per_day: int, base_date: str, existing=None, *, cleaned_f
 def write_reviewed_plan(plan, keyword_pairs, ai_pairs):
     """一次提交各行确认的列，再向服务端独立读取，按 recordId 核对而非按返回顺序。"""
     from .. import activity, ailabel, dws_client as api
+    from ..lifecycle import checkpoint
+    checkpoint()
 
     time_field = MAIN_FIELD["定时发布"]
     keywords, labels = dict(keyword_pairs), dict(ai_pairs)
@@ -330,6 +334,15 @@ def write_reviewed_plan(plan, keyword_pairs, ai_pairs):
         raise BatchError("排期里有重复或未建行的记录，请重新生成预览")
     if (keywords.keys() | labels.keys()) - set(ids):
         raise BatchError("批量设置与排期记录不一致，请重新生成预览")
+    if len(plan) > api.WRITE_CHUNK:
+        written = 0
+        for start in range(0, len(plan), api.WRITE_CHUNK):
+            group = plan[start:start + api.WRITE_CHUNK]
+            group_ids = {r["recordId"] for r in group}
+            written += write_reviewed_plan(
+                group, [(k, v) for k, v in keywords.items() if k in group_ids],
+                [(k, v) for k, v in labels.items() if k in group_ids])["written"]
+        return {"written": written, "verified": True}
     stored = {}
     if labels and ailabel.FIELD:
         stored = {r["recordId"]: ailabel.current(r) for r in

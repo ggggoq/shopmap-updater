@@ -30,6 +30,8 @@ EXCLUDES = [
     "multi_platform_auto_upload",
 ]
 HIDDEN = [
+    "shopmap.lifecycle", "shopmap.process_state", "shopmap.windows_tray",
+    "shopmap.owned_process", "shopmap.runlog", "shopmap.publish.recheck",
     "shopmap.launcher", "shopmap.app", "shopmap.theme",
     "shopmap.gui", "shopmap.importer_gui", "shopmap.datepicker",
     "shopmap.updater", "shopmap.map_client", "shopmap.catalog",

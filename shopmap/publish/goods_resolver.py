@@ -83,9 +83,10 @@ async def _resolve(name_keyword: str, goods_no: str) -> dict:
             headless=True,
             args=["--no-proxy-server", "--disable-blink-features=AutomationControlled"],
         )
-        ctx = await browser.new_context(storage_state=storage, viewport={"width": 1700, "height": 1050})
-        page = await ctx.new_page()
+        ctx = None
         try:
+            ctx = await browser.new_context(storage_state=storage, viewport={"width": 1700, "height": 1050})
+            page = await ctx.new_page()
             await page.goto(GOODS_LIST_URL, wait_until="domcontentloaded", timeout=90000)
             await asyncio.sleep(9)
 
@@ -132,8 +133,11 @@ async def _resolve(name_keyword: str, goods_no: str) -> dict:
             return {"ok": True, "id": rows[0]["id"], "candidates": rows,
                     "reason": f"按货号 {goods_no} 唯一命中：{rows[0]['title'][:60]}"}
         finally:
-            await ctx.close()
-            await browser.close()
+            try:
+                if ctx is not None:
+                    await ctx.close()
+            finally:
+                await browser.close()
 
 
 def resolve_by_name_and_no(name_keyword: str, goods_no: str) -> dict:

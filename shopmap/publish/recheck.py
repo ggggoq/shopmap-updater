@@ -1,8 +1,6 @@
 """光合待核对队列：以钉钉里的状态为准，只查作品、写回结果，不调用上传器。"""
 from __future__ import annotations
 
-import getpass
-import hashlib
 import os
 import re
 import subprocess
@@ -11,7 +9,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from .. import dws_client
-from ..settings import BASE_ID, MAIN_TABLE_ID, NO_WINDOW, app_dir, log_dir
+from ..settings import NO_WINDOW, app_dir, log_dir
+from ..process_state import ProcessState, scope_id
 from . import executor as ex
 
 PF = ex.PLATFORMS["tmall"]
@@ -73,7 +72,22 @@ def recheck_row(row, rows):
     return f"待复查：{reason}"
 
 
-def run_once():
+def run_once(state=None):
+    state = state or ProcessState()
+    if state.paused():
+        return 0
+    lease = state.recheck_lease()
+    if not lease.acquire():
+        return 0
+    try:
+        if state.paused():
+            return 0
+        return _run_locked(state)
+    finally:
+        lease.release()
+
+
+def _run_locked(state):
     failures = 0
     with (log_dir() / "光合自动复查.log").open("a", encoding="utf-8") as log:
         now = datetime.now(ex.TZ8)
@@ -85,6 +99,9 @@ def run_once():
             return 1
         print(f"{now:%F %R} 待核对 {len(todo)} 条", file=log, flush=True)
         for row in todo:
+            if state.paused():
+                print("已请求完全退出；本轮停止启动下一条复查。", file=log, flush=True)
+                break
             try:
                 detail = recheck_row(row, rows)
             except Exception as exc:
@@ -94,8 +111,11 @@ def run_once():
     return int(bool(failures))
 
 
-def ensure_task():
+def ensure_task(*, resume=False, state=None):
     """登记为当前用户的 Windows 任务；相同安装重复启动不会重置下次执行时间。"""
+    state = state or ProcessState()
+    if state.paused() and not resume:
+        return
     exe = str(Path(sys.executable).resolve())
     args = "--recheck-tmall"
     if not getattr(sys, "frozen", False):
@@ -103,8 +123,7 @@ def ensure_task():
         windowed = Path(exe).with_name("pythonw.exe")
         if windowed.is_file():
             exe = str(windowed)
-    scope = f"{getpass.getuser()}:{BASE_ID}:{MAIN_TABLE_ID}"
-    name = "ShopMap-Guanghe-Recheck-" + hashlib.sha256(scope.encode()).hexdigest()[:12]
+    name = "ShopMap-Guanghe-Recheck-" + scope_id()
     script = """
 $ErrorActionPreference = 'Stop'
 $name = $env:SHOPMAP_TASK_NAME
@@ -124,5 +143,44 @@ Register-ScheduledTask -TaskName $name -Action $action -Trigger $trigger -Princi
     proc = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
                           env=env, capture_output=True, timeout=40, creationflags=NO_WINDOW)
     if proc.returncode:
-        error = proc.stderr.decode("mbcs", errors="replace").strip()
+        error = proc.stderr.decode("mbcs" if os.name == "nt" else "utf-8", errors="replace").strip()
         raise RuntimeError(f"无法登记光合半小时复查任务：{error[:500]}")
+    if resume:
+        from ..lifecycle import stopping
+        if not stopping():
+            state.resume()
+
+
+def pause_task(state=None):
+    """先设置协作标记，再禁后续调度；当前实例由 run_once 自己安全收尾。"""
+    state = state or ProcessState()
+    state.pause()
+    script = """
+$ErrorActionPreference = 'Stop'
+$name = $env:SHOPMAP_TASK_NAME
+# 枚举出错必须向调用方报告，不能把权限错误当成任务不存在。
+$task = Get-ScheduledTask | Where-Object { $_.TaskName -eq $name -and $_.TaskPath -eq '\\' }
+if ($task) {
+    $task | Disable-ScheduledTask | Out-Null
+    $after = Get-ScheduledTask -TaskName $name -TaskPath '\\'
+    if ($after.Settings.Enabled) { throw '计划任务仍然启用' }
+    # 同名任务可能仍由升级前的程序执行，不能仅靠新版本的协作锁判断。
+    $service = New-Object -ComObject 'Schedule.Service'
+    $service.Connect()
+    $registered = $service.GetFolder('\\').GetTask($name)
+    $deadline = (Get-Date).AddSeconds(25)
+    while ($registered.GetInstances(0).Count -gt 0) {
+        if ((Get-Date) -ge $deadline) { exit 3 }
+        Start-Sleep -Milliseconds 500
+    }
+}
+"""
+    while True:
+        proc = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                              env=dict(os.environ, SHOPMAP_TASK_NAME="ShopMap-Guanghe-Recheck-" + scope_id()),
+                              capture_output=True, timeout=40, creationflags=NO_WINDOW)
+        if proc.returncode != 3:
+            break
+    if proc.returncode:
+        error = proc.stderr.decode("mbcs" if os.name == "nt" else "utf-8", errors="replace").strip()
+        raise RuntimeError(f"无法暂停光合半小时复查任务：{error[:500]}")

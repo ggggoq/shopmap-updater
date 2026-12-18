@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import queue
-import threading
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog
@@ -45,7 +44,7 @@ class MapStep:
         self.running = False
 
         self.taobao_var = tk.StringVar(value=self.state.get("taobao") or DEFAULT_TAOBAO_XLSX)
-        self.dry_var = tk.BooleanVar(value=bool(self.state.get("dry_run", True)))
+        self.dry_var = tk.BooleanVar(value=False)
 
         self.card = T.Card(app.stage, pad=0, shadow=False)
         head, act = T.panel_head(self.card.body, "第 2 步", "更新商品对照表",
@@ -92,7 +91,7 @@ class MapStep:
                 ("淘宝源表 — 行", "已读到，含商家编码", False),
                 ("现有对应表 — 行", "钉钉表格", False),
                 ("抖店商品 — 个", "已抓到目录", False),
-                ("本次新增 — 行", "演练：未写入", True))):
+                ("本次新增 — 行", "待写入", True))):
             cell = tk.Frame(res, bg="#FCFCFE", highlightthickness=1,
                             highlightbackground=T.LINE, bd=0)
             cell.pack(side="left", fill="x", expand=True,
@@ -179,25 +178,29 @@ class MapStep:
 
     def _load_counts(self) -> None:
         """后台数一下源表/对应表/抖店目录的行数，填进四联卡。"""
+        source = self.taobao_var.get()
         def work():
+            from .lifecycle import checkpoint
             n_src = n_map = n_cat = None
             try:
                 from .updater import read_taobao_source
-                n_src = len(read_taobao_source(Path(self.taobao_var.get())))
+                n_src = len(read_taobao_source(Path(source)))
             except Exception:
                 pass
+            checkpoint()
             try:
                 from .updater import read_current_map
                 n_map = len(read_current_map())
             except Exception:
                 pass
+            checkpoint()
             try:
                 from . import material_importer as mi
                 n_cat = len(mi.catalog_pics(auto_fetch=False) or {})
             except Exception:
                 pass
             self.app._ui(lambda: self._apply_counts(n_src, n_map, n_cat))
-        threading.Thread(target=work, daemon=True).start()
+        self.app.workers.start(work, name="读取对照表统计")
 
     def _apply_counts(self, n_src, n_map, n_cat) -> None:
         for (name_lbl, _sub), n, word in zip(self._cells, (n_src, n_map, n_cat),
@@ -225,8 +228,10 @@ class MapStep:
         self.state["dry_run"] = bool(self.dry_var.get())
         _save_state(self.state)
         dry = bool(self.dry_var.get())
+        from . import runlog
+        runlog.start_batch("更新商品对照表", {"淘宝源表": xlsx.name, "演练模式": dry})
         self.app.status("正在更新商品对照表…")
-        threading.Thread(target=self._worker, args=(xlsx, dry), daemon=True).start()
+        self.app.workers.start(self._worker, (xlsx, dry), name="更新对照表")
 
     def _worker(self, xlsx: Path, dry: bool) -> None:
         try:
@@ -259,7 +264,9 @@ class MapStep:
                 kind, payload = item[0], item[1]
                 tag = item[2] if len(item) > 2 else ""
                 if kind == "log":
+                    from . import runlog
                     self.log.insert("end", str(payload) + "\n", (tag,) if tag else ())
+                    runlog.record("对照表更新", str(payload))
                 elif kind == "progress":
                     pct, msg = payload  # type: ignore[misc]
                     self.app.status(f"{msg}", pct)

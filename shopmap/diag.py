@@ -136,6 +136,12 @@ def report_hint(title, exc) -> str:
         _last_report_folder = Path(stream.name).parent
         if isinstance(exc, BaseException):
             exc._shopmap_report = stream.name
+        try:
+            from . import runlog
+            runlog.record("错误报告", f"{title} -> {stream.name} | {type(exc).__name__}: {_report_message(exc)}",
+                          level="ERROR")
+        except Exception:
+            pass
         return f"错误日志：{stream.name}"
     except Exception:
         return "错误日志未能保存，请保留这张截图。"

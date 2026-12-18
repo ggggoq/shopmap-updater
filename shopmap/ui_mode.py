@@ -23,6 +23,12 @@ def is_headless() -> bool:
     return _HEADLESS
 
 
+def _closing(panel):
+    app = getattr(panel, "app", panel)
+    workers = getattr(app, "workers", None)
+    return workers is not None and workers.stop.is_set()
+
+
 def _log_to(panel, title: str, text: str) -> None:
     try:
         panel.log.insert("end", f"❌ {title}：{text}\n")
@@ -33,7 +39,7 @@ def _log_to(panel, title: str, text: str) -> None:
 
 def error(panel, title: str, text: str) -> None:
     """出错提示：headless 写日志，否则弹模态框。"""
-    if _HEADLESS:
+    if _HEADLESS or _closing(panel):
         _log_to(panel, title, text)
         return
     from tkinter import messagebox
@@ -41,6 +47,9 @@ def error(panel, title: str, text: str) -> None:
 
 
 def info(panel, title: str, text: str) -> None:
+    if _closing(panel):
+        _log_to(panel, title, text)
+        return
     if _HEADLESS:
         panel.log.insert("end", f"{title}：{text}\n")
         return
@@ -50,7 +59,7 @@ def info(panel, title: str, text: str) -> None:
 
 def warn(panel, title: str, text: str) -> None:
     """提醒：headless 写日志，否则弹模态框。"""
-    if _HEADLESS:
+    if _HEADLESS or _closing(panel):
         _log_to(panel, title, text)
         return
     from tkinter import messagebox
@@ -59,6 +68,8 @@ def warn(panel, title: str, text: str) -> None:
 
 def confirm(panel, title: str, text: str) -> bool:
     """是/否确认：headless 直接返回 True（演练不阻塞），否则弹 askyesno。"""
+    if _closing(panel):
+        return False
     if _HEADLESS:
         _log_to(panel, f"{title}（headless 自动确认）", text)
         return True

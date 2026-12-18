@@ -176,6 +176,7 @@ def update(taobao_xlsx: Path, *, progress=None, log=None, dry_run: bool = False)
     """跑一次增量更新。progress(text)/log(text) 为可选回调。"""
     t0 = time.time()
     lines: list[str] = []
+    from .lifecycle import checkpoint, WorkStopped
 
     def say(msg: str) -> None:
         lines.append(msg)
@@ -194,15 +195,18 @@ def update(taobao_xlsx: Path, *, progress=None, log=None, dry_run: bool = False)
                 f"钉钉未登录（{st.get('corp_name') or '未知组织'}）。请先在命令行执行：dws auth login")
 
         step(15, "读取淘宝源表…")
+        checkpoint()
         taobao = read_taobao_source(Path(taobao_xlsx))
         say(f"淘宝源表：{len(taobao)} 个货号")
 
         step(30, "读取现有对照表…")
+        checkpoint()
         current = read_current_map()
         say(f"现有对照表：{len(current)} 个款号"
             f"（其中人工指定 {sum(1 for v in current.values() if v['manual'])} 个）")
 
         step(40, "抓取抖店商品目录…")
+        checkpoint()
         from .catalog import scrape_catalog
         scrape_catalog(progress=lambda t: step(45, t), log=say)
 
@@ -216,12 +220,19 @@ def update(taobao_xlsx: Path, *, progress=None, log=None, dry_run: bool = False)
             f"撞车但已指定 {len(plan['kept_manual'])}，未变 {len(plan['unchanged'])}")
 
         step(85, "写回对照表…")
+        checkpoint()
         rows = plan_to_rows(plan)
         if dry_run:
             say("演练模式：不写表")
         else:
-            res = pmc.write_map_rows(rows, allow_write=True)
-            say(f"已写入 {res.get('written', 0)} 行")
+            written = 0
+            for start in range(0, len(rows), dws.WRITE_CHUNK):
+                checkpoint()
+                res = pmc.write_map_rows(rows[start:start + dws.WRITE_CHUNK], allow_write=True)
+                written += res.get("written", 0)
+                # 保留既有只读核对路径，退出不能跳过刚提交组的读回。
+                read_current_map()
+                say(f"已写入 {written}/{len(rows)} 行")
 
         step(95, "生成报告…")
         if plan["pending_manual"]:
@@ -252,6 +263,10 @@ def update(taobao_xlsx: Path, *, progress=None, log=None, dry_run: bool = False)
         except Exception:
             pass
         return report
+    except WorkStopped:
+        lines.append("正在退出：当前组已收尾，后续对照表更新未启动。")
+        UPDATE_LOG.write_text("\n".join(lines), encoding="utf-8")
+        raise
     except Exception as exc:  # noqa: BLE001
         import traceback
         lines.append(f"❌ 失败：{type(exc).__name__}: {exc}")

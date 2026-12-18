@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import threading
 import tkinter as tk
 from tkinter import ttk
 
@@ -24,6 +23,7 @@ class ReviewStep:
         self._widgets: list[dict] = []
         self._day_rows = []
         self._covers = {}
+        self._cover_tried = set()
         self._view_job = None
         self._drafts = {}
         self._loading = False
@@ -122,7 +122,7 @@ class ReviewStep:
                 rows, err = None, exc
             self.app._ui(lambda: self._render_loaded(rows, err))
 
-        threading.Thread(target=work, daemon=True).start()
+        self.app.workers.start(work, name="读取待检查内容")
 
     def _render_loaded(self, rows, err) -> None:
         self._loading = False
@@ -209,27 +209,42 @@ class ReviewStep:
         editor["frame"].destroy()
 
     def _prefetch(self) -> None:
-        kuanhaos = [r["款号"] for r in self._day_rows if r.get("款号") and r["款号"] not in self._covers]
+        kuanhaos = []
+        videos = {}
+        for r in self._day_rows:
+            kh = (r.get("款号") or "").strip().upper()
+            if not kh or kh in self._covers:
+                continue
+            kuanhaos.append(kh)
+            if r.get("视频") and kh not in videos:
+                videos[kh] = r["视频"]
         if not kuanhaos:
             return
 
         def work():
             try:
-                m = thumbs.prepare_cover(kuanhaos, 124, 165)
+                m = thumbs.prepare_cover(kuanhaos, 124, 165, videos=videos)
             except Exception:
                 return
             self.app._ui(lambda: self._apply_images(m))
 
-        threading.Thread(target=work, daemon=True).start()
+        self.app.workers.start(work, name="准备内容预览图")
 
     def _apply_images(self, mapping: dict) -> None:
-        self._covers.update({k:v for k,v in mapping.items() if v})
+        self._cover_tried.update(k for k in mapping if k)
+        self._covers.update({k: v for k, v in mapping.items() if v})
         for rec in self._widgets:
             self._show_cover(rec)
 
     def _show_cover(self, rec):
-        path = self._covers.get((rec["item"].get("款号") or "").strip().upper())
-        if not path or rec.get("photo"):
+        kh = (rec["item"].get("款号") or "").strip().upper()
+        path = self._covers.get(kh)
+        if not path:
+            if kh in self._cover_tried and not rec.get("photo"):
+                cell = rec["img"]
+                cell.itemconfigure("ph", text="暂无图片")
+            return
+        if rec.get("photo"):
             return
         try:
             img = tk.PhotoImage(file=str(path))
@@ -367,7 +382,7 @@ class ReviewStep:
                 res, err = None, exc
             self.app._ui(lambda: self._after_save(res, err, items))
 
-        threading.Thread(target=work, daemon=True).start()
+        self.app.workers.start(work, name="保存标题正文")
 
     def _after_save(self, res, err, items) -> None:
         self.saving = False
@@ -437,7 +452,7 @@ class LightBox(tk.Toplevel):
 
         area = tk.Frame(self, bg="#0E1015")
         area.pack(fill="both", expand=True)
-        path = thumbs.cover(it.get("款号", ""), 520, 620)
+        path = thumbs.cover(it.get("款号", ""), 520, 620, video_path=it.get("视频"))
         if path and path.is_file():
             try:
                 self._img = tk.PhotoImage(file=str(path))

@@ -46,6 +46,7 @@ def load() -> list[dict]:
             "recordId": r.get("recordId", ""),
             "排序": raw_sort,
             "款号": (dws.row_value(r, "商品货号") or "").strip().upper() or kuanhao_hint(video),
+            "视频": video,
             "定时": (dws.row_value(r, "定时发布") or "").replace("T", " ")[:16],
             "标题": (dws.row_value(r, "标题") or "").strip(),
             "正文": (dws.row_value(r, "正文") or "").strip(),
@@ -63,6 +64,17 @@ def load() -> list[dict]:
 def save(items: list[dict]) -> dict:
     """items=[{recordId, 标题, 正文}] → 写回主表并读回核对。"""
     from . import dws_client as dws_api
+    from .lifecycle import checkpoint
+    checkpoint()
+    if len(items) > dws_api.WRITE_CHUNK:
+        ids = [item["recordId"] for item in items if item.get("recordId")]
+        if len(ids) != len(set(ids)):
+            raise dws_api.DwsError("更新前未得到唯一的行号，未提交")
+        written = 0
+        for start in range(0, len(items), dws_api.WRITE_CHUNK):
+            # 每组写入+独立核对完整结束后，才允许开始下一组。
+            written += save(items[start:start + dws_api.WRITE_CHUNK])["written"]
+        return {"ok": True, "written": written, "verified": True}
 
     fid_t = MAIN_FIELD["标题"]
     fid_b = MAIN_FIELD["正文"]

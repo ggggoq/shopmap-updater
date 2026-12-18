@@ -24,6 +24,7 @@ from patchright.async_api import async_playwright
 
 from ..settings import (NO_WINDOW, PLATFORM_FIELD, chromium_path, ffmpeg_exe,
                         mpau_cookie, mpau_prefix, work_dir)
+from ..owned_process import run as run_owned
 
 TMALL_TITLE_MAX = 30
 TMALL_DESC_MAX = 1000
@@ -169,7 +170,7 @@ def ensure_douyin_copy(video: Path, platform: str = "douyin") -> Path:
            "-c:v", "libx264", "-preset", "medium", "-crf", "23", "-pix_fmt", "yuv420p",
            "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(out)]
     print(f"   [{platform}] 源文件 {size/1048576:.1f}MB，先压缩到 1080p ...")
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1800,
+    proc = run_owned(cmd, capture_output=True, text=True, timeout=1800,
                           creationflags=NO_WINDOW)
     if proc.returncode != 0 or not out.is_file() or out.stat().st_size == 0:
         raise PlatformError(f"ffmpeg 压缩失败：{proc.stderr[-300:]}")
@@ -331,8 +332,7 @@ async def _lookup_douyin(title: str, account: str = "main") -> dict:
     async with async_playwright() as p:
         b = await p.chromium.launch(executable_path=chromium_path(), headless=True,
                                     args=["--no-proxy-server", "--disable-blink-features=AutomationControlled"])
-        ctx = await b.new_context(storage_state=storage, viewport={"width": 1500, "height": 950})
-        page = await ctx.new_page()
+        ctx = None
 
         async def on_resp(resp):
             try:
@@ -345,14 +345,19 @@ async def _lookup_douyin(title: str, account: str = "main") -> dict:
             except Exception:
                 pass
 
-        page.on("response", on_resp)
         try:
+            ctx = await b.new_context(storage_state=storage, viewport={"width": 1500, "height": 950})
+            page = await ctx.new_page()
+            page.on("response", on_resp)
             await page.goto(DY_MANAGE_URL, wait_until="domcontentloaded", timeout=90000)
             await page.wait_for_timeout(12000)
             cards = await page.evaluate(DY_JS)
         finally:
-            await ctx.close()
-            await b.close()
+            try:
+                if ctx is not None:
+                    await ctx.close()
+            finally:
+                await b.close()
 
     for it in items:
         desc = str(it.get("desc") or it.get("item_title") or it.get("title") or "")
@@ -383,15 +388,19 @@ async def _lookup_xhs(title: str, account: str = "main") -> dict:
     async with async_playwright() as p:
         b = await p.chromium.launch(executable_path=chromium_path(), headless=True,
                                     args=["--no-proxy-server", "--disable-blink-features=AutomationControlled"])
-        ctx = await b.new_context(storage_state=storage, viewport={"width": 1500, "height": 950})
-        page = await ctx.new_page()
+        ctx = None
         try:
+            ctx = await b.new_context(storage_state=storage, viewport={"width": 1500, "height": 950})
+            page = await ctx.new_page()
             await page.goto(XHS_MANAGE_URL, wait_until="domcontentloaded", timeout=90000)
             await page.wait_for_timeout(12000)
             cards = await page.evaluate(XHS_JS)
         finally:
-            await ctx.close()
-            await b.close()
+            try:
+                if ctx is not None:
+                    await ctx.close()
+            finally:
+                await b.close()
 
     for c in cards:
         if key and key in _norm(c["text"]):

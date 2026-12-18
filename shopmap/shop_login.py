@@ -60,47 +60,52 @@ async def login(keep_minutes: int = 30, log=print, *, shop_only: bool = False) -
             executable_path=chrome, headless=False,
             args=["--disable-blink-features=AutomationControlled", "--no-proxy-server",
                   "--start-maximized"])
-        ctx = await browser.new_context(viewport={"width": 1500, "height": 950})
-        tabs = [tab for tab in TABS if not shop_only or tab[0] == "douyin_shop"]
-        first_page = None
-        for name, url, _hosts in tabs:
-            page = await ctx.new_page()
-            if first_page is None:
-                first_page = page
-            try:
-                await page.goto(url, wait_until="domcontentloaded", timeout=90000)
-                log(f"{name}: 已打开登录窗口")
-            except Exception as exc:  # noqa: BLE001
-                log(f"{name}: 打开失败 {type(exc).__name__}: {str(exc)[:120]}")
-        if first_page and not first_page.is_closed():
-            await first_page.bring_to_front()
+        ctx = None
+        try:
+            ctx = await browser.new_context(viewport={"width": 1500, "height": 950})
+            tabs = [tab for tab in TABS if not shop_only or tab[0] == "douyin_shop"]
+            first_page = None
+            for name, url, _hosts in tabs:
+                page = await ctx.new_page()
+                if first_page is None:
+                    first_page = page
+                try:
+                    await page.goto(url, wait_until="domcontentloaded", timeout=90000)
+                    log(f"{name}: 已打开登录窗口")
+                except Exception as exc:  # noqa: BLE001
+                    log(f"{name}: 打开失败 {type(exc).__name__}: {str(exc)[:120]}")
+            if first_page and not first_page.is_closed():
+                await first_page.bring_to_front()
 
-        saved: set[str] = set()
-        waited = 0
-        timeout = False
-        while waited < keep_minutes * 60:
-            if not browser.is_connected() or not ctx.pages:
-                break
-            try:
-                cookies = await ctx.cookies()
-            except Exception:
+            saved: set[str] = set()
+            waited = 0
+            timeout = False
+            while waited < keep_minutes * 60:
                 if not browser.is_connected() or not ctx.pages:
                     break
-                raise
-            # 扫码完成后可能在新标签打开后台。
-            for name, _url, hosts in tabs:
-                if name in saved or not any(is_logged_in(pg.url, hosts, cookies) for pg in ctx.pages):
-                    continue
-                await ctx.storage_state(path=str(save_dir / f"{name}.json"))
-                saved.add(name)
-                log(f"{name}: 已登录，登录态已保存 -> {save_dir / (name + '.json')}")
-            if len(saved) == len(tabs):
-                break
-            await asyncio.sleep(5)
-            waited += 5
-        else:
-            timeout = True
-        if browser.is_connected():
-            await ctx.close()
-            await browser.close()
+                try:
+                    cookies = await ctx.cookies()
+                except Exception:
+                    if not browser.is_connected() or not ctx.pages:
+                        break
+                    raise
+                # 扫码完成后可能在新标签打开后台。
+                for name, _url, hosts in tabs:
+                    if name in saved or not any(is_logged_in(pg.url, hosts, cookies) for pg in ctx.pages):
+                        continue
+                    await ctx.storage_state(path=str(save_dir / f"{name}.json"))
+                    saved.add(name)
+                    log(f"{name}: 已登录，登录态已保存 -> {save_dir / (name + '.json')}")
+                if len(saved) == len(tabs):
+                    break
+                await asyncio.sleep(5)
+                waited += 5
+            else:
+                timeout = True
+        finally:
+            try:
+                if ctx is not None:
+                    await ctx.close()
+            finally:
+                await browser.close()
     return {"saved": sorted(saved), "timeout": timeout, "waited_sec": waited}

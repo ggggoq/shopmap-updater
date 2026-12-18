@@ -20,6 +20,8 @@
 from __future__ import annotations
 
 import csv
+import hashlib
+import io
 import sqlite3
 import time
 from contextlib import closing
@@ -34,7 +36,12 @@ from pathlib import Path
 
 from . import dws_client as dws
 from . import map_client as pmc
-from .settings import BASE_ID, MAIN_FIELD, MAIN_TABLE_ID, NO_WINDOW, bundled_dws_paths, dws_binary, work_dir
+from . import owned_process
+from . import runlog
+from .settings import (
+    BASE_ID, MAIN_FIELD, MAIN_TABLE_ID, NO_WINDOW,
+    bundled_dws_paths, dws_binary, ffmpeg_exe, work_dir,
+)
 
 # 款号：1~3 字母 + 6~9 数字
 KH_RE = re.compile(r"^([A-Z]{1,3}\d{6,9})")
@@ -107,6 +114,8 @@ def resolve_goods(items: list[VideoItem], progress=None) -> dict:
     res: dict[str, dict] = {}
     khs = sorted({i.kuanhao for i in items if i.kuanhao})
     for i, kh in enumerate(khs, 1):
+        from .lifecycle import checkpoint
+        checkpoint()
         hit = pmc.lookup(kh)
         # 同款号多商品：两个平台各自按销量挑，不能拿一条记录顶两个平台
         if hit.get("ok"):
@@ -217,6 +226,8 @@ def import_items(items: list[VideoItem], *, dry_run: bool = True) -> dict:
 
 
 def _import_items(items, dry_run, db):
+    from .lifecycle import checkpoint, stopping
+    checkpoint()
     # 另一实例在读取路径后提交过导入时，不用旧快照继续建行。
     version = db.execute("PRAGMA data_version").fetchone() if db is not None else None
     scope = (BASE_ID, MAIN_TABLE_ID)
@@ -247,6 +258,11 @@ def _import_items(items, dry_run, db):
                     raise dws.DwsError(f"上次建行结果仍待核对，未重复提交：{it.abs_path}")
             created_ids: list[str] = []
             for start in range(0, len(plan), dws.WRITE_CHUNK):
+                if stopping() and created:
+                    # 已提交部分仍走下面的独立读回及 pending 清理，再退出。
+                    plan = plan[:created]
+                    break
+                checkpoint()
                 group = plan[start:start + dws.WRITE_CHUNK]
                 rows = [{"cells": _cells_with_note(it)} for it in group]
                 with db:
@@ -315,16 +331,19 @@ def _import_items(items, dry_run, db):
                 db.executemany("DELETE FROM pending WHERE base=? AND tbl=? AND path=?",
                                [(*scope, key) for key in selected])
         # 一次命令只更新不同记录；若输入两次命中同一行，仍按原顺序分别提交。
+        checkpoint()
         batch = []
         seen = set()
         for rid, it in updates:
             if batch and (len(batch) >= dws.WRITE_CHUNK or rid in seen or not rid):
+                checkpoint()
                 dws.update_main_rows(batch)
                 batch.clear()
                 seen.clear()
             batch.append({"recordId": rid, "cells": _cells_with_note(it)})
             seen.add(rid)
         if batch:
+            checkpoint()
             dws.update_main_rows(batch)
     return {"planned": len(plan), "updated": len(updates),
             "created": created, "dry_run": dry_run,
@@ -384,32 +403,236 @@ def refresh_catalog(progress=None, log=None) -> int:
         return -1
 
 
-def download_pic(kuanhao: str, url: str) -> Path | None:
-    """下载抖店主图到本地缓存（按款号），返回本地路径。"""
+def _valid_image_bytes(blob: bytes) -> bool:
+    if not blob or len(blob) < 512:
+        return False
+    try:
+        from PIL import Image
+        with Image.open(io.BytesIO(blob)) as im:
+            im.verify()
+        return True
+    except ImportError:
+        return (blob.startswith(b"\xff\xd8\xff")
+                or blob.startswith(b"\x89PNG\r\n\x1a\n")
+                or (blob[:4] == b"RIFF" and blob[8:12] == b"WEBP"))
+    except Exception:
+        return False
+
+
+def _valid_image_file(path: Path) -> bool:
+    try:
+        if not path.is_file() or path.stat().st_size < 512:
+            return False
+        from PIL import Image
+        with Image.open(path) as im:
+            im.verify()
+        return True
+    except ImportError:
+        try:
+            return _valid_image_bytes(path.read_bytes()[:32] + b"\0" * 512)
+        except OSError:
+            return False
+    except Exception:
+        return False
+
+
+def _save_as_jpeg(blob: bytes, out: Path) -> Path | None:
+    """校验二进制确为图片并以标准 RGB JPEG 原子写入，防止 HTML 错误页或异常格式写入钉钉。"""
+    if not _valid_image_bytes(blob):
+        return None
+    out.parent.mkdir(parents=True, exist_ok=True)
+    payload = blob
+    try:
+        from PIL import Image
+        with Image.open(io.BytesIO(blob)) as im:
+            if im.format != "JPEG" or im.mode != "RGB":
+                buf = io.BytesIO()
+                im.convert("RGB").save(buf, format="JPEG", quality=92)
+                payload = buf.getvalue()
+    except ImportError:
+        pass
+    except Exception:
+        return None
+    tmp = tempfile.NamedTemporaryFile(dir=out.parent, prefix=".pic_", suffix=".tmp", delete=False)
+    staged = Path(tmp.name)
+    try:
+        with tmp:
+            tmp.write(payload)
+        staged.replace(out)
+    finally:
+        staged.unlink(missing_ok=True)
+    return out if _valid_image_file(out) else None
+
+
+def _cached_local_pic(kuanhao: str) -> Path | None:
+    kh = (kuanhao or "").strip().upper()
+    if not kh:
+        return None
+    base = work_dir()
+    for sub in ("material_pics", "xhc_pics", "pics"):
+        for ext in (".jpg", ".jpeg", ".png", ".webp"):
+            p = base / sub / f"{kh}{ext}"
+            if _valid_image_file(p):
+                return p
+    return None
+
+
+def _download_bytes(url: str, *, timeout: int = 60) -> bytes:
+    """优先直连国内图床（避开损坏的系统代理），失败后再回退系统默认代理。"""
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    openers = (
+        urllib.request.build_opener(urllib.request.ProxyHandler({})),
+        urllib.request.build_opener(),
+    )
+    last_exc: Exception | None = None
+    for opener in openers:
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                return resp.read()
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+    assert last_exc is not None
+    raise last_exc
+
+
+def download_pic(kuanhao: str, url: str, *, log=None) -> Path | None:
+    """下载抖店主图到本地缓存（按款号），返回已校验的本地图片路径。"""
+    kh = (kuanhao or "").strip().upper()
+    cached = _cached_local_pic(kh)
+    if cached is not None:
+        return cached
     if not url:
         return None
     cache = work_dir() / "material_pics"
     cache.mkdir(parents=True, exist_ok=True)
-    out = cache / f"{kuanhao}.jpg"
-    if out.is_file() and out.stat().st_size > 0:
-        return out
+    name = kh or hashlib.sha1(url.encode("utf-8", errors="ignore")).hexdigest()[:12]
+    out = cache / f"{name}.jpg"
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            blob = resp.read()
-        if len(blob) < 1024:
+        blob = _download_bytes(url, timeout=60)
+        saved = _save_as_jpeg(blob, out)
+        if saved is None:
+            msg = f"款号 {kh or '-'} 主图下载内容不是有效图片（{len(blob)} 字节）"
+            runlog.record("图片下载", msg, level="WARN")
+            if log:
+                log(msg)
             return None
-        tmp = tempfile.NamedTemporaryFile(dir=cache, suffix=".tmp", delete=False)
+        return saved
+    except Exception as exc:  # noqa: BLE001
+        msg = f"款号 {kh or '-'} 抖店主图下载失败：{type(exc).__name__}: {exc}"
+        runlog.record("图片下载", msg, level="WARN")
+        if log:
+            log(msg)
+        return None
+
+
+def _frame_luma(path: Path) -> float:
+    """粗估帧平均亮度（0~255），尽量避开片头纯黑帧。"""
+    try:
+        from PIL import Image
+        with Image.open(path) as im:
+            raw = im.convert("L").resize((32, 32)).tobytes()
+            return sum(raw) / max(1, len(raw))
+    except Exception:
+        return 128.0
+
+
+def extract_video_frame(video_path: str | Path | None, kuanhao: str = "", *, log=None) -> Path | None:
+    """用内置 ffmpeg 从视频中提取一张有效 JPEG 帧，作为缺少抖店主图时的兜底图片。"""
+    if not video_path:
+        return None
+    vpath = Path(str(video_path).strip())
+    if not vpath.is_file():
+        msg = f"视频文件不可达，无法提取图片：{vpath}"
+        runlog.record("视频抽帧", msg, level="WARN")
+        if log:
+            log(msg)
+        return None
+    ff = ffmpeg_exe()
+    if not ff.is_file():
+        msg = f"缺少 ffmpeg（{ff}），无法从视频提取图片"
+        runlog.record("视频抽帧", msg, level="WARN")
+        if log:
+            log(msg)
+        return None
+    try:
+        st = vpath.stat()
+        sig = f"{path_key(vpath)}|{st.st_size}|{st.st_mtime_ns}"
+    except OSError as exc:
+        msg = f"读取视频属性失败（{vpath}）：{exc}"
+        runlog.record("视频抽帧", msg, level="WARN")
+        if log:
+            log(msg)
+        return None
+
+    kh = re.sub(r"[^A-Za-z0-9_-]", "", (kuanhao or "").strip().upper())
+    digest = hashlib.sha1(sig.encode("utf-8", errors="ignore")).hexdigest()[:12]
+    cache = work_dir() / "video_frames"
+    cache.mkdir(parents=True, exist_ok=True)
+    out = cache / f"{kh + '_' if kh else ''}{digest}.jpg"
+    if _valid_image_file(out):
+        return out
+
+    best_blob: bytes | None = None
+    best_luma = -1.0
+    last_err = ""
+    for seek in ("1.0", "0.2", "0"):
+        tmp = tempfile.NamedTemporaryFile(dir=cache, prefix=".frame_", suffix=".jpg", delete=False)
         staged = Path(tmp.name)
+        tmp.close()
         try:
-            with tmp:
-                tmp.write(blob)
-            staged.replace(out)
+            cmd = [
+                str(ff), "-hide_banner", "-loglevel", "error", "-y",
+                "-ss", seek, "-i", str(vpath),
+                "-frames:v", "1", "-q:v", "2", str(staged),
+            ]
+            proc = owned_process.run(
+                cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                encoding="utf-8", errors="replace", timeout=30, creationflags=NO_WINDOW,
+            )
+            if proc.returncode == 0 and _valid_image_file(staged):
+                luma = _frame_luma(staged)
+                blob = staged.read_bytes()
+                if luma > best_luma:
+                    best_luma = luma
+                    best_blob = blob
+                if luma >= 15.0:
+                    break
+            else:
+                err_txt = (proc.stderr or proc.stdout or "").strip()
+                last_err = err_txt[-240:] if err_txt else f"退出码 {proc.returncode}"
+        except Exception as exc:  # noqa: BLE001
+            last_err = f"{type(exc).__name__}: {exc}"
         finally:
             staged.unlink(missing_ok=True)
-        return out
-    except Exception:
-        return None
+
+    if best_blob is not None:
+        saved = _save_as_jpeg(best_blob, out)
+        if saved is not None:
+            runlog.record("视频抽帧", f"已从视频提取图片：{vpath.name} -> {saved.name}")
+            return saved
+    msg = f"视频提取图片失败（{vpath.name}）：{last_err or '未生成有效图像'}"
+    runlog.record("视频抽帧", msg, level="WARN")
+    if log:
+        log(msg)
+    return None
+
+
+def resolve_pic(kuanhao: str, *, catalog_url: str = "", video_path: str | Path | None = None,
+                log=None) -> tuple[Path | None, str]:
+    """统一获取上传主图：本地缓存 → 抖店主图下载 → 视频抽帧兜底。"""
+    kh = (kuanhao or "").strip().upper()
+    cached = _cached_local_pic(kh)
+    if cached is not None:
+        return cached, "缓存主图"
+    if catalog_url:
+        downloaded = download_pic(kh, catalog_url, log=log)
+        if downloaded is not None:
+            return downloaded, "抖店主图"
+    if video_path:
+        frame = extract_video_frame(video_path, kh, log=log)
+        if frame is not None:
+            return frame, "视频截帧"
+    return None, ""
 
 
 @lru_cache(maxsize=8)
@@ -515,20 +738,28 @@ def _ai_receipt_ok(payload, *, expected_field_ids: list[str]) -> tuple[bool, str
 
 def attach_pic(record_id: str, pic_path: Path) -> bool:
     """把本地图片上传到该记录的「图片」字段（+attachment-put）。"""
+    pic = Path(pic_path)
+    if not _valid_image_file(pic):
+        runlog.record("上传主图", f"拒绝上传无效图片文件：recordId={record_id} path={pic}", level="WARN")
+        return False
     shim = _shim_binary()
     if not shim:
+        runlog.record("上传主图", f"缺少支持附件上传的 dws：recordId={record_id}", level="WARN")
         return False
     field_id = MAIN_FIELD["图片"]
     args = ["aitable", "+attachment-put",
             "--base-id", BASE_ID, "--table-id", MAIN_TABLE_ID,
             "--record-id", record_id, "--field-id", field_id,
-            "--file", str(pic_path), "--mode", "replace",
+            "--file", str(pic), "--mode", "replace",
             "--yes", "--format", "json"]
     args.extend(dws.cli_network_args(shim, args, http_timeout=60))
-    return _media_command(
+    ok = _media_command(
         [shim, *args], 120, "上传主图", f"记录：{record_id}",
         validator=lambda p: _attachment_receipt_ok(p, record_id=record_id, field_id=field_id),
     )
+    runlog.record("上传主图", f"recordId={record_id} file={pic.name} -> {'成功' if ok else '未确认'}",
+                  level="INFO" if ok else "WARN")
+    return ok
 
 
 def run_ai(record_ids: list[str]) -> bool:

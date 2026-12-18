@@ -13,6 +13,7 @@ import subprocess
 from pathlib import Path
 
 from ..settings import NO_WINDOW, chromium_path, mpau_dir, mpau_prefix
+from ..owned_process import run as run_owned
 
 
 def _env() -> dict:
@@ -30,7 +31,7 @@ def _env() -> dict:
 def runtime_status() -> tuple[bool, str]:
     """从登录使用的目录启动 CLI；只有文件存在不能证明迁移后的依赖可导入。"""
     try:
-        r = subprocess.run(mpau_prefix() + ["--help"], cwd=mpau_dir(), env=_env(),
+        r = run_owned(mpau_prefix() + ["--help"], cwd=mpau_dir(), env=_env(),
                            capture_output=True, text=True, encoding="utf-8", errors="replace",
                            timeout=30, creationflags=NO_WINDOW)
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -51,7 +52,7 @@ def login(platform: str, account: str = "main", timeout: int = 1800) -> dict:
         return {"ok": False, "out": f"找不到 mpau：{prefix[0]}", "rc": -1}
     cmd = prefix + [platform, "login", "--account", account or "main", "--headed"]
     try:
-        p = subprocess.run(cmd, cwd=str(mpau_dir()), capture_output=True, text=True,
+        p = run_owned(cmd, cwd=str(mpau_dir()), capture_output=True, text=True,
                            encoding="utf-8", errors="replace", timeout=timeout,
                            env=_env(), creationflags=NO_WINDOW)
         out = (p.stdout or "") + (p.stderr or "")
@@ -72,7 +73,7 @@ def check(platform: str, account: str = "main", timeout: int = 300) -> dict:
         return {"ok": False, "out": f"找不到 mpau：{prefix[0]}", "rc": -1}
     cmd = prefix + [platform, "check", "--account", account or "main"]
     try:
-        p = subprocess.run(cmd, cwd=str(mpau_dir()), capture_output=True, text=True,
+        p = run_owned(cmd, cwd=str(mpau_dir()), capture_output=True, text=True,
                            encoding="utf-8", errors="replace", timeout=timeout,
                            env=_env(), creationflags=NO_WINDOW)
         out = ((p.stdout or "") + (p.stderr or "")).strip()

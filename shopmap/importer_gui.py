@@ -5,16 +5,17 @@ from __future__ import annotations
 import json
 import os
 import queue
-import threading
 from datetime import timedelta
 import tkinter as tk
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tkinter import filedialog, ttk
+from .lifecycle import checkpoint
 
 from . import activity
 from . import diag
 from . import material_importer as mi
+from . import runlog
 from . import theme as T
 from . import thumbs
 from . import ui_mode as ui
@@ -373,7 +374,7 @@ class ImportStep:
             except Exception as exc:  # noqa: BLE001
                 self.q.put(("scanned", (None, exc)))
 
-        threading.Thread(target=work, daemon=True).start()
+        self.app.workers.start(work, name="扫描素材")
 
     def _apply_scan(self, payload) -> None:
         items, err = payload
@@ -413,7 +414,7 @@ class ImportStep:
         self.running = True
         self.btn_next.state(["disabled"])
         self.app.status("正在刷新抖店商品目录…")
-        threading.Thread(target=self._catalog_worker, daemon=True).start()
+        self.app.workers.start(self._catalog_worker, name="刷新商品目录")
 
     def _catalog_worker(self) -> None:
         try:
@@ -438,99 +439,152 @@ class ImportStep:
         self.btn_next.state(["disabled"])
         with_image = bool(self.img_var.get())
         with_ai = bool(self.ai_var.get())
-        threading.Thread(target=self._worker, args=(picked, with_image, with_ai),
-                         daemon=True).start()
+        self.app.workers.start(self._worker, (picked, with_image, with_ai), name="导入素材")
 
     def _worker(self, items, with_image: bool, with_ai: bool) -> None:
         try:
+            runlog.start_batch("素材批量导入", {"视频数": len(items), "补主图": with_image, "提交AI": with_ai})
             self.q.put(("log", f"开始导入 {len(items)} 行…"))
             res = mi.import_items(items, dry_run=False)
             self.q.put(("log", f"新建 {res['created']} 行，更新 {len(res['updates'])} 行"))
             need = {rid: it.kuanhao for rid, it in res["updates"]}
+            videos = {rid: it.abs_path for rid, it in res["updates"]}
             for rid, it in zip(res.get("new_aligned", []), res["plan"]):
                 if rid:
                     need[rid] = it.kuanhao
-            ids = list(res["new_ids"]) + [rid for rid, _ in res["updates"]]
-            self._media(need, ids, with_image, with_ai)
+                    videos[rid] = it.abs_path
+            ids = list(dict.fromkeys(list(res["new_ids"]) + [rid for rid, _ in res["updates"]]))
+            self._media(need, ids, with_image, with_ai, videos=videos)
             self.q.put(("done", None))
         except Exception as exc:  # noqa: BLE001
             self.q.put(("log", f"❌ {type(exc).__name__}: {exc}"))
             self.q.put(("error", exc))
 
-    def _media(self, need: dict, ids: list, with_image: bool, with_ai: bool) -> dict:
-        """补抖店主图 + 提交表格 AI 任务（第 4 步写入时也走这里），返回结果汇总供界面显式提示。"""
+    def _media(self, need: dict, ids: list, with_image: bool, with_ai: bool,
+               *, videos: dict[str, str] | None = None) -> dict:
+        """补商品主图（缺抖店主图时自动从视频抽帧兜底）+ 提交表格 AI 任务，返回结果汇总。"""
+        checkpoint()
+        videos = videos or {}
         summary = {
             "pic_total": len(need) if with_image else 0,
             "pic_ok": 0,
+            "pic_from_video": 0,
             "pic_failed": 0,
             "pic_no_source": 0,
             "ai_batches": 0,
             "ai_submitted": 0,
             "ai_failed": 0,
+            "ai_skipped_no_pic": 0,
         }
+        uploaded_ok: set[str] = set()
         if with_image and need:
             shim_ok, shim_msg = mi.shim_status()
             if not shim_ok:
                 summary["pic_failed"] = len(need)
                 self.q.put(("log", f"⚠ 跳过主图上传：{shim_msg}"))
             else:
-                self.q.put(("progress", (4, "正在准备抖店主图…")))
+                self.q.put(("progress", (4, "正在准备商品主图（缺主图时自动从视频提取）…")))
                 pics = mi.catalog_pics(
                     log=lambda m: self.q.put(("log", "  " + str(m))),
-                    progress=lambda p, msg: self.q.put(("progress", (min(p, 4), msg))))
+                    progress=lambda p, msg: self.q.put(("progress", (min(p, 4), msg)))) or {}
                 if not pics:
-                    summary["pic_no_source"] = len(need)
-                    self.q.put(("log", "⚠ 没有拿到抖店目录（主图一个都没有）。"
-                                       "请先点【刷新抖店目录】。"))
-                else:
-                    ok = 0
-                    failed = 0
-                    no_pic = 0
-                    # 只并行下载不同款号；钉钉附件仍在当前线程按原行序逐条替换。
-                    with ThreadPoolExecutor(max_workers=4) as pool:
-                        pictures = {kh: pool.submit(mi.download_pic, kh, pics.get(kh, ""))
-                                    for kh in dict.fromkeys(need.values())}
-                        for i, (rid, kh) in enumerate(need.items(), 1):
-                            p = pictures[kh].result()
-                            if p is None:
-                                no_pic += 1
-                                if no_pic <= 5:
-                                    self.q.put(("log", f"  ! 款号 {kh} 在抖店目录里没有主图（跳过）"))
-                            elif mi.attach_pic(rid, p):
-                                ok += 1
-                            else:
-                                failed += 1
-                                self.q.put(("log", f"  ! 主图上传未确认 recordId={rid} 款号={kh}"))
-                            self.q.put(("progress", (5 + int(85 * i / len(need)),
-                                                    f"上传主图 {i}/{len(need)}")))
-                    summary["pic_ok"] = ok
-                    summary["pic_failed"] = failed
-                    summary["pic_no_source"] = no_pic
-                    self.q.put(("log", f"主图已确认上传 {ok}/{len(need)} 行"
-                                       + (f"（{failed} 行未确认，请核对钉钉主表）" if failed else "")
-                                       + (f"（{no_pic} 行款号在抖店目录里没主图）" if no_pic else "")))
-        if with_ai and ids:
-            shim_ok, shim_msg = mi.shim_status()
-            if not shim_ok:
-                summary["ai_batches"] = (len(ids) + 9) // 10
-                summary["ai_failed"] = summary["ai_batches"]
-                self.q.put(("log", f"⚠ 跳过 AI 任务提交：{shim_msg}"))
-            else:
-                self.q.put(("progress", (90, f"正在提交 {len(ids)} 行 AI 文案任务…")))
-                self.q.put(("log", f"提交 AI 文案任务（{len(ids)} 行，每批 10 行；受理后钉钉后台异步生成）…"))
-                for start in range(0, len(ids), 10):
-                    end = min(start + 10, len(ids))
-                    summary["ai_batches"] += 1
-                    self.q.put(("progress", (90 + int(8 * start / max(1, len(ids))),
-                                             f"提交 AI 文案任务 {start + 1}–{end}/{len(ids)}…")))
-                    ok = mi.run_ai(ids[start:end])
-                    if ok:
-                        summary["ai_submitted"] += 1
+                    self.q.put(("log", "⚠ 未获取到抖店商品目录，将改用本地缓存或从视频提取图片…"))
+                ok = 0
+                from_video = 0
+                failed = 0
+                no_pic = 0
+
+                def _resolve_task(kh: str, video_path: str):
+                    if self.app.workers.stop.is_set():
+                        return None, ""
+                    return mi.resolve_pic(
+                        kh,
+                        catalog_url=pics.get((kh or "").strip().upper(), ""),
+                        video_path=video_path,
+                    )
+
+                # 同款号有本地/抖店主图时只拉一次；缺主图需抽帧时按 (款号, 视频路径) 各自提取。
+                key_for: dict[str, tuple[str, str]] = {}
+                for rid, kh in need.items():
+                    ukh = (kh or "").strip().upper()
+                    vpath = videos.get(rid, "")
+                    if ukh and (pics.get(ukh) or mi._cached_local_pic(ukh)):
+                        key_for[rid] = (ukh, vpath)
+                        # 同款号共享同一个任务键，若下载失败仍可回退该视频抽帧
                     else:
-                        summary["ai_failed"] += 1
-                    self.q.put(("log", f"  第 {start + 1}–{end} 行："
-                                + ("已受理（后台异步生成中，请下一步检查实际文案）"
-                                   if ok else "未确认受理，请先核对钉钉主表再决定是否手动点「生成」")))
+                        key_for[rid] = (ukh, vpath)
+
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    futures: dict[tuple[str, str], object] = {}
+                    for rid in need:
+                        k = key_for[rid]
+                        if k not in futures:
+                            futures[k] = pool.submit(_resolve_task, k[0], k[1])
+                    for i, (rid, kh) in enumerate(need.items(), 1):
+                        checkpoint()
+                        p, source = futures[key_for[rid]].result()
+                        checkpoint()
+                        if p is None:
+                            no_pic += 1
+                            if no_pic <= 8:
+                                vtip = f"（视频：{Path(videos[rid]).name}）" if videos.get(rid) else ""
+                                self.q.put(("log", f"  ! 款号 {kh or '-'} 无法获取主图且视频提取图片失败{vtip}，已跳过上传"))
+                        elif mi.attach_pic(rid, p):
+                            ok += 1
+                            uploaded_ok.add(rid)
+                            if source == "视频截帧":
+                                from_video += 1
+                        else:
+                            failed += 1
+                            self.q.put(("log", f"  ! 主图上传未确认 recordId={rid} 款号={kh or '-'} 来源={source}"))
+                        self.q.put(("progress", (5 + int(85 * i / len(need)),
+                                                f"上传主图 {i}/{len(need)}")))
+                summary["pic_ok"] = ok
+                summary["pic_from_video"] = from_video
+                summary["pic_failed"] = failed
+                summary["pic_no_source"] = no_pic
+                self.q.put(("log", f"主图已确认上传 {ok}/{len(need)} 行"
+                                   + (f"（其中视频提取 {from_video} 行）" if from_video else "")
+                                   + (f"（{failed} 行未确认，请核对钉钉主表）" if failed else "")
+                                   + (f"（{no_pic} 行无法获取或提取图片）" if no_pic else "")))
+        checkpoint()
+        if with_ai and ids:
+            # 门禁：原本需要补主图却没确认上传成功的行，绝不提交给钉钉 AI，
+            # 防止图片列为空导致标题/正文/话题全部生成「请你提供有效的图片」。
+            dedup_ids = list(dict.fromkeys(ids))
+            if with_image and need:
+                ai_ids = [rid for rid in dedup_ids if (rid not in need) or (rid in uploaded_ok)]
+                skipped_ai = len(dedup_ids) - len(ai_ids)
+            else:
+                ai_ids = dedup_ids
+                skipped_ai = 0
+            summary["ai_skipped_no_pic"] = skipped_ai
+            if skipped_ai:
+                self.q.put(("log", f"⚠ 有 {skipped_ai} 行主图未确认上传，已跳过提交 AI 文案任务"
+                                   "（避免钉钉返回「请提供有效图片」）；请导出当前日志排查后重试。"))
+            if ai_ids:
+                shim_ok, shim_msg = mi.shim_status()
+                if not shim_ok:
+                    summary["ai_batches"] = (len(ai_ids) + 9) // 10
+                    summary["ai_failed"] = summary["ai_batches"]
+                    self.q.put(("log", f"⚠ 跳过 AI 任务提交：{shim_msg}"))
+                else:
+                    self.q.put(("progress", (90, f"正在提交 {len(ai_ids)} 行 AI 文案任务…")))
+                    self.q.put(("log", f"提交 AI 文案任务（{len(ai_ids)} 行，每批 10 行；受理后钉钉后台异步生成）…"))
+                    for start in range(0, len(ai_ids), 10):
+                        checkpoint()
+                        end = min(start + 10, len(ai_ids))
+                        summary["ai_batches"] += 1
+                        self.q.put(("progress", (90 + int(8 * start / max(1, len(ai_ids))),
+                                                 f"提交 AI 文案任务 {start + 1}–{end}/{len(ai_ids)}…")))
+                        ok = mi.run_ai(ai_ids[start:end])
+                        if ok:
+                            summary["ai_submitted"] += 1
+                        else:
+                            summary["ai_failed"] += 1
+                        self.q.put(("log", f"  第 {start + 1}–{end} 行："
+                                    + ("已受理（后台异步生成中，请下一步检查实际文案）"
+                                       if ok else "未确认受理，请先核对钉钉主表再决定是否手动点「生成」")))
         return summary
 
     # ---------- 写入表格（预览窗 → 建行 + 主图 + AI + 定时 + 平台 + 关键词） ----------
@@ -548,6 +602,13 @@ class ImportStep:
 
         def worker():
             stage = "匹配视频路径与记录行号"
+            runlog.start_batch("写入素材与排期", {
+                "计划条数": len(plan),
+                "起始日期": metadata.get("base_date"),
+                "天数": len(metadata.get("days") or []),
+                "补主图": with_image,
+                "提交AI": with_ai,
+            })
             try:
                 prefs_use = prefs
                 kw_use = kw_pairs
@@ -583,15 +644,20 @@ class ImportStep:
                     kw_use = [(remap.get(r, r), n) for r, n in kw_pairs]
                     ai_use = [(remap.get(r, r), v) for r, v in ai_use]
                     no_plat[:] = [remap.get(r, r) for r in no_plat]
+                    need_image = {remap.get(k, k): v for k, v in need_image.items()}
+                    need_ai = [remap.get(r, r) for r in need_ai]
                     need = {p["recordId"]: p.get("款号", "") for p in pend}
                     need_image.update(need)
                     need_ai.extend(need)
+                videos_by_rid = {p["recordId"]: p.get("视频", "") for p in plan if p.get("recordId") and p.get("视频")}
                 media_summary = {}
                 if need_image or need_ai:
                     stage = "上传主图及提交 AI 任务"
-                    media_summary = self._media(need_image, need_ai, with_image, with_ai)
+                    media_summary = self._media(need_image, need_ai, with_image, with_ai,
+                                                videos=videos_by_rid)
 
                 stage = "写入排期、关键词和 AI 标注并读回核对"
+                checkpoint()
                 self.q.put(("progress", (90, "正在写入定时发布并读回核对…")))
                 res = pb.write_reviewed_plan(plan, kw_use, ai_use)
                 self.q.put(("log", f"✅ {res['written']} 行的定时、活动关键词和 AI 标注已逐行读回核对"))
@@ -616,12 +682,14 @@ class ImportStep:
                     self.q.put(("log", line))
                 self.q.put(("schedule_error", ("写入失败", exc)))
 
-        threading.Thread(target=worker, daemon=True).start()
+        self.app.workers.start(worker, name="写入素材与排期")
 
     @staticmethod
     def _media_warnings(summary):
         return [f"{label} {summary[key]} {unit}" for key, label, unit in (
-            ("pic_failed", "主图未确认", "行"), ("pic_no_source", "缺主图来源", "行"),
+            ("pic_failed", "主图未确认", "行"),
+            ("pic_no_source", "缺主图且视频提图失败", "行"),
+            ("ai_skipped_no_pic", "因缺图跳过AI", "行"),
             ("ai_failed", "AI 未确认受理", "批"),
         ) if summary.get(key)]
 
@@ -662,6 +730,7 @@ class ImportStep:
                 pending = None
                 if kind == "log":
                     self.log.insert("end", str(payload) + "\n")
+                    runlog.record("素材导入", str(payload))
                 elif kind == "done":
                     self.running = False
                     self.btn_next.state(["!disabled"])
@@ -978,6 +1047,7 @@ class SchedStep:
                 groups, seen = [], set()
                 index = pb.existing_index()
                 for i, (folder, selected) in enumerate(sources, 1):
+                    checkpoint()
                     path = Path(folder)
                     if not folder or not path.is_dir():
                         raise pb.BatchError(f"第 {i} 天的文件夹不可达：{folder or '未选择'}")
@@ -995,7 +1065,7 @@ class SchedStep:
                 return
             self.import_step.q.put(("schedule_scanned", (groups, per_day, base, index)))
 
-        threading.Thread(target=scan, daemon=True).start()
+        self.app.workers.start(scan, name="扫描排期文件夹")
 
     def _set_busy(self, label: str, *, writing: bool = False) -> None:
         self._busy = bool(label)
@@ -1009,6 +1079,8 @@ class SchedStep:
         return self._inputs != (self.import_step.sources(), self.n_var.get(), self.date_var.get())
 
     def _confirm_scan(self, groups, per_day, base, index) -> None:
+        if self.app.workers.stop.is_set():
+            return
         cleaned = {folder for folder, _ in groups if Path(folder) in self.import_step.cleaned_folders}
         extra = []
         for i, (folder, items) in enumerate(groups, 1):
@@ -1032,8 +1104,7 @@ class SchedStep:
             return
         _save_state({"folder": groups[0][0], "per_day": per_day, "base_date": base})
         self.app.status("生成排期：扫文件夹 → 查对应表 → 算时间 → 取预览图…")
-        threading.Thread(target=self._worker, args=(groups, per_day, base, index, cleaned), daemon=True
-                         ).start()
+        self.app.workers.start(self._worker, (groups, per_day, base, index, cleaned), name="生成排期预览")
 
     def _worker(self, groups: list, per_day: int, base: str, index, cleaned) -> None:
         q = self.import_step.q
@@ -1046,7 +1117,13 @@ class SchedStep:
             res = pb.build_days(groups, per_day, base, index, cleaned_folders=cleaned)
             # 只读回本批要排的这些行
             kuanhaos = [p.get("款号", "") for p in res["plan"]]
-            imgs = thumbs.prepare_cover(kuanhaos, 96, 128)
+            videos_by_kh = {}
+            for p in res["plan"]:
+                kh = (p.get("款号") or "").strip().upper()
+                if kh and p.get("视频") and kh not in videos_by_kh:
+                    videos_by_kh[kh] = p["视频"]
+            imgs = thumbs.prepare_cover(kuanhaos, 96, 128, videos=videos_by_kh)
+            checkpoint()
             try:
                 names = [n for n in dict.fromkeys(activity.names()) if n]
             except Exception:
@@ -1074,6 +1151,8 @@ class SchedStep:
         self._schedule()
 
     def _open_preview(self, payload) -> None:
+        if self.app.workers.stop.is_set():
+            return
         res, imgs = payload[0], payload[1]
         names = payload[2] if len(payload) > 2 else None
         if payload is not self._pv_payload:

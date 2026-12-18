@@ -136,7 +136,7 @@ class UpdateNotice:
                 self.app._ui(lambda msg=str(exc): self.failed(msg))
             else:
                 self.app._ui(lambda: completed(result))
-        threading.Thread(target=worker, daemon=daemon).start()
+        self.app.workers.start(worker, name="软件更新")
 
     def failed(self, message):
         self.state, self.error = "error", message or "请检查网络后重试。"
@@ -170,6 +170,8 @@ class UpdateNotice:
             self.state, self.progress = "download", 0
             self.render()
             def progress(value):
+                from .lifecycle import checkpoint
+                checkpoint()
                 if self.closed.is_set():
                     raise InterruptedError("应用已关闭")
                 self.app._ui(lambda: self.set_progress(value))
@@ -192,7 +194,8 @@ class UpdateNotice:
 
     def install(self):
         a = self.app
-        if (a._foot_busy or a.env_step._busy or a.tab_map.running or a.tab_import.running or a.sched_step._busy
+        if (a.workers.stop.is_set() or a.workers.active()
+                or a._foot_busy or a.env_step._busy or a.tab_map.running or a.tab_import.running or a.sched_step._busy
                 or a.review_step.saving or a.review_step._loading or a.review_step._changed()
                 or a.tab_publish.running or a.tab_publish._loading or a.grab_current()):
             self.state = "ready"
@@ -205,4 +208,6 @@ class UpdateNotice:
             self.failed(str(exc))
             return
         self.package = None  # 临时文件已交给独立安装进程
+        if a.close_controller is not None:
+            a.close_controller.dispose()
         a.destroy()

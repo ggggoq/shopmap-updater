@@ -69,16 +69,17 @@ async def _scrape(progress=None, log=None) -> list[dict]:
             headless=True,
             args=["--no-proxy-server", "--disable-blink-features=AutomationControlled"],
         )
-        ctx = await browser.new_context(storage_state=storage, viewport={"width": 1700, "height": 1050})
-        page = await ctx.new_page()
+        ctx = None
 
         async def on_req(req):
             u = req.url
             if tmpl["url"] is None and "/product/tproduct/list?" in u and "Traction" not in u:
                 tmpl["url"] = u
 
-        page.on("request", on_req)
         try:
+            ctx = await browser.new_context(storage_state=storage, viewport={"width": 1700, "height": 1050})
+            page = await ctx.new_page()
+            page.on("request", on_req)
             await page.goto(LIST_URL, wait_until="domcontentloaded", timeout=90000)
             await asyncio.sleep(8)
             if not tmpl["url"]:
@@ -89,6 +90,8 @@ async def _scrape(progress=None, log=None) -> list[dict]:
             total = None
             page_no = 0
             while page_no < 80:
+                from .lifecycle import checkpoint
+                checkpoint()
                 url = _re.sub(r"([?&])page=\d+", lambda m: f"{m.group(1)}page={page_no}",
                               tmpl["url"], flags=_re.I)
                 url = _re.sub(r"([?&])pageSize=\d+", lambda m: f"{m.group(1)}pageSize=20",
@@ -109,8 +112,11 @@ async def _scrape(progress=None, log=None) -> list[dict]:
                 page_no += 1
                 await asyncio.sleep(0.4)
         finally:
-            await ctx.close()
-            await browser.close()
+            try:
+                if ctx is not None:
+                    await ctx.close()
+            finally:
+                await browser.close()
 
     recs: list[dict] = []
     multi, zero = [], []

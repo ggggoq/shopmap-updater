@@ -5,7 +5,6 @@ from __future__ import annotations
 import contextlib
 import io
 import queue
-import threading
 import time
 import tkinter as tk
 from tkinter import ttk
@@ -20,6 +19,7 @@ from .publish import executor as ex
 from .publish import platpref
 from .publish.platforms import PLATFORM_ORDER
 from .settings import DISABLED_PLATFORMS
+from .lifecycle import checkpoint, stopping
 
 PLAT_LABEL = {"tmall": "光合", "douyin": "抖音", "xiaohongshu": "小红书"}
 PLAT_SEL = [k for k in PLATFORM_ORDER if k not in DISABLED_PLATFORMS]
@@ -106,9 +106,9 @@ class PublishPanel:
         self.running = False
         self._loading = False
         self._step = 6
-        self._dry_default = True
+        self._dry_default = False
 
-        self.dry_var = tk.BooleanVar(value=True)
+        self.dry_var = tk.BooleanVar(value=False)
         self.writeback_var = tk.BooleanVar(value=True)
         # 默认只看本批刚写入的行；勾上才列出所有未发布的历史行
         self.all_rows_var = tk.BooleanVar(value=False)
@@ -240,7 +240,7 @@ class PublishPanel:
                                    value=self.all_rows_var.get(), bg="#FCFCFE",
                                    command=self._toggle_scope)
             self.chk_all.pack(side="left")
-            self.sw = T.Switch(bar, "演练模式（不真发）", value=True, bg="#FCFCFE",
+            self.sw = T.Switch(bar, "演练模式（不真发）", value=False, bg="#FCFCFE",
                                command=self._set_dry)
             self.sw.pack(side="left")
             self.dry_var.trace_add("write", lambda *_: self.sw.set(bool(self.dry_var.get())))
@@ -309,6 +309,7 @@ class PublishPanel:
                 plans: dict[str, dict] = {}
                 total = max(1, len(usable))
                 for idx, r in enumerate(usable, 1):
+                    checkpoint()
                     rid = r.get("recordId", "")
                     per = {}
                     for key in PLATFORM_ORDER:
@@ -325,7 +326,7 @@ class PublishPanel:
                 payload = (None, None, None, exc, [])
             self.q.put(("rows", (payload, on_done)))
 
-        threading.Thread(target=work, daemon=True).start()
+        self.app.workers.start(work, name="读取待发布记录")
 
     def _apply_rows(self, payload) -> None:
         raw, usable, plans, err, published = payload
@@ -418,16 +419,24 @@ class PublishPanel:
         kuanhaos = sorted({kh for kh in self._row_kh.values() if kh and kh not in self._cover_paths})
         if not kuanhaos:
             return
+        videos = {}
+        for rid, kh in self._row_kh.items():
+            ukh = (kh or "").strip().upper()
+            if ukh and ukh not in videos:
+                row = self.by_rid.get(rid)
+                vp = ex.dws.row_value(row, "视频路径") if row else ""
+                if vp:
+                    videos[ukh] = vp
 
         def work():
             try:
-                m = thumbs.prepare_cover(kuanhaos, 42, 42)
+                m = thumbs.prepare_cover(kuanhaos, 42, 42, videos=videos)
                 self.q.put(("thumbs", {k: str(thumbs.rounded(v,42,42,8) or v)
                                        for k,v in m.items() if v}))
             except Exception:
                 pass
 
-        threading.Thread(target=work, daemon=True).start()
+        self.app.workers.start(work, name="准备发布预览图")
 
     def _apply_thumbs(self, mapping: dict) -> None:
         self._cover_paths.update(mapping)
@@ -681,6 +690,10 @@ class PublishPanel:
         m.show()
 
     def _go(self, picked, dry: bool, commit: bool) -> None:
+        if self.app.workers.stop.is_set():
+            return
+        from . import runlog
+        runlog.start_batch("发布执行", {"条数": len(picked), "演练模式": dry, "写回表格": commit})
         self.res_table.clear()
         self.rtree.clear()
         self.res_hint.configure(text="0 行已执行")
@@ -689,7 +702,7 @@ class PublishPanel:
         self.running = True
         self.btn_run.state(["disabled"])
         self.app.status("正在发布…", 0)
-        threading.Thread(target=self._worker, args=(picked, dry, commit), daemon=True).start()
+        self.app.workers.start(self._worker, (picked, dry, commit), name="发布与结果回写")
 
     def _worker(self, picked, dry: bool, commit: bool) -> None:
         tee = _Tee(self.q)
@@ -699,12 +712,15 @@ class PublishPanel:
             self.q.put(("log", f"❌ {type(exc).__name__}: {exc}"))
             self.q.put(("error", exc))
         finally:
-            self.q.put(("done", len(picked)))
+            self.q.put(("stopped" if stopping() else "done", len(picked)))
 
     def _run_rows(self, picked, dry: bool, commit: bool, tee) -> None:
         mode = "dry-run" if dry else "publish"
         paused_accounts = set()
         for rid, plats in picked:
+            if stopping():
+                self.q.put(("log", "正在退出：当前发布结果已处理，后续记录未启动。"))
+                break
             row = self.by_rid.get(rid)
             if row is None:
                 continue
@@ -753,7 +769,10 @@ class PublishPanel:
         def flush():
             nonlocal last_status
             if logs:
-                self.log.insert("end", "\n".join(logs) + "\n")
+                from . import runlog
+                text = "\n".join(logs)
+                self.log.insert("end", text + "\n")
+                runlog.record("发布执行", text)
                 logs.clear()
             if last_status is not None:
                 if isinstance(last_status, tuple):
@@ -794,6 +813,9 @@ class PublishPanel:
                                   f"（已发布 {pubs} 行不读取"
                                   + (f"，非本批 {notbatch} 行不读取" if notbatch else "") + "）",
                                   "dim")
+                elif kind == "stopped":
+                    self.running = False
+                    self.log_state.configure(text="已安全停止，后续任务未启动")
                 elif kind == "done":
                     n = payload if isinstance(payload, int) else 0
                     self.running = False
