@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -21,7 +22,8 @@ from .settings import BASE_ID, NO_WINDOW, dws_binary
 
 
 # dws.exe 并发调用会互相拖住（读 token 文件 / 同一后端会话），
-# 实测两个线程同时读表会卡到几十秒不返回。串行化：排队等，但不互相拖死。
+# 实测两个线程或跨进程（GUI + 后台光合复查）同时调 dws 会互相拖超时。
+# 进程内用 _DWS_LOCK，跨进程用操作系统字节锁 dws.lock 统一串行化。
 _DWS_LOCK = threading.Lock()
 
 # 随包 CLI 的 record create/update 单次最多支持 100 条；拆到 20 条是出于降低单次慢事务超时风险
@@ -29,12 +31,37 @@ _DWS_LOCK = threading.Lock()
 WRITE_CHUNK = 20
 READBACK_DELAYS = (0, 0.5, 1.2, 2.5)
 UPDATE_CONFIRM_DELAYS = (0, 1.0, 2.5, 5.0)
+PRE_EXEC_RETRY_DELAYS = (1.0, 2.0, 4.0)
 _PRE_EXEC_RETRY_REASONS = frozenset({
     "等待钉钉服务响应超时",
     "未能建立网络连接",
     "连接被拒绝",
+    "连接被中途断开",
     "TLS 握手超时",
+    "域名解析失败",
 })
+
+
+@contextmanager
+def dws_session_lock(*, timeout: float = 90.0):
+    """进程内 + 跨进程（GUI / 后台复查）串行化 dws 调用，崩溃时 OS 自动释放文件锁。"""
+    lease = None
+    with _DWS_LOCK:
+        try:
+            from .process_state import ProcessState
+            candidate = ProcessState().dws_lease()
+            if candidate.acquire_wait(timeout=timeout):
+                lease = candidate
+        except Exception:
+            lease = None
+        try:
+            yield
+        finally:
+            if lease is not None:
+                try:
+                    lease.release()
+                except Exception:
+                    pass
 
 
 class DwsError(RuntimeError):
@@ -252,12 +279,12 @@ def run(args: list[str], timeout: int = 180, allow_write: bool = False) -> Any:
     payload = None
     attempt = 0
     max_attempts = attempts
-    pre_exec_retried = False
+    pre_exec_retries = 0
     while attempt < max_attempts:
         attempt += 1
         try:
             wait_t0 = time.monotonic()
-            with _DWS_LOCK:
+            with dws_session_lock(timeout=max(30.0, float(timeout))):
                 total_lock_wait += time.monotonic() - wait_t0
                 if use_tree_runner:
                     proc = run_process_tree(cmd, timeout=timeout, env=clean_env())
@@ -285,13 +312,14 @@ def run(args: list[str], timeout: int = 180, allow_write: bool = False) -> Any:
         reason = next((reason for pattern, reason in _CONNECTION_ERRORS if re.search(pattern, msg, re.I)), None)
         if reason:
             if attempt < max_attempts:
-                time.sleep(0.5 * attempt)
+                time.sleep(0.8 * attempt)
                 continue
-            # 写操作严禁盲目重放；仅当 dws 结构化证明连 TCP/请求都尚未开始执行时，允许安全补试 1 次。
-            if allow_write and not pre_exec_retried and is_proven_pre_execution_failure(payload, reason):
-                pre_exec_retried = True
+            # 写操作严禁盲目重放；仅当 dws 结构化证明连 TCP/请求都尚未开始执行时，按阶梯退避安全补试。
+            if allow_write and pre_exec_retries < len(PRE_EXEC_RETRY_DELAYS) and is_proven_pre_execution_failure(payload, reason):
+                delay = PRE_EXEC_RETRY_DELAYS[pre_exec_retries]
+                pre_exec_retries += 1
                 max_attempts += 1
-                time.sleep(0.8)
+                time.sleep(delay)
                 continue
             raise diagnostic(_request_error(args, reason, allow_write, payload), attempt, max_attempts, proc.returncode)
         msg = re.sub(r"(https?://[^/\s\"']+)/server/[^\"'\\\s]+", r"\1/server/…", msg)

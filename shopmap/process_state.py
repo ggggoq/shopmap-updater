@@ -6,6 +6,7 @@ import getpass
 import hashlib
 import os
 from pathlib import Path
+import time
 import uuid
 
 
@@ -46,6 +47,15 @@ class FileLease:
         self.file = file
         return True
 
+    def acquire_wait(self, *, timeout: float = 90.0, poll: float = 0.05) -> bool:
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            if self.acquire():
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(poll)
+
     def release(self):
         if self.file is not None:
             file, self.file = self.file, None
@@ -83,6 +93,9 @@ class ProcessState:
 
     def recheck_lease(self):
         return FileLease(self.directory / "recheck.lock")
+
+    def dws_lease(self):
+        return FileLease(self.directory / "dws.lock")
 
     def recheck_idle(self):
         lease = self.recheck_lease()

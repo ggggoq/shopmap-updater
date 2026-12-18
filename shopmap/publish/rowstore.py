@@ -124,18 +124,27 @@ def write_cells(record_id: str, cells: dict, *, allow_write: bool) -> dict:
         _dws.write_rows([{"recordId": record_id, "cells": cells}], MAIN_TABLE_ID,
                         allow_write=True)
     except _dws.DwsNetworkError:
-        # 写回执丢失不代表服务端没写：按只读核对目标值是否已落盘，绝不重放 update。
+        # 写回执丢失不代表服务端没写：先按退避只读核对目标值是否已落盘；
+        # 读回本身遇网络抖动时不提前 break；若明确核查到服务端仍为旧值，才做 1 次幂等补写。
+        confirmed_stale = False
         for delay in _dws.UPDATE_CONFIRM_DELAYS:
             if delay:
                 time.sleep(delay)
             try:
                 ok, row, _mismatch = _verify_once()
+            except _dws.DwsNetworkError:
+                continue
             except _dws.DwsError:
                 break
             if ok and row is not None:
                 return {"dry": False, "recordId": record_id, "verified": True,
                         "row": row, "skipped": list(dropped)}
-        raise
+            if row is not None:
+                confirmed_stale = True
+        if not confirmed_stale:
+            raise
+        _dws.write_rows([{"recordId": record_id, "cells": cells}], MAIN_TABLE_ID,
+                        allow_write=True)
 
     # 只向服务端读回刚写的记录；遇到主从同步延迟时短退避重读，保留完整行供调用方使用。
     last_row: dict | None = None

@@ -362,3 +362,119 @@ class DingTalkReliabilityTests(TestCase):
                         subprocess.CompletedProcess([], 0, json.dumps(payload), "")) as run:
                     self.assertEqual(call(), expected)
                     run.assert_called_once()
+
+    def test_attach_pic_survives_three_pre_exec_timeouts_and_recovers_after_stale_readback(self):
+        pic = self.root / "real.jpg"
+        pic.write_bytes(b"\xff\xd8\xff\xe0" + b"0" * 1024)
+        fid = MAIN_FIELD["图片"]
+        pre_exec = json.dumps({
+            "error": {
+                "cause": 'Post "https://mcp-gw.dingtalk.com": dial tcp 203.119.213.249:443: i/o timeout',
+                "execution_started": False,
+                "stage": "request",
+            }
+        })
+        mid_timeout = json.dumps({
+            "error": {
+                "cause": 'Post "https://mcp-gw.dingtalk.com": context deadline exceeded',
+                "execution_started": True,
+                "stage": "request",
+            }
+        })
+        good = json.dumps({
+            "status": "verified",
+            "executed": True,
+            "attachmentVerification": "verified",
+            "resolved": {"recordId": "r1", "fieldId": fid},
+        })
+
+        # 1) 连续 2 次确认未执行的建连超时（原逻辑第 2 次就放弃），第 3 次成功
+        with patch.object(mi, "_shim_binary", return_value="dws.exe"), \
+             patch.object(dws, "cli_network_args", return_value=[]), \
+             patch.object(dws, "run_process_tree", side_effect=[
+                 subprocess.CompletedProcess([], 1, "", pre_exec),
+                 subprocess.CompletedProcess([], 1, "", pre_exec),
+                 subprocess.CompletedProcess([], 0, good, ""),
+             ]) as run_mock:
+            self.assertTrue(mi.attach_pic("r1", pic))
+        self.assertEqual(run_mock.call_count, 3)
+
+        # 2) 上传发包后超时，但只读核查发现图片列其实已有值 → 直接判成功，不重复上传
+        with patch.object(mi, "_shim_binary", return_value="dws.exe"), \
+             patch.object(dws, "cli_network_args", return_value=[]), \
+             patch.object(dws, "run_process_tree",
+                          return_value=subprocess.CompletedProcess([], 1, "", mid_timeout)) as run_mock, \
+             patch.object(dws, "read_records",
+                          return_value=[{"recordId": "r1", "cells": {fid: [{"name": "real.jpg"}]}}]):
+            self.assertTrue(mi.attach_pic("r1", pic))
+        run_mock.assert_called_once()
+
+        # 3) 上传发包后超时，只读核查确认仍为空 → 执行 1 次幂等补传成功
+        with patch.object(mi, "_shim_binary", return_value="dws.exe"), \
+             patch.object(dws, "cli_network_args", return_value=[]), \
+             patch.object(dws, "run_process_tree", side_effect=[
+                 subprocess.CompletedProcess([], 1, "", mid_timeout),
+                 subprocess.CompletedProcess([], 0, good, ""),
+             ]) as run_mock, \
+             patch.object(dws, "read_records",
+                          return_value=[{"recordId": "r1", "cells": {}}]):
+            self.assertTrue(mi.attach_pic("r1", pic))
+        self.assertEqual(run_mock.call_count, 2)
+
+    def test_rowstore_keeps_retrying_readback_and_rewrites_only_when_confirmed_stale(self):
+        # 1) 写回超时后，第 1 次读回也遇到网络抖动不提前 break，第 2 次读回命中新值
+        with patch.object(rowstore, "existing_field_ids", return_value={"status"}), \
+             patch.object(rowstore._dws, "write_rows", side_effect=dws.DwsNetworkError("超时")) as wmock, \
+             patch.object(rowstore._dws, "read_records", side_effect=[
+                 dws.DwsNetworkError("瞬时断线"),
+                 [{"recordId": "r1", "cells": {"status": "需人工处理"}}],
+             ]) as rmock:
+            res = rowstore.write_cells("r1", {"status": "需人工处理"}, allow_write=True)
+        self.assertTrue(res["verified"])
+        wmock.assert_called_once()
+        self.assertEqual(rmock.call_count, 2)
+
+        # 2) 写回超时且读回明确显示仍是旧值「发布中」→ 安全补写 1 次并验证成功
+        with patch.object(rowstore, "existing_field_ids", return_value={"status"}), \
+             patch.object(rowstore._dws, "write_rows", side_effect=[dws.DwsNetworkError("超时"), {"ok": True}]) as wmock, \
+             patch.object(rowstore._dws, "read_records", side_effect=[
+                 [{"recordId": "r1", "cells": {"status": "发布中"}}],
+                 [{"recordId": "r1", "cells": {"status": "发布中"}}],
+                 [{"recordId": "r1", "cells": {"status": "发布中"}}],
+                 [{"recordId": "r1", "cells": {"status": "发布中"}}],
+                 [{"recordId": "r1", "cells": {"status": "需人工处理"}}],
+             ]):
+            res = rowstore.write_cells("r1", {"status": "需人工处理"}, allow_write=True)
+        self.assertTrue(res["verified"])
+        self.assertEqual(wmock.call_count, 2)
+
+        # 3) 读回一直网络失败（无法确认服务端状态）→ 绝不盲目补写，直接抛错
+        with patch.object(rowstore, "existing_field_ids", return_value={"status"}), \
+             patch.object(rowstore._dws, "write_rows", side_effect=dws.DwsNetworkError("超时")) as wmock, \
+             patch.object(rowstore._dws, "read_records", side_effect=dws.DwsNetworkError("一直断网")):
+            with self.assertRaises(dws.DwsNetworkError):
+                rowstore.write_cells("r1", {"status": "需人工处理"}, allow_write=True)
+        wmock.assert_called_once()
+
+    def test_dws_lease_blocks_until_other_holder_releases(self):
+        from shopmap.process_state import ProcessState
+        import threading
+
+        state = ProcessState(self.root)
+        first = state.dws_lease()
+        self.assertTrue(first.acquire())
+        second = state.dws_lease()
+        self.assertFalse(second.acquire_wait(timeout=0.05, poll=0.01))
+
+        def release_later():
+            import time as _t
+            _t.sleep(0.08)
+            first.release()
+
+        t = threading.Thread(target=release_later)
+        t.start()
+        try:
+            self.assertTrue(second.acquire_wait(timeout=2.0, poll=0.02))
+        finally:
+            second.release()
+            t.join(2)

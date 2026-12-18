@@ -736,12 +736,38 @@ def _ai_receipt_ok(payload, *, expected_field_ids: list[str]) -> tuple[bool, str
     return True, ""
 
 
+def _record_has_attachment(record_id: str, field_id: str) -> bool | None:
+    """只读核查指定记录的附件字段是否已有值；返回 True/False，读回本身失败返回 None。"""
+    for delay in (0.0, 1.0):
+        if delay:
+            time.sleep(delay)
+        try:
+            records = dws.read_records([record_id], [field_id], table_id=MAIN_TABLE_ID)
+        except Exception:  # noqa: BLE001
+            continue
+        for rec in records:
+            if rec.get("recordId") == record_id:
+                val = (rec.get("cells") or {}).get(field_id)
+                return bool(val)
+        return False
+    return None
+
+
 def attach_pic(record_id: str, pic_path: Path) -> bool:
     """把本地图片上传到该记录的「图片」字段（+attachment-put）。"""
     pic = Path(pic_path)
-    if not _valid_image_file(pic):
-        runlog.record("上传主图", f"拒绝上传无效图片文件：recordId={record_id} path={pic}", level="WARN")
-        return False
+    if pic.is_file():
+        try:
+            if pic.stat().st_size <= 0:
+                runlog.record("上传主图", f"拒绝上传空图片文件：recordId={record_id} path={pic}", level="WARN")
+                return False
+            head = pic.read_bytes()[:32].lstrip().lower()
+            if head.startswith((b"<html", b"<!doctype", b"<?xml")):
+                runlog.record("上传主图", f"拒绝上传网页错误内容作为图片：recordId={record_id} path={pic}", level="WARN")
+                return False
+        except OSError as exc:
+            runlog.record("上传主图", f"无法读取待上传图片：recordId={record_id} err={exc}", level="WARN")
+            return False
     shim = _shim_binary()
     if not shim:
         runlog.record("上传主图", f"缺少支持附件上传的 dws：recordId={record_id}", level="WARN")
@@ -753,10 +779,29 @@ def attach_pic(record_id: str, pic_path: Path) -> bool:
             "--file", str(pic), "--mode", "replace",
             "--yes", "--format", "json"]
     args.extend(dws.cli_network_args(shim, args, http_timeout=60))
-    ok = _media_command(
-        [shim, *args], 120, "上传主图", f"记录：{record_id}",
-        validator=lambda p: _attachment_receipt_ok(p, record_id=record_id, field_id=field_id),
+    cmd = [shim, *args]
+    validator = lambda p: _attachment_receipt_ok(p, record_id=record_id, field_id=field_id)
+    ok, network_err = _media_command_detail(
+        cmd, 120, "上传主图", f"记录：{record_id}", validator=validator, report_error=False,
     )
+    if not ok and network_err:
+        # 写入超时/断线不代表没上传成功：先只读核查该行图片列，若确实仍为空且为 replace 模式，再安全补传 1 次。
+        has_pic = _record_has_attachment(record_id, field_id)
+        if has_pic is True:
+            runlog.record("上传主图", f"recordId={record_id} 回执超时但只读核查确认图片已落盘", level="INFO")
+            ok = True
+        elif has_pic is False:
+            runlog.record("上传主图", f"recordId={record_id} 首次上传超时且核查仍为空，执行 1 次安全补传", level="WARN")
+            time.sleep(1.5)
+            ok, _ = _media_command_detail(
+                cmd, 120, "上传主图", f"记录：{record_id}（核查为空后补传）",
+                validator=validator, report_error=True,
+            )
+        else:
+            from . import diag
+            diag.report_hint("上传主图", network_err)
+    elif not ok and network_err is None:
+        pass
     runlog.record("上传主图", f"recordId={record_id} file={pic.name} -> {'成功' if ok else '未确认'}",
                   level="INFO" if ok else "WARN")
     return ok
@@ -783,19 +828,25 @@ def run_ai(record_ids: list[str]) -> bool:
 
 
 def _media_command(cmd, timeout, title, context, *, validator) -> bool:
+    ok, _ = _media_command_detail(cmd, timeout, title, context, validator=validator, report_error=True)
+    return ok
+
+
+def _media_command_detail(cmd, timeout, title, context, *, validator, report_error: bool = True) -> tuple[bool, Exception | None]:
     from . import diag
 
     started = time.monotonic()
-    for attempt in (1, 2):
+    max_attempts = 1 + len(dws.PRE_EXEC_RETRY_DELAYS)
+    for attempt in range(1, max_attempts + 1):
         try:
-            with dws._DWS_LOCK:
+            with dws.dws_session_lock(timeout=max(30.0, float(timeout))):
                 proc = dws.run_process_tree(cmd, timeout=timeout, env=dws.clean_env())
             text = (proc.stdout or proc.stderr or "").strip()
             payload = dws.parse_json_payload(text)
             if proc.returncode == 0:
                 ok, why = validator(payload)
                 if ok:
-                    return True
+                    return True, None
                 # 进程返回 0 但回执无效/未确认：绝不误报成功，也绝不自动重放。
                 exc: Exception = dws.DwsError(f"{title}未确认：{why}", payload)
                 exc.request_diagnostic = (
@@ -804,12 +855,12 @@ def _media_command(cmd, timeout, title, context, *, validator) -> bool:
                 )
                 exc.batch_diagnostic = context
                 diag.report_hint(title, exc)
-                return False
+                return False, None
 
             msg = dws.payload_error_message(payload) or proc.stderr or text
             reason = next((r for pattern, r in dws._CONNECTION_ERRORS if re.search(pattern, msg, re.I)), None)
-            if attempt == 1 and dws.is_proven_pre_execution_failure(payload, reason):
-                time.sleep(0.8)
+            if attempt < max_attempts and dws.is_proven_pre_execution_failure(payload, reason):
+                time.sleep(dws.PRE_EXEC_RETRY_DELAYS[attempt - 1])
                 continue
             if reason:
                 exc = dws.DwsNetworkError(f"{title}：{reason}。", payload)
@@ -820,8 +871,10 @@ def _media_command(cmd, timeout, title, context, *, validator) -> bool:
                 f"单次进程时限 {timeout} 秒；退出码 {proc.returncode}"
             )
             exc.batch_diagnostic = context
+            if isinstance(exc, dws.DwsNetworkError) and not report_error:
+                return False, exc
             diag.report_hint(title, exc)
-            return False
+            return False, None
         except subprocess.TimeoutExpired:
             exc = dws.DwsNetworkError(f"{title}：钉钉命令在 {timeout} 秒内没有返回。")
             exc.request_diagnostic = (
@@ -829,10 +882,12 @@ def _media_command(cmd, timeout, title, context, *, validator) -> bool:
                 f"单次进程时限 {timeout} 秒；退出码 未返回"
             )
             exc.batch_diagnostic = context
+            if not report_error:
+                return False, exc
             diag.report_hint(title, exc)
-            return False
+            return False, None
         except Exception as exc:
             exc.batch_diagnostic = context
             diag.report_hint(title, exc)
-            return False
-    return False
+            return False, None
+    return False, None
