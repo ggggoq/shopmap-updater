@@ -2,18 +2,20 @@
 from __future__ import annotations
 
 import ctypes
+from ctypes import wintypes as w
 import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
-from http.client import IncompleteRead
-from base64 import b64encode
-from contextlib import ExitStack
+import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
+from http.client import IncompleteRead
 from pathlib import Path
 from typing import Callable
 from urllib.error import HTTPError, URLError
@@ -21,6 +23,7 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from . import __version__ as CURRENT_VERSION
+from . import ui_mode
 from .settings import UPDATE_MIRROR
 
 
@@ -32,12 +35,17 @@ _CDNS = {"release-assets.githubusercontent.com", "objects.githubusercontent.com"
 _LIGHT = "OneClickDistributor.exe"
 _SETUP = "OneClickDistributorSetup.exe"
 _MAIN = "一键分发工具.exe"
+_HELPER_EXE = "updater-helper.exe"
+_JOB_FILE = "update-job.json"
+_STAGED_FILES = (_LIGHT, _SETUP, _HELPER_EXE, _JOB_FILE)
 _PART = r"(?:0|[1-9][0-9]*)"
 _VERSION = re.compile(rf"({_PART})\.({_PART})\.({_PART})")
 _PREFIX = "shopmap-update-"
 _BLOCK = 1024 * 1024
 _NOTICE = "SHOPMAP_UPDATED_VERSION"
 _NOTICE_EXE = "SHOPMAP_UPDATED_EXE"
+_CLEANUP_DIR = "SHOPMAP_UPDATE_CLEANUP"
+_MUTEX_PREFIX = "Local\\ShopmapUpdate-"
 
 
 @dataclass(frozen=True)
@@ -276,23 +284,69 @@ def download_update(release: Release, progress: Callable[[int], None]) -> Path:
         raise
 
 
+def _staged_dir(directory: Path) -> bool:
+    return (directory.is_absolute() and directory == directory.resolve()
+            and directory.parent == Path(tempfile.gettempdir()).resolve()
+            and directory.name.startswith(_PREFIX))
+
+
 def _staged(path: Path) -> bool:
     return (path.is_absolute() and path == path.resolve()
-            and path.parent.parent == Path(tempfile.gettempdir()).resolve()
-            and path.parent.name.startswith(_PREFIX) and path.name in (_LIGHT, _SETUP))
+            and _staged_dir(path.parent) and path.name in (_LIGHT, _SETUP))
+
+
+def _staged_job(path: Path) -> bool:
+    return (path.is_absolute() and path == path.resolve()
+            and _staged_dir(path.parent) and path.name == _JOB_FILE)
+
+
+def _cleanup_staged_dir(directory: Path, *, ignore_locked: bool = True) -> None:
+    """仅移除本模块临时目录里已知的更新文件与空目录，不递归删除。"""
+    try:
+        resolved = directory.resolve()
+    except OSError:
+        return
+    if not _staged_dir(resolved) or not resolved.exists():
+        return
+    for name in _STAGED_FILES:
+        target = resolved / name
+        if not target.exists():
+            continue
+        for attempt in range(5):
+            try:
+                target.unlink(missing_ok=True)
+                break
+            except PermissionError:
+                if not ignore_locked or attempt == 4:
+                    if not ignore_locked:
+                        raise
+                    break
+                time.sleep(0.1)
+    try:
+        resolved.rmdir()
+    except OSError:
+        if not ignore_locked:
+            raise
 
 
 def discard_download(path: Path) -> None:
-    """仅移除本模块临时目录里的附件，不递归删除。"""
+    """仅移除本模块临时目录里的附件及相关作业文件，不递归删除。"""
     if not _staged(path):
         raise ValueError("不是更新下载目录。")
-    path.unlink(missing_ok=True)
+    for name in (path.name, _JOB_FILE, _HELPER_EXE):
+        (path.parent / name).unlink(missing_ok=True)
     if path.parent.exists():
         path.parent.rmdir()
 
 
 def consume_update_notice() -> str | None:
     """新 Tk 主窗口就绪时调用一次；只有实际运行了预期路径和版本才提示。"""
+    cleanup_dir = os.environ.pop(_CLEANUP_DIR, None)
+    if cleanup_dir:
+        try:
+            _cleanup_staged_dir(Path(cleanup_dir), ignore_locked=True)
+        except OSError:
+            pass
     version = os.environ.pop(_NOTICE, None)
     exe = os.environ.pop(_NOTICE_EXE, None)
     if (getattr(sys, "frozen", False) and version == CURRENT_VERSION and exe
@@ -301,114 +355,345 @@ def consume_update_notice() -> str | None:
     return None
 
 
-def _wait_handles(stack: ExitStack, exe: Path) -> list[int]:
-    """在父子仍活着时打开内核句柄；辅助进程继承它们，不按可能复用的 PID 等待。"""
-    from ctypes import wintypes as w
+class _FILETIME(ctypes.Structure):
+    _fields_ = [("dwLowDateTime", w.DWORD), ("dwHighDateTime", w.DWORD)]
 
+    def as_int(self) -> int:
+        return (int(self.dwHighDateTime) << 32) | int(self.dwLowDateTime)
+
+
+def _kernel32():
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel.OpenProcess.argtypes = [w.DWORD, w.BOOL, w.DWORD]
-    kernel.OpenProcess.restype = w.HANDLE
-    kernel.CloseHandle.argtypes = [w.HANDLE]
-    kernel.QueryFullProcessImageNameW.argtypes = [w.HANDLE, w.DWORD, w.LPWSTR,
-                                                  ctypes.POINTER(w.DWORD)]
-    handles = []
+
+    def api(name, restype, *argtypes):
+        fn = getattr(kernel, name)
+        fn.restype = restype
+        fn.argtypes = argtypes
+
+    api("OpenProcess", w.HANDLE, w.DWORD, w.BOOL, w.DWORD)
+    api("CloseHandle", w.BOOL, w.HANDLE)
+    api("QueryFullProcessImageNameW", w.BOOL, w.HANDLE, w.DWORD, w.LPWSTR, ctypes.POINTER(w.DWORD))
+    api("GetProcessTimes", w.BOOL, w.HANDLE, ctypes.POINTER(_FILETIME), ctypes.POINTER(_FILETIME),
+        ctypes.POINTER(_FILETIME), ctypes.POINTER(_FILETIME))
+    api("WaitForSingleObject", w.DWORD, w.HANDLE, w.DWORD)
+    api("CreateMutexW", w.HANDLE, w.LPVOID, w.BOOL, w.LPCWSTR)
+    api("ReleaseMutex", w.BOOL, w.HANDLE)
+    api("GetExitCodeProcess", w.BOOL, w.HANDLE, ctypes.POINTER(w.DWORD))
+    api("K32EnumProcesses", w.BOOL, ctypes.POINTER(w.DWORD), w.DWORD, ctypes.POINTER(w.DWORD))
+    api("ReplaceFileW", w.BOOL, w.LPCWSTR, w.LPCWSTR, w.LPCWSTR, w.DWORD, w.LPVOID, w.LPVOID)
+    return kernel
+
+
+def _process_identity(kernel, handle) -> tuple[Path, int]:
+    buffer = ctypes.create_unicode_buffer(32768)
+    length = w.DWORD(len(buffer))
+    if not kernel.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(length)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    created, exited, kernel_t, user_t = _FILETIME(), _FILETIME(), _FILETIME(), _FILETIME()
+    if not kernel.GetProcessTimes(handle, ctypes.byref(created), ctypes.byref(exited),
+                                  ctypes.byref(kernel_t), ctypes.byref(user_t)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return Path(buffer.value).resolve(), created.as_int()
+
+
+def _collect_wait_pids(exe: Path) -> list[dict[str, int]]:
+    """收集当前单文件父子进程 PID 与创建时间，供原生更新器校验后等待退出。"""
+    kernel = _kernel32()
+    entries: list[dict[str, int]] = []
+    seen: set[int] = set()
     for pid in (os.getpid(), os.getppid()):
-        handle = kernel.OpenProcess(0x00100000 | 0x1000, True, pid)  # SYNCHRONIZE | QUERY_LIMITED
+        if not pid or pid in seen:
+            continue
+        seen.add(pid)
+        handle = kernel.OpenProcess(0x00100000 | 0x1000, False, pid)  # SYNCHRONIZE | QUERY_LIMITED
         if not handle:
             raise ctypes.WinError(ctypes.get_last_error())
-        stack.callback(kernel.CloseHandle, handle)
-        buffer = ctypes.create_unicode_buffer(32768)
-        length = w.DWORD(len(buffer))
-        if not kernel.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(length)):
+        try:
+            image, created = _process_identity(kernel, handle)
+            if image != exe:
+                raise ValueError("无法确认单文件程序的启动进程，请关闭程序后手动更新。")
+            entries.append({"pid": int(pid), "creationTime": created})
+        finally:
+            kernel.CloseHandle(handle)
+    return entries
+
+
+def _wait_for_pids(wait_pids: list[dict[str, int]], exe: Path, timeout_sec: float = 120.0) -> None:
+    """校验旧进程映像路径与创建时间匹配后再等待其自然退出，绝不强杀。"""
+    if os.name != "nt" or not wait_pids:
+        return
+    kernel = _kernel32()
+    deadline = time.monotonic() + max(0.0, float(timeout_sec))
+    for item in wait_pids:
+        pid = int(item["pid"])
+        expected_created = int(item["creationTime"])
+        handle = kernel.OpenProcess(0x00100000 | 0x1000, False, pid)
+        if not handle:
+            err = ctypes.get_last_error()
+            if err in (5, 87):  # ERROR_ACCESS_DENIED (PID 复用) 或 ERROR_INVALID_PARAMETER (已退出)
+                continue
+            raise ctypes.WinError(err)
+        try:
+            try:
+                image, created = _process_identity(kernel, handle)
+            except OSError:
+                continue
+            if image != exe or created != expected_created:
+                continue
+            remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
+            result = kernel.WaitForSingleObject(handle, remaining_ms)
+            if result == 0x102:  # WAIT_TIMEOUT
+                raise RuntimeError("旧程序未完全退出，更新已取消。")
+            if result != 0:
+                raise ctypes.WinError(ctypes.get_last_error())
+        finally:
+            kernel.CloseHandle(handle)
+
+
+def _ensure_no_running_instance(exe: Path) -> None:
+    """用 K32EnumProcesses 确认同一安装路径下没有其他仍在运行的程序实例。"""
+    if os.name != "nt":
+        return
+    kernel = _kernel32()
+    capacity = 4096
+    while True:
+        buf = (w.DWORD * capacity)()
+        needed = w.DWORD(0)
+        if not kernel.K32EnumProcesses(buf, ctypes.sizeof(buf), ctypes.byref(needed)):
             raise ctypes.WinError(ctypes.get_last_error())
-        if Path(buffer.value).resolve() != exe:
-            raise ValueError("无法确认单文件程序的启动进程，请关闭程序后手动更新。")
-        handles.append(handle)
-    return handles
+        count = needed.value // ctypes.sizeof(w.DWORD)
+        if count < capacity or capacity >= 65536:
+            break
+        capacity *= 2
+    current_pid = os.getpid()
+    for i in range(count):
+        pid = int(buf[i])
+        if pid <= 0 or pid == current_pid:
+            continue
+        handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            continue
+        try:
+            exit_code = w.DWORD(0)
+            if not kernel.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                continue
+            if exit_code.value != 259:  # STILL_ACTIVE
+                continue
+            image_buf = ctypes.create_unicode_buffer(32768)
+            length = w.DWORD(len(image_buf))
+            if not kernel.QueryFullProcessImageNameW(handle, 0, image_buf, ctypes.byref(length)):
+                continue
+            if Path(image_buf.value).resolve() == exe:
+                raise RuntimeError("同一安装目录仍有程序运行，请关闭其他窗口后重试。")
+        finally:
+            kernel.CloseHandle(handle)
 
 
-# 固定脚本；所有动态路径通过 JSON 环境变量传递，不拼接进命令。
-_HELPER = r"""
-$ErrorActionPreference = 'Stop'
-$p = ConvertFrom-Json $env:SHOPMAP_UPDATE_JOB
-Remove-Item Env:SHOPMAP_UPDATE_JOB
-$dir = [IO.Path]::GetDirectoryName($p.exe)
-$work = [IO.Path]::GetDirectoryName($p.asset)
-$failure = $null
-$lock = $null
-$ownsLock = $false
-$source = $null
-$stage = $null
-$backup = $null
-try {
-    foreach ($handle in $p.handles) {
-        $wait = [Threading.ManualResetEvent]::new($false)
-        try {
-            $wait.SafeWaitHandle = [Microsoft.Win32.SafeHandles.SafeWaitHandle]::new([IntPtr]::new([long]$handle), $true)
-            if (!$wait.WaitOne(120000)) { throw '旧程序未完全退出，更新已取消。' }
-        } finally { $wait.Dispose() }
-    }
-    $lock = [Threading.Mutex]::new($false, $p.mutex)
-    try { $ownsLock = $lock.WaitOne(0) } catch [Threading.AbandonedMutexException] { $ownsLock = $true }
-    if (!$ownsLock) { throw '另一个更新正在进行。' }
-    $old = [IO.FileInfo]::new($p.exe)
-    if ($old.Length -ne [long]$p.oldSize -or $old.LastWriteTimeUtc.ToFileTimeUtc() -ne [long]$p.oldTime) {
-        throw '原程序文件已改变，请重新检查版本。'
-    }
-    foreach ($proc in [Diagnostics.Process]::GetProcessesByName([IO.Path]::GetFileNameWithoutExtension($p.exe))) {
-        try {
-            if (!$proc.HasExited -and $proc.MainModule.FileName -eq $p.exe) {
-                throw '同一安装目录仍有程序运行，请关闭其他窗口后重试。'
-            }
-        } finally { $proc.Dispose() }
-    }
-    $source = [IO.File]::Open($p.asset, 'Open', 'Read', 'Read')
-    $hash = [Security.Cryptography.SHA256]::Create()
-    try { $digest = [BitConverter]::ToString($hash.ComputeHash($source)).Replace('-', '') }
-    finally { $hash.Dispose() }
-    if ($source.Length -ne $p.size -or $digest -ne $p.sha256) { throw '更新附件复核失败。' }
-    $env:SHOPMAP_UPDATED_VERSION = $p.version
-    $env:SHOPMAP_UPDATED_EXE = $p.exe
-    $start = [Diagnostics.ProcessStartInfo]::new()
-    $start.UseShellExecute = $false
-    if ($p.setup) {
-        $start.FileName = $p.asset
-        $start.Arguments = '--update-dir "' + $dir + '"'
-        $start.WorkingDirectory = $work
-        $installer = [Diagnostics.Process]::Start($start)
-        try {
-            $installer.WaitForExit()
-            if ($installer.ExitCode -ne 0) { throw "安装器退出码：$($installer.ExitCode)" }
-        } finally { $installer.Dispose() }
-    } else {
-        $stage = [IO.Path]::Combine($dir, [Guid]::NewGuid().ToString('N') + '.tmp')
-        $backup = $stage + '.bak'
-        $output = [IO.File]::Open($stage, 'CreateNew', 'Write', 'None')
-        try { $source.Position = 0; $source.CopyTo($output); $output.Flush($true) }
-        finally { $output.Dispose() }
-        [IO.File]::Replace($stage, $p.exe, $backup)
-        $start.FileName = $p.exe
-        $start.WorkingDirectory = $dir
-        try { [Diagnostics.Process]::Start($start).Dispose() }
-        catch { [IO.File]::Replace($backup, $p.exe, $stage); throw }
-        [IO.File]::Delete($backup)
-    }
-} catch { $failure = $_.Exception.Message }
-finally {
-    if ($source) { $source.Dispose() }
-    if ($ownsLock) { $lock.ReleaseMutex() }
-    if ($lock) { $lock.Dispose() }
-    try {
-        if ($stage) { [IO.File]::Delete($stage) }
-        [IO.File]::Delete($p.asset)
-        [IO.Directory]::Delete($work, $false)
-    } catch { if (!$failure) { $failure = $_.Exception.Message } }
-}
-if ($failure) {
-    (New-Object -ComObject WScript.Shell).Popup($failure, 0, '一键分发工具 · 更新未完成', 16) | Out-Null
-    exit 1
-}
-"""
+@contextmanager
+def _acquire_update_mutex(name: str):
+    if os.name != "nt":
+        yield
+        return
+    kernel = _kernel32()
+    handle = kernel.CreateMutexW(None, False, name)
+    if not handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+    owns = False
+    try:
+        wait = kernel.WaitForSingleObject(handle, 0)
+        if wait in (0, 0x80):  # WAIT_OBJECT_0 or WAIT_ABANDONED
+            owns = True
+        elif wait == 0x102:  # WAIT_TIMEOUT
+            raise RuntimeError("另一个更新正在进行。")
+        else:
+            raise ctypes.WinError(ctypes.get_last_error())
+        yield
+    finally:
+        if owns:
+            kernel.ReleaseMutex(handle)
+        kernel.CloseHandle(handle)
+
+
+_REPLACE_RETRY_ERRORS = frozenset({5, 32, 1175, 1176})
+
+
+def _replace_file(target: Path, replacement: Path, backup: Path,
+                  *, max_attempts: int = 15, retry_delay: float = 0.2) -> None:
+    if os.name == "nt":
+        kernel = _kernel32()
+        for attempt in range(max_attempts):
+            # REPLACEFILE_IGNORE_MERGE_ERRORS = 0x2
+            if kernel.ReplaceFileW(str(target), str(replacement), str(backup), 0x2, None, None):
+                return
+            err = ctypes.get_last_error()
+            if err not in _REPLACE_RETRY_ERRORS or attempt + 1 >= max_attempts:
+                raise ctypes.WinError(err)
+            time.sleep(retry_delay)
+    else:
+        shutil.copy2(target, backup)
+        os.replace(replacement, target)
+
+
+def _clean_pyinstaller_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("_PYI_") and k != "_MEIPASS2"}
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    if extra:
+        env.update(extra)
+    return env
+
+
+def _start_detached(cmd: list[str], *, cwd: Path, env: dict[str, str], creationflags: int = 0) -> subprocess.Popen:
+    return subprocess.Popen(
+        cmd,
+        cwd=str(cwd),
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+        creationflags=creationflags,
+    )
+
+
+def _show_update_error(message: str) -> None:
+    if os.name != "nt" or os.environ.get("SHOPMAP_UPDATE_NO_POPUP") == "1" or ui_mode.is_headless():
+        return
+    try:
+        ctypes.windll.user32.MessageBoxW(None, message, "一键分发工具 · 更新未完成", 0x10)
+    except Exception:
+        pass
+
+
+def _validate_job(job: dict, job_file: Path):
+    if not isinstance(job, dict):
+        raise ValueError("更新任务文件格式不正确。")
+    asset = Path(str(job.get("asset", ""))).resolve(strict=True)
+    if not _staged(asset) or asset.parent != job_file.parent:
+        raise ValueError("更新附件路径不正确。")
+    setup = bool(job.get("setup", False))
+    if setup != (asset.name == _SETUP):
+        raise ValueError("更新模式与附件类型不匹配。")
+    exe = Path(str(job.get("exe", ""))).resolve(strict=True)
+    allowed = (_MAIN,) if setup else (_MAIN, _LIGHT)
+    if exe.name not in allowed or exe.parent == exe.parent.parent:
+        raise ValueError("目标程序路径不支持自动更新。")
+    size = job.get("size")
+    sha256 = job.get("sha256")
+    version = str(job.get("version", ""))
+    mutex = str(job.get("mutex", ""))
+    old_size = job.get("oldSize")
+    old_time = job.get("oldTime")
+    wait_pids = job.get("waitPids", [])
+    if (type(size) is not int or size <= 0
+            or not isinstance(sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", sha256)
+            or not _VERSION.fullmatch(version)
+            or not mutex.startswith(_MUTEX_PREFIX)
+            or type(old_size) is not int or old_size < 0
+            or type(old_time) is not int
+            or not isinstance(wait_pids, list)):
+        raise ValueError("更新任务参数校验失败。")
+    normalized_pids: list[dict[str, int]] = []
+    for item in wait_pids:
+        if not isinstance(item, dict) or type(item.get("pid")) is not int or type(item.get("creationTime")) is not int:
+            raise ValueError("更新等待进程信息格式不正确。")
+        normalized_pids.append({"pid": item["pid"], "creationTime": item["creationTime"]})
+    return exe, asset, setup, size, sha256, version, mutex, old_size, old_time, normalized_pids
+
+
+def apply_update_job(job_path: str | Path, *, wait_timeout: float = 120.0) -> None:
+    """由独立更新进程（--apply-update <job_file>）执行：等旧进程退出、验哈希、原子替换并重启。"""
+    job_file = Path(job_path).resolve(strict=True)
+    if not _staged_job(job_file):
+        raise ValueError("不是有效的更新任务文件。")
+    work = job_file.parent
+    raw = json.loads(job_file.read_text(encoding="utf-8"))
+    exe, asset, setup, size, sha256, version, mutex, old_size, old_time, wait_pids = _validate_job(raw, job_file)
+    dir_path = exe.parent
+    stage: Path | None = None
+    backup: Path | None = None
+    current_exe = Path(sys.executable).resolve() if getattr(sys, "frozen", False) else None
+    try:
+        _wait_for_pids(wait_pids, exe, timeout_sec=wait_timeout)
+        with _acquire_update_mutex(mutex):
+            old = exe.stat()
+            if old.st_size != old_size or old.st_mtime_ns != old_time:
+                raise RuntimeError("原程序文件已改变，请重新检查版本。")
+            _ensure_no_running_instance(exe)
+            child_env = _clean_pyinstaller_env({
+                _NOTICE: version,
+                _NOTICE_EXE: str(exe),
+                _CLEANUP_DIR: str(work),
+            })
+            with asset.open("rb") as source:
+                digest = hashlib.sha256()
+                total = 0
+                while chunk := source.read(_BLOCK):
+                    total += len(chunk)
+                    digest.update(chunk)
+                if total != size or digest.hexdigest() != sha256:
+                    raise RuntimeError("更新附件复核失败。")
+                if not setup:
+                    stage = dir_path / f"{uuid.uuid4().hex}.tmp"
+                    backup = dir_path / f"{stage.name}.bak"
+                    with stage.open("xb") as output:
+                        source.seek(0)
+                        while chunk := source.read(_BLOCK):
+                            output.write(chunk)
+                        output.flush()
+                        os.fsync(output.fileno())
+            if setup:
+                flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+                proc = subprocess.run(
+                    [str(asset), "--update-dir", str(dir_path)],
+                    cwd=str(work),
+                    env=child_env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    close_fds=True,
+                    creationflags=flags,
+                )
+                if proc.returncode != 0:
+                    raise RuntimeError(f"安装器退出码：{proc.returncode}")
+            else:
+                assert stage is not None and backup is not None
+                _replace_file(exe, stage, backup)
+                try:
+                    _start_detached([str(exe)], cwd=dir_path, env=child_env)
+                except Exception:
+                    _replace_file(exe, backup, stage)
+                    raise
+                backup.unlink(missing_ok=True)
+    finally:
+        if stage is not None:
+            stage.unlink(missing_ok=True)
+        job_file.unlink(missing_ok=True)
+        for name in (asset.name, _HELPER_EXE):
+            candidate = work / name
+            if not candidate.exists():
+                continue
+            try:
+                candidate.unlink(missing_ok=True)
+            except PermissionError:
+                # 冻结单文件更新器无法在退出前删除自身，已通过 SHOPMAP_UPDATE_CLEANUP 交由重启后的新程序清理。
+                if current_exe is None or candidate.resolve() != current_exe:
+                    raise
+        try:
+            work.rmdir()
+        except OSError:
+            if current_exe is None or current_exe.parent != work:
+                pass
+
+
+def apply_update_cli(job_path: str) -> int:
+    """命令行 --apply-update 入口；失败时用 Win32 原生 MessageBoxW 提示并返回 1。"""
+    try:
+        apply_update_job(job_path)
+        return 0
+    except Exception as exc:  # noqa: BLE001
+        _show_update_error(str(exc) or f"{type(exc).__name__}")
+        return 1
 
 
 def _installed_target(release: Release) -> Path:
@@ -437,25 +722,36 @@ def launch_update(release: Release, path: Path) -> None:
             raise ValueError("更新附件大小已改变。")
         exe = _installed_target(release)
         old = exe.stat()
-        mutex = hashlib.sha256(os.path.normcase(str(exe)).encode()).hexdigest()
-        powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-        encoded = b64encode(_HELPER.encode("utf-16le")).decode("ascii")
-        with ExitStack() as stack:
-            handles = _wait_handles(stack, exe)
-            startup = subprocess.STARTUPINFO()
-            startup.lpAttributeList = {"handle_list": handles}
-            job = dict(exe=str(exe), asset=str(path), handles=handles,
-                       size=release.size, sha256=release.sha256, version=release.version,
-                       setup=release.name == _SETUP, mutex="Local\\ShopmapUpdate-" + mutex,
-                       oldSize=old.st_size, oldTime=str(old.st_mtime_ns // 100 + 116444736000000000))
-            env = {k: v for k, v in os.environ.items()
-                   if not k.startswith("_PYI_") and k != "_MEIPASS2"}
-            env.update(SHOPMAP_UPDATE_JOB=json.dumps(job), PYINSTALLER_RESET_ENVIRONMENT="1")
-            subprocess.Popen([str(powershell), "-NoLogo", "-NoProfile", "-NonInteractive",
-                              "-EncodedCommand", encoded], cwd=powershell.parent, env=env,
-                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL, close_fds=True, startupinfo=startup,
-                             creationflags=subprocess.CREATE_NO_WINDOW)
+        mutex = _MUTEX_PREFIX + hashlib.sha256(os.path.normcase(str(exe)).encode()).hexdigest()
+        wait_pids = _collect_wait_pids(exe)
+        is_setup = release.name == _SETUP
+        if is_setup:
+            runner = path.parent / _HELPER_EXE
+            shutil.copyfile(exe, runner)
+        else:
+            runner = path
+        job = dict(
+            exe=str(exe),
+            asset=str(path),
+            waitPids=wait_pids,
+            size=release.size,
+            sha256=release.sha256,
+            version=release.version,
+            setup=is_setup,
+            mutex=mutex,
+            oldSize=old.st_size,
+            oldTime=old.st_mtime_ns,
+        )
+        job_file = path.parent / _JOB_FILE
+        job_file.write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
+        env = _clean_pyinstaller_env()
+        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        _start_detached(
+            [str(runner), "--apply-update", str(job_file)],
+            cwd=Path(tempfile.gettempdir()).resolve(),
+            env=env,
+            creationflags=flags,
+        )
     except BaseException:
         discard_download(path)
         raise

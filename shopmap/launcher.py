@@ -716,9 +716,12 @@ def _cli_schedule(argv: list[str]) -> int:
 
 def main() -> int:
     try:
+        if len(sys.argv) >= 3 and sys.argv[1] == "--apply-update":
+            from .software_update import apply_update_cli
+            return apply_update_cli(sys.argv[2])
         if "--recheck-tmall" in sys.argv:
-            from .publish.recheck import run_once
-            return run_once()
+            from .publish.recheck import recheck_pending
+            return recheck_pending()
         if "--install-tmall-recheck" in sys.argv:
             from .publish.recheck import ensure_task
             ensure_task(resume=True)
@@ -748,25 +751,27 @@ def main() -> int:
         try:
             from .app import App
             from .lifecycle import CloseController
-            from .publish.recheck import ensure_task, pause_task
+            from .publish.recheck import RecheckScheduler, ensure_task, pause_recheck
             app = App()
-            def register_recheck():
-                try:
-                    ensure_task(resume=True, state=instance.state)
-                except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
-                    from tkinter import messagebox
-                    app._ui(lambda message=str(exc): messagebox.showwarning(
-                        "光合自动复查未启用", message, parent=app))
-            registration = app.workers.start(register_recheck, name="启用光合复查")
-            def pause_recheck():
-                instance.state.pause()
-                # 注册先完成，再暂停，防止注册晚返回把刚禁用的任务重新启用。
-                if registration is not None:
-                    registration.join()
-                pause_task(instance.state)
+            try:
+                ensure_task(resume=True, state=instance.state)
+            except (OSError, RuntimeError) as exc:
+                from tkinter import messagebox
+                app._ui(lambda message=str(exc): messagebox.showwarning(
+                    "光合自动复查未启用", message, parent=app))
+            scheduler = RecheckScheduler(
+                state=instance.state,
+                workers=app.workers,
+                is_busy=lambda: bool(getattr(app, "tab_publish", None) and app.tab_publish.running),
+            )
+            app.recheck_scheduler = scheduler
+            def do_pause_recheck():
+                scheduler.dispose()
+                pause_recheck(instance.state)
             app.close_controller = CloseController(
-                app, instance, pause=pause_recheck,
-                idle=instance.state.recheck_idle)
+                app, instance, pause=do_pause_recheck,
+                idle=instance.state.recheck_idle,
+                recheck_scheduler=scheduler)
             app.mainloop()
         finally:
             if app is not None and app.close_controller is not None:

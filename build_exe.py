@@ -32,6 +32,7 @@ EXCLUDES = [
 HIDDEN = [
     "shopmap.lifecycle", "shopmap.process_state", "shopmap.windows_tray",
     "shopmap.owned_process", "shopmap.runlog", "shopmap.publish.recheck",
+    "shopmap.software_update", "shopmap.update_notice",
     "shopmap.launcher", "shopmap.app", "shopmap.theme",
     "shopmap.gui", "shopmap.importer_gui", "shopmap.datepicker",
     "shopmap.updater", "shopmap.map_client", "shopmap.catalog",
@@ -131,6 +132,7 @@ def build() -> int:
         sys.executable, "-m", "PyInstaller",
         "--noconfirm", "--clean",
         "--onefile", "--windowed",             # 单文件、不带控制台窗口
+        "--noupx",                             # 关闭 UPX 压缩，降低杀软启发式误报
         "--manifest", str(ROOT / "assets" / "app.manifest"),
         "--name", NAME,
         "--distpath", str(ROOT / "dist"),

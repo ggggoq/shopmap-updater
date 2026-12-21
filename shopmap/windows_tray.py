@@ -98,7 +98,7 @@ class WindowsTray:
             self.data.hWnd, self.data.uID = self.hwnd, 1
             self.data.uFlags = 1 | 2 | 4 | 0x80
             self.data.uCallbackMessage, self.data.hIcon = self.MESSAGE, self.icon
-            self.data.szTip = "一键分发工具 · 点击恢复；右键选择关闭方式"
+            self.data.szTip = "一键分发工具 · 点击恢复；右键退出（每 30 分钟自动复查光合）"
             self._add()
         except BaseException:
             self.close()

@@ -60,14 +60,6 @@ class _Accounting(C.Structure):
         "TotalPageFaultCount", "TotalProcesses", "ActiveProcesses", "TotalTerminatedProcesses")]
 
 
-class _ThreadEntry(C.Structure):
-    _fields_ = [
-        ("dwSize", W.DWORD), ("cntUsage", W.DWORD), ("th32ThreadID", W.DWORD),
-        ("th32OwnerProcessID", W.DWORD), ("tpBasePri", W.LONG),
-        ("tpDeltaPri", W.LONG), ("dwFlags", W.DWORD),
-    ]
-
-
 class _WinJob:
     def __init__(self):
         self.kernel = C.WinDLL("kernel32", use_last_error=True)
@@ -80,13 +72,6 @@ class _WinJob:
         api("AssignProcessToJobObject", W.BOOL, W.HANDLE, W.HANDLE)
         api("TerminateJobObject", W.BOOL, W.HANDLE, W.UINT)
         api("CloseHandle", W.BOOL, W.HANDLE)
-        api("CreateToolhelp32Snapshot", W.HANDLE, W.DWORD, W.DWORD)
-        api("Thread32First", W.BOOL, W.HANDLE, C.POINTER(_ThreadEntry))
-        api("Thread32Next", W.BOOL, W.HANDLE, C.POINTER(_ThreadEntry))
-        api("OpenThread", W.HANDLE, W.DWORD, W.BOOL, W.DWORD)
-        api("GetProcessIdOfThread", W.DWORD, W.HANDLE)
-        api("ResumeThread", W.DWORD, W.HANDLE)
-        api("WaitForSingleObject", W.DWORD, W.HANDLE, W.DWORD)
         self.handle = self.kernel.CreateJobObjectW(None, None)  # 匿名、不可继承
         if not self.handle:
             raise C.WinError(C.get_last_error())
@@ -99,44 +84,13 @@ class _WinJob:
 
     def assign(self, process):
         # CPython Windows Popen 保留 CreateProcess 返回的真实进程句柄，不重新按 PID 打开。
+        # 短命子进程可能在绑定前已自然退出：返回 False 表示无需报错也无需强杀。
         if not self.kernel.AssignProcessToJobObject(self.handle, int(process._handle)):
-            raise C.WinError(C.get_last_error())
-
-    def resume(self, process):
-        # Popen 已关闭 CreateProcess 的主线程句柄。根进程仍挂起、未运行用户代码，
-        # 此时应只有主线程；遇到额外注入线程宁可拒绝，不猜测或恢复外部线程。
-        snapshot = self.kernel.CreateToolhelp32Snapshot(0x4, 0)  # TH32CS_SNAPTHREAD
-        if snapshot == C.c_void_p(-1).value:
-            raise C.WinError(C.get_last_error())
-        try:
-            entry = _ThreadEntry()
-            entry.dwSize = C.sizeof(entry)
-            ids = []
-            more = self.kernel.Thread32First(snapshot, C.byref(entry))
-            if not more:
-                raise C.WinError(C.get_last_error())
-            while more:
-                if entry.th32OwnerProcessID == process.pid:
-                    ids.append(entry.th32ThreadID)
-                entry.dwSize = C.sizeof(entry)
-                more = self.kernel.Thread32Next(snapshot, C.byref(entry))
-            if C.get_last_error() != 18:  # ERROR_NO_MORE_FILES
-                raise C.WinError(C.get_last_error())
-            if len(ids) != 1:
-                raise RuntimeError("无法唯一确认本次挂起进程的主线程，未恢复运行")
-            thread = self.kernel.OpenThread(0x0802, False, ids[0])  # QUERY_LIMITED | SUSPEND_RESUME
-            if not thread:
-                raise C.WinError(C.get_last_error())
-            try:
-                if (self.kernel.GetProcessIdOfThread(thread) != process.pid
-                        or self.kernel.WaitForSingleObject(int(process._handle), 0) != 258):
-                    raise RuntimeError("本次挂起进程已结束或线程归属不符，未恢复运行")
-                if self.kernel.ResumeThread(thread) != 1:
-                    raise RuntimeError("本次进程主线程的挂起计数异常")
-            finally:
-                self.kernel.CloseHandle(thread)
-        finally:
-            self.kernel.CloseHandle(snapshot)
+            err = C.get_last_error()
+            if process.poll() is not None:
+                return False
+            raise C.WinError(err)
+        return True
 
     def active_processes(self):
         info = _Accounting()
@@ -175,9 +129,15 @@ class _OwnedCall:
             return
         try:
             if self.process is not None and not self.assigned:
-                # 加入 Job 失败：根进程还未恢复，尚不可能派生子孙。仅用它原来的句柄终止。
+                # 未成功加入 Job（如入组失败，或短命子进程已自然退出）：仅在仍存活时终止根进程句柄。
                 if self.process.poll() is None:
-                    self.process.kill()
+                    try:
+                        self.process.kill()
+                    except ProcessLookupError:
+                        pass
+                    except PermissionError:
+                        if self.process.poll() is None:
+                            raise
                 self.process.wait(timeout=5)
             self.job.finish()
             if self.process is not None:
@@ -215,15 +175,13 @@ def run(args, *, input=None, capture_output=False, timeout=None, check=False, **
         kwargs["stdin"] = subprocess.PIPE
     if capture_output:
         if kwargs.get("stdout") is not None or kwargs.get("stderr") is not None:
-            raise ValueError("stdout and stderr arguments may not be used with capture_output")
+            raise ValueError("stdout and stderr arguments may not both be used with capture_output")
         kwargs["stdout"] = kwargs["stderr"] = subprocess.PIPE
-    kwargs["creationflags"] = kwargs.get("creationflags", 0) | 0x4  # CREATE_SUSPENDED
     call = _OwnedCall()
     try:
         proc = call.process = subprocess.Popen(args, **kwargs)
-        call.job.assign(proc)
-        call.assigned = True
-        call.job.resume(proc)
+        assigned = call.job.assign(proc)
+        call.assigned = assigned is not False
         deadline = None if timeout is None else time.monotonic() + timeout
         while True:
             remaining = .2 if deadline is None else max(0, min(.2, deadline - time.monotonic()))

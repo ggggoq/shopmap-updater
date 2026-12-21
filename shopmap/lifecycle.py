@@ -68,10 +68,11 @@ class Workers:
 
 
 class CloseController:
-    """所有 Tk 调用在主线程；计划任务命令通过独立线程/队列返回。"""
-    def __init__(self, app, instance, *, pause, idle, tray_factory=None):
+    """所有 Tk 调用在主线程；退出暂停与后台清理通过独立线程/队列返回。"""
+    def __init__(self, app, instance, *, pause, idle, tray_factory=None, recheck_scheduler=None):
         self.app, self.instance = app, instance
         self.pause, self.idle = pause, idle
+        self.recheck_scheduler = recheck_scheduler
         self.workers = app.workers
         self.tray = None
         self.tray_error = ""
@@ -127,9 +128,9 @@ class CloseController:
         m = self.dialog = T.Modal(self.app, 580, 340, title="关闭页面还是完全退出？")
         body = tk.Frame(m.body, bg=T.CARD)
         body.pack(fill="both", expand=True, padx=20, pady=16)
-        tk.Label(body, text="关闭页面（默认）：隐藏窗口，当前任务和本批待执行任务继续，"
-                 "光合半小时复查继续。点托盘或再次打开程序可恢复原进度。\n\n"
-                 "完全退出：停止启动后续任务，暂停本机光合复查；等当前上传、提交和回写"
+        tk.Label(body, text="关闭页面（默认）：隐藏窗口到托盘，当前任务和本批待执行任务继续，"
+                 "程序最小化到托盘后每 30 分钟自动复查光合作品。点托盘或再次打开程序可恢复原进度。\n\n"
+                 "完全退出：停止启动后续任务，暂停本机光合自动复查；等当前上传、提交和回写"
                  "安全收尾后退出。已提交到平台的定时发布不会撤销。",
                  bg=T.CARD, fg=T.T2, font=T.f(13), justify="left",
                  wraplength=530).pack(fill="x")
@@ -219,6 +220,11 @@ class CloseController:
                 self.tray.close()
                 self.tray = None
             self.restore()
+        if not self.exiting and self.recheck_scheduler is not None:
+            try:
+                self.recheck_scheduler.poll()
+            except Exception:
+                pass
         if self.exiting:
             try:
                 while True:
@@ -268,6 +274,8 @@ class CloseController:
 
     def dispose(self):
         self._closed = True
+        if self.recheck_scheduler is not None:
+            self.recheck_scheduler.dispose()
         if self._timer is not None:
             self.app.after_cancel(self._timer)
             self._timer = None

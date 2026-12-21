@@ -405,54 +405,162 @@ class RecheckLifecycleTests(unittest.TestCase):
             self.assertTrue(state.recheck_idle())
             self.assertIn("已完整回写", (Path(folder) / "光合自动复查.log").read_text("utf-8"))
 
-    def test_task_pause_resume_and_existing_instance_wait_use_only_mocks(self):
+    def test_pause_resume_and_ensure_never_invoke_powershell(self):
         from shopmap.publish import recheck
         with temp_directory() as folder:
             state = ProcessState(folder)
-            def run(cmd, **kw):
+            with patch("subprocess.run", side_effect=AssertionError("绝不应调用 subprocess.run / powershell")), \
+                 patch("subprocess.Popen", side_effect=AssertionError("绝不应调用 subprocess.Popen / powershell")):
+                recheck.pause_recheck(state)
                 self.assertTrue(state.paused())
-                self.assertNotIn("Stop-ScheduledTask", cmd[-1])
-                self.assertNotIn("Stop-Process", cmd[-1])
-                return SimpleNamespace(returncode=0, stderr=b"")
-            with patch.object(recheck.subprocess, "run", side_effect=run) as command:
-                recheck.pause_task(state)
-                self.assertIn("GetInstances(0)", command.call_args.args[0][-1])
-                self.assertIn("Disable-ScheduledTask", command.call_args.args[0][-1])
                 recheck.ensure_task(state=state)
-                self.assertEqual(command.call_count, 1)  # CLI不会隐式撤销完全退出
+                self.assertTrue(state.paused())  # CLI 不会隐式撤销完全退出暂停
                 recheck.ensure_task(resume=True, state=state)
                 self.assertFalse(state.paused())
-            with patch.object(recheck.subprocess, "run", side_effect=[
-                SimpleNamespace(returncode=3, stderr=b""), SimpleNamespace(returncode=0, stderr=b"")
-            ]) as command:
                 recheck.pause_task(state)
-                self.assertEqual(command.call_count, 2)
-
-    def test_failed_disable_or_registration_never_claims_resume(self):
-        from shopmap.publish import recheck
-        with temp_directory() as folder:
-            state = ProcessState(folder)
-            with patch.object(recheck.subprocess, "run", return_value=SimpleNamespace(
-                    returncode=1, stderr=b"access denied")):
-                with self.assertRaises(RuntimeError):
-                    recheck.pause_task(state)
                 self.assertTrue(state.paused())
-                with self.assertRaises(RuntimeError):
-                    recheck.ensure_task(resume=True, state=state)
-                self.assertTrue(state.paused())
+                recheck.resume_recheck(state)
+                self.assertFalse(state.paused())
 
     def test_stopping_startup_worker_cannot_clear_pause_marker(self):
         from shopmap.publish import recheck
         with temp_directory() as folder:
             state, jobs = ProcessState(folder), Workers()
             state.pause()
-            def run(*_args, **_kw):
-                jobs.request_stop()
-                return SimpleNamespace(returncode=0, stderr=b"")
-            with patch.object(recheck.subprocess, "run", side_effect=run):
-                thread = jobs.start(lambda: recheck.ensure_task(resume=True, state=state))
-                thread.join(3)
+            jobs.request_stop()
+            # 在已停止的工作线程上下文中，resume_recheck / ensure_task 不应误清除暂停标记
+            entered = threading.Event()
+            def run_while_stopping():
+                from shopmap import lifecycle
+                lifecycle._local.stop = jobs.stop
+                try:
+                    recheck.ensure_task(resume=True, state=state)
+                    recheck.resume_recheck(state=state)
+                finally:
+                    del lifecycle._local.stop
+                    entered.set()
+            thread = threading.Thread(target=run_while_stopping)
+            thread.start()
+            thread.join(3)
+            self.assertTrue(entered.is_set())
             self.assertTrue(state.paused())
+
+    def test_in_app_scheduler_30min_interval_pause_resume_and_reentrancy(self):
+        from shopmap.publish import recheck
+        with temp_directory() as folder:
+            state, jobs = ProcessState(folder), Workers()
+            now = [1000.0]
+            entered, release = threading.Event(), threading.Event()
+            runs = []
+
+            def fake_runner(st):
+                runs.append(now[0])
+                entered.set()
+                release.wait(3)
+                return 0
+
+            scheduler = recheck.RecheckScheduler(
+                state=state,
+                workers=jobs,
+                runner=fake_runner,
+                interval_sec=recheck.RECHECK_INTERVAL_SEC,
+                startup_delay_sec=30.0,
+                min_gap_sec=60.0,
+                clock=lambda: now[0],
+            )
+            with patch("subprocess.run", side_effect=AssertionError("禁止调用 powershell")):
+                # 启动延迟未到不触发
+                self.assertFalse(scheduler.poll())
+                now[0] += 30.0
+                # 到期触发一次，且并发重入 poll() 被阻止
+                self.assertTrue(scheduler.poll())
+                self.assertTrue(entered.wait(2))
+                self.assertTrue(scheduler.running)
+                self.assertFalse(scheduler.poll())
+                release.set()
+                for t in tuple(jobs._threads):
+                    t.join(3)
+                self.assertFalse(scheduler.running)
+                self.assertEqual(len(runs), 1)
+
+                # 未满 30 分钟不自动触发
+                now[0] += 1799.0
+                self.assertFalse(scheduler.poll())
+                # 满 30 分钟且未暂停 -> 自动触发第 2 次
+                now[0] += 1.0
+                entered.clear()
+                self.assertTrue(scheduler.poll())
+                for t in tuple(jobs._threads):
+                    t.join(3)
+                self.assertEqual(len(runs), 2)
+
+                # 暂停后即使超过 30 分钟也不触发
+                scheduler.pause()
+                now[0] += 3600.0
+                self.assertFalse(scheduler.poll())
+                self.assertEqual(len(runs), 2)
+
+                # 恢复并由发布完成触发 trigger_soon（受 min_gap_sec 节流约束）
+                scheduler.resume()
+                scheduler.trigger_soon(delay_sec=10.0)
+                now[0] += 10.0
+                self.assertTrue(scheduler.poll())
+                for t in tuple(jobs._threads):
+                    t.join(3)
+                self.assertEqual(len(runs), 3)
+
+                # 刚跑完 5 秒内再次 trigger_soon，受 60s 节流保护不会立刻重跑
+                scheduler.trigger_soon(delay_sec=5.0)
+                now[0] += 10.0
+                self.assertFalse(scheduler.poll())
+                now[0] += 55.0
+                self.assertTrue(scheduler.poll())
+                for t in tuple(jobs._threads):
+                    t.join(3)
+                self.assertEqual(len(runs), 4)
+
+    def test_tray_hidden_keeps_scheduler_ticking_and_exit_disposes_it(self):
+        from shopmap.publish import recheck
+        with temp_directory() as folder:
+            state = ProcessState(folder)
+            now = [500.0]
+            app = FakeRoot()
+            runs = []
+            scheduler = recheck.RecheckScheduler(
+                state=state,
+                workers=app.workers,
+                runner=lambda st: (runs.append(now[0]), 0)[1],
+                interval_sec=1800.0,
+                startup_delay_sec=10.0,
+                clock=lambda: now[0],
+            )
+            close = CloseController(
+                app,
+                SimpleNamespace(consume_restore=lambda: False),
+                pause=lambda: (scheduler.dispose(), recheck.pause_recheck(state)),
+                idle=state.recheck_idle,
+                tray_factory=lambda *_args: Mock(),
+                recheck_scheduler=scheduler,
+            )
+            close._show_exiting = lambda: setattr(close, "_exit_text", Mock())
+            self.addCleanup(close.dispose)
+            self.assertTrue(close.hide())
+            self.assertTrue(app.hidden)
+            now[0] += 10.0
+            close._tick()
+            for t in tuple(app.workers._threads):
+                t.join(3)
+            self.assertEqual(len(runs), 1)
+            close.request_exit()
+            close._pause_thread.join(3)
+            close._tick()
+            self.assertTrue(app.destroyed)
+            self.assertTrue(state.paused())
+
+    def test_recheck_module_has_zero_powershell_references(self):
+        source = (Path(__file__).resolve().parents[1] / "shopmap" / "publish" / "recheck.py").read_text("utf-8")
+        for forbidden in ("powershell", "Register-ScheduledTask", "Disable-ScheduledTask", "Schedule.Service"):
+            self.assertNotIn(forbidden, source)
 
 
 @unittest.skipUnless(os.name == "nt", "真实归属检查要求 Windows Job Object")
@@ -470,7 +578,7 @@ class OwnedProcessTests(unittest.TestCase):
         external = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
                                     stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                                     stderr=subprocess.DEVNULL, creationflags=0x08000000)
-        original_query, original_resume = owned._WinJob.active_processes, owned._WinJob.resume
+        original_query, original_comm = owned._WinJob.active_processes, subprocess.Popen.communicate
         try:
             with temp_directory() as folder:
                 ready = Path(folder) / "descendants.json"
@@ -500,14 +608,12 @@ class OwnedProcessTests(unittest.TestCase):
                                     handles[pid] = handle
                     return value
 
-                def resume_then_fail(job, process):
-                    original_resume(job, process)
+                def communicate_then_fail(proc, *args, **kwargs):
                     deadline = time.monotonic() + 5
                     while not ready.exists():
                         if time.monotonic() > deadline:
                             raise AssertionError("受控子孙未启动")
                         time.sleep(.02)
-                    # 文件写完后注入异常，等价于根命令启动后的调用层异常。
                     while True:
                         try:
                             json.loads(ready.read_text())
@@ -519,8 +625,8 @@ class OwnedProcessTests(unittest.TestCase):
                     raise ValueError("注入调用层异常")
 
                 with patch.object(owned._WinJob, "active_processes", accounting), \
-                     patch.object(owned._WinJob, "resume",
-                                  resume_then_fail if mode == "exception" else original_resume):
+                     patch.object(subprocess.Popen, "communicate",
+                                  communicate_then_fail if mode == "exception" else original_comm):
                     cmd = [sys.executable, "-c", root]
                     if mode == "normal":
                         result = owned.run(cmd, capture_output=True, text=True, timeout=5,
@@ -563,16 +669,38 @@ class OwnedProcessTests(unittest.TestCase):
     def test_exception_cleans_only_owned_descendants(self):
         self.run_tree("exception")
 
-    def test_assignment_failure_never_runs_uncontained_command(self):
+    def test_assignment_failure_kills_uncontained_command(self):
         from shopmap import owned_process as owned
         with temp_directory() as folder:
             marker = Path(folder) / "must-not-exist"
             with patch.object(owned._WinJob, "assign", side_effect=OSError("注入入组失败")):
                 with self.assertRaisesRegex(OSError, "注入入组失败"):
-                    owned.run([sys.executable, "-c", f"open({str(marker)!r},'w').write('ran')"],
+                    owned.run([sys.executable, "-c", f"import time; time.sleep(5); open({str(marker)!r},'w').write('ran')"],
                               timeout=3, creationflags=0x08000000)
             self.assertFalse(marker.exists())
             self.assertEqual(owned.pending_errors(), [])
+
+    def test_short_lived_process_exiting_before_assign_does_not_fail_cleanup(self):
+        from shopmap import owned_process as owned
+        original_assign = owned._WinJob.assign
+
+        def delayed_assign(job, proc):
+            # 模拟短命子进程在 AssignProcessToJobObject 之前已经自然退出
+            proc.wait(timeout=5)
+            return original_assign(job, proc)
+
+        with patch.object(owned._WinJob, "assign", delayed_assign):
+            res = owned.run([sys.executable, "-c", "print('FAST_EXIT')"],
+                            capture_output=True, text=True, timeout=5, creationflags=0x08000000)
+        self.assertEqual(res.returncode, 0)
+        self.assertIn("FAST_EXIT", res.stdout)
+        self.assertEqual(owned.pending_errors(), [])
+
+    def test_owned_process_has_no_suspended_or_thread_enumeration_apis(self):
+        source = (Path(__file__).resolve().parents[1] / "shopmap" / "owned_process.py").read_text("utf-8")
+        for forbidden in ("CREATE_SUSPENDED", "CreateToolhelp32Snapshot", "Thread32First",
+                          "Thread32Next", "OpenThread", "ResumeThread"):
+            self.assertNotIn(forbidden, source)
 
     def test_cleanup_failure_is_reported_and_keeps_exit_gate_until_retry(self):
         from shopmap import owned_process as owned

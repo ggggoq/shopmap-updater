@@ -1,20 +1,22 @@
 """光合待核对队列：以钉钉里的状态为准，只查作品、写回结果，不调用上传器。"""
 from __future__ import annotations
 
-import os
 import re
-import subprocess
-import sys
+import threading
+import time
 from datetime import datetime, timedelta
-from pathlib import Path
 
 from .. import dws_client
-from ..settings import NO_WINDOW, app_dir, log_dir
-from ..process_state import ProcessState, scope_id
+from ..settings import log_dir
+from ..process_state import ProcessState
 from . import executor as ex
 
 PF = ex.PLATFORMS["tmall"]
 MARKER = re.compile(re.escape(ex._SUBMIT_MARK) + r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}) \[([0-9a-f]{16})\]")
+RECHECK_INTERVAL_SEC = 30 * 60
+RECHECK_STARTUP_DELAY_SEC = 30.0
+RECHECK_POST_PUBLISH_DELAY_SEC = 10.0
+RECHECK_MIN_GAP_SEC = 60.0
 
 
 def pending(row, now):
@@ -111,76 +113,137 @@ def _run_locked(state):
     return int(bool(failures))
 
 
+def recheck_pending(state=None):
+    """核对全部待确认的光合记录；遵守暂停标记与防重入文件锁。"""
+    return run_once(state=state)
+
+
+def pause_recheck(state=None):
+    """设置协作暂停标记；当前正在核对的条目由 run_once 安全收尾，不再调用外部计划任务。"""
+    state = state or ProcessState()
+    state.pause()
+
+
+def resume_recheck(state=None):
+    """清除暂停标记，恢复应用内每 30 分钟自动复查；正在退出时不会误恢复。"""
+    state = state or ProcessState()
+    from ..lifecycle import stopping
+    if not stopping():
+        state.resume()
+
+
 def ensure_task(*, resume=False, state=None):
-    """登记为当前用户的 Windows 任务；相同安装重复启动不会重置下次执行时间。"""
+    """应用内定时复查入口：不再注册 Windows 计划任务，仅维护暂停/恢复状态。"""
     state = state or ProcessState()
     if state.paused() and not resume:
         return
-    exe = str(Path(sys.executable).resolve())
-    args = "--recheck-tmall"
-    if not getattr(sys, "frozen", False):
-        args = f'"{app_dir() / "main.py"}" {args}'
-        windowed = Path(exe).with_name("pythonw.exe")
-        if windowed.is_file():
-            exe = str(windowed)
-    name = "ShopMap-Guanghe-Recheck-" + scope_id()
-    script = """
-$ErrorActionPreference = 'Stop'
-$name = $env:SHOPMAP_TASK_NAME
-$old = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
-if ($old -and $old.State -ne 'Disabled' -and
-    $old.Actions.Execute -eq $env:SHOPMAP_TASK_EXE -and $old.Actions.Arguments -eq $env:SHOPMAP_TASK_ARGS -and
-    $old.Triggers.Repetition.Interval -eq 'PT30M') { exit 0 }
-$action = New-ScheduledTaskAction -Execute $env:SHOPMAP_TASK_EXE -Argument $env:SHOPMAP_TASK_ARGS -WorkingDirectory $env:SHOPMAP_TASK_DIR
-$trigger = New-ScheduledTaskTrigger -Once -At ((Get-Date).AddMinutes(30)) -RepetitionInterval (New-TimeSpan -Minutes 30)
-$user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-$principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
-$settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew
-Register-ScheduledTask -TaskName $name -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
-"""
-    env = dict(os.environ, SHOPMAP_TASK_NAME=name, SHOPMAP_TASK_EXE=exe, SHOPMAP_TASK_ARGS=args,
-               SHOPMAP_TASK_DIR=str(app_dir()))
-    proc = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
-                          env=env, capture_output=True, timeout=40, creationflags=NO_WINDOW)
-    if proc.returncode:
-        error = proc.stderr.decode("mbcs" if os.name == "nt" else "utf-8", errors="replace").strip()
-        raise RuntimeError(f"无法登记光合半小时复查任务：{error[:500]}")
     if resume:
-        from ..lifecycle import stopping
-        if not stopping():
-            state.resume()
+        resume_recheck(state=state)
 
 
 def pause_task(state=None):
-    """先设置协作标记，再禁后续调度；当前实例由 run_once 自己安全收尾。"""
-    state = state or ProcessState()
-    state.pause()
-    script = """
-$ErrorActionPreference = 'Stop'
-$name = $env:SHOPMAP_TASK_NAME
-# 枚举出错必须向调用方报告，不能把权限错误当成任务不存在。
-$task = Get-ScheduledTask | Where-Object { $_.TaskName -eq $name -and $_.TaskPath -eq '\\' }
-if ($task) {
-    $task | Disable-ScheduledTask | Out-Null
-    $after = Get-ScheduledTask -TaskName $name -TaskPath '\\'
-    if ($after.Settings.Enabled) { throw '计划任务仍然启用' }
-    # 同名任务可能仍由升级前的程序执行，不能仅靠新版本的协作锁判断。
-    $service = New-Object -ComObject 'Schedule.Service'
-    $service.Connect()
-    $registered = $service.GetFolder('\\').GetTask($name)
-    $deadline = (Get-Date).AddSeconds(25)
-    while ($registered.GetInstances(0).Count -gt 0) {
-        if ((Get-Date) -ge $deadline) { exit 3 }
-        Start-Sleep -Milliseconds 500
-    }
-}
-"""
-    while True:
-        proc = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
-                              env=dict(os.environ, SHOPMAP_TASK_NAME="ShopMap-Guanghe-Recheck-" + scope_id()),
-                              capture_output=True, timeout=40, creationflags=NO_WINDOW)
-        if proc.returncode != 3:
-            break
-    if proc.returncode:
-        error = proc.stderr.decode("mbcs" if os.name == "nt" else "utf-8", errors="replace").strip()
-        raise RuntimeError(f"无法暂停光合半小时复查任务：{error[:500]}")
+    """暂停本机光合自动复查（零外部脚本调用）。"""
+    pause_recheck(state=state)
+
+
+class RecheckScheduler:
+    """应用内/托盘常驻的光合 30 分钟自动复查调度器（非阻塞、防重入、可节流）。"""
+
+    def __init__(
+        self,
+        *,
+        state=None,
+        workers=None,
+        runner=None,
+        interval_sec: float = RECHECK_INTERVAL_SEC,
+        startup_delay_sec: float = RECHECK_STARTUP_DELAY_SEC,
+        min_gap_sec: float = RECHECK_MIN_GAP_SEC,
+        is_busy=None,
+        clock=time.monotonic,
+    ):
+        self.state = state or ProcessState()
+        self.workers = workers
+        self.runner = runner or recheck_pending
+        self.interval_sec = float(interval_sec)
+        self.startup_delay_sec = float(startup_delay_sec)
+        self.min_gap_sec = float(min_gap_sec)
+        self.is_busy = is_busy
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._running = False
+        self._disposed = False
+        self._last_run_at: float | None = None
+        self._next_due_at: float = self._clock() + max(0.0, self.startup_delay_sec)
+
+    @property
+    def running(self) -> bool:
+        with self._lock:
+            return self._running
+
+    @property
+    def next_due_at(self) -> float:
+        with self._lock:
+            return self._next_due_at
+
+    def pause(self) -> None:
+        pause_recheck(self.state)
+
+    def resume(self) -> None:
+        resume_recheck(self.state)
+
+    def dispose(self) -> None:
+        with self._lock:
+            self._disposed = True
+
+    def trigger_soon(self, delay_sec: float = RECHECK_POST_PUBLISH_DELAY_SEC) -> None:
+        """发布完成后按最小节流间隔尽快触发一次复查，不重复并发。"""
+        now = self._clock()
+        with self._lock:
+            if self._disposed:
+                return
+            earliest = now + max(0.0, float(delay_sec))
+            if self._last_run_at is not None:
+                earliest = max(earliest, self._last_run_at + self.min_gap_sec)
+            if earliest < self._next_due_at:
+                self._next_due_at = earliest
+
+    def poll(self) -> bool:
+        """由 Tk 主循环定时触发（非阻塞）；到期且未暂停、未忙碌时派发后台复查。"""
+        now = self._clock()
+        with self._lock:
+            if self._disposed or self._running:
+                return False
+            if now < self._next_due_at:
+                return False
+            if self.workers is not None and self.workers.stop.is_set():
+                return False
+            if self.is_busy is not None and self.is_busy():
+                self._next_due_at = now + min(30.0, max(1.0, self.interval_sec))
+                return False
+            try:
+                if self.state.paused():
+                    self._next_due_at = now + min(60.0, max(1.0, self.interval_sec))
+                    return False
+            except OSError:
+                self._next_due_at = now + min(60.0, max(1.0, self.interval_sec))
+                return False
+            self._running = True
+            self._next_due_at = now + self.interval_sec
+
+        def _work() -> None:
+            try:
+                self.runner(self.state)
+            finally:
+                with self._lock:
+                    self._last_run_at = self._clock()
+                    self._running = False
+
+        if self.workers is not None:
+            thread = self.workers.start(_work, name="光合自动复查")
+            if thread is None:
+                with self._lock:
+                    self._running = False
+                return False
+            return True
+        _work()
+        return True

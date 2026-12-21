@@ -824,6 +824,8 @@ class PublishPanel:
                     self.log_state.configure(text="完成")
                     self.app.status_done("发布完成")
                     self.app.mark_done(7)
+                    if hasattr(self.app, "notify_publish_finished"):
+                        self.app.notify_publish_finished()
                 elif kind == "error":
                     self.running = False
                     self.btn_run.state(["!disabled"])

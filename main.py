@@ -8,9 +8,20 @@
 import sys
 import threading
 
-from shopmap.launcher import main
+
+def _maybe_apply_update(argv: list[str]) -> int | None:
+    if len(argv) >= 3 and argv[1] == "--apply-update":
+        from shopmap.software_update import apply_update_cli
+        return apply_update_cli(argv[2])
+    return None
+
 
 if __name__ == "__main__":
+    _rc = _maybe_apply_update(sys.argv)
+    if _rc is not None:
+        sys.exit(_rc)
+
+    from shopmap.launcher import main
     from shopmap import diag
 
     def report_thread_error(args):

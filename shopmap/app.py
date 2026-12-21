@@ -697,6 +697,7 @@ class App(tk.Tk):
         super().__init__()
         self.workers = Workers()
         self.close_controller = None
+        self.recheck_scheduler = None
         self.title("馋嘴狗 · 一键分发工具")
         max_w, max_h = self.maxsize()
         self.minsize(min(1120, max_w), min(720, max_h))
@@ -947,6 +948,11 @@ class App(tk.Tk):
         self.foot.set(f"已导出当前日志：{info['path']}")
         self.toast(f"已导出当前日志：{info['path'].name}")
         return info["path"]
+
+    def notify_publish_finished(self) -> None:
+        """发布批次结束后通知应用内光合自动复查调度器（按节流策略尽快核对）。"""
+        if self.recheck_scheduler is not None:
+            self.recheck_scheduler.trigger_soon()
 
     # ---------- toast ----------
     def toast(self, msg: str) -> None:
