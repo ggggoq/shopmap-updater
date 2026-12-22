@@ -14,6 +14,7 @@ from .lifecycle import checkpoint
 
 from . import activity
 from . import diag
+from . import map_client as pmc
 from . import material_importer as mi
 from . import runlog
 from . import theme as T
@@ -50,6 +51,201 @@ def _mb(n: int) -> str:
         return f"{n / 1048576:.1f} MB"
     except Exception:
         return "-"
+
+
+def _short_reason_text(note: str, default: str, max_chars: int = 10) -> str:
+    s = (note or "").strip()
+    if s.startswith(pmc.FIX_HINT):
+        s = s[len(pmc.FIX_HINT):].strip()
+    s = " ".join(s.split())
+    if not s:
+        return default
+    if len(s) > max_chars:
+        return s[:max_chars - 1] + "…"
+    return s
+
+
+def _scan_status_badge(it) -> tuple[str, str]:
+    """返回第 3 步状态胶囊的 (可读短标签, 样式级别: 'ok' | 'warn' | 'err')。"""
+    hit = bool(getattr(it, "hit", False))
+    note = (getattr(it, "note", "") or "").strip()
+    kh = (getattr(it, "kuanhao", "") or "").strip()
+    if hit:
+        if not note:
+            return "就绪", "ok"
+        miss_tb = "光合商品ID" in note
+        miss_dy = "抖音商品ID" in note
+        if miss_tb and miss_dy:
+            return "缺双平台ID", "warn"
+        if miss_tb:
+            return "缺光合ID", "warn"
+        if miss_dy:
+            return "缺抖音ID", "warn"
+        return _short_reason_text(note, "缺平台ID"), "warn"
+    if not kh or "没有款号" in note or "款号为空" in note:
+        return "缺款号", "err"
+    if "不在商品对应表" in note or "不在对照表" in note:
+        return "不在对照表", "err"
+    if "有歧义" in note or "条记录" in note or "冲突" in note:
+        return "对照表冲突", "err"
+    return _short_reason_text(note, "缺商品主数据"), "err"
+
+
+def _summarize_scan_issues(items: list[mi.VideoItem], max_per_group: int = 15) -> list[str]:
+    """把扫描未命中与有提示的视频按原因/款号聚合为精简日志行，避免大批量刷屏。"""
+    miss_groups: dict[str, list[mi.VideoItem]] = {}
+    warn_groups: dict[str, list[mi.VideoItem]] = {}
+    for it in items:
+        note = (getattr(it, "note", "") or "").strip()
+        if it.hit and not note:
+            continue
+        label, kind = _scan_status_badge(it)
+        bucket = warn_groups if kind == "warn" else miss_groups
+        bucket.setdefault(label, []).append(it)
+
+    lines: list[str] = []
+
+    def _emit(prefix: str, groups: dict[str, list[mi.VideoItem]]) -> None:
+        for label, group in groups.items():
+            if label == "缺款号" or all(not (x.kuanhao or "").strip() for x in group):
+                names = [x.name for x in group]
+                limit = min(max_per_group, 8)
+                shown = "、".join(names[:limit])
+                if len(names) > limit:
+                    shown += f" 等共 {len(names)} 个"
+                lines.append(f"{prefix} - {label}（{len(group)} 个视频）：{shown}")
+                continue
+            by_kh: dict[str, int] = {}
+            for x in group:
+                key = (x.kuanhao or "").strip() or x.name
+                by_kh[key] = by_kh.get(key, 0) + 1
+            parts = [f"{kh}({cnt})" if cnt > 1 else kh for kh, cnt in by_kh.items()]
+            shown = "、".join(parts[:max_per_group])
+            if len(parts) > max_per_group:
+                shown += f" 等共 {len(parts)} 个款号"
+            lines.append(
+                f"{prefix} - {label}（{len(by_kh)} 个款号 / {len(group)} 个视频）：{shown}"
+            )
+
+    _emit("扫描未命中明细", miss_groups)
+    _emit("扫描提示明细", warn_groups)
+    return lines
+
+
+class _HoverTip:
+    """轻量原生 Tk 悬停提示（同一列表复用单个浮窗；headless 安全且防 TclError）。"""
+
+    def __init__(self, anchor_widget) -> None:
+        self._anchor = anchor_widget
+        self._win: tk.Toplevel | None = None
+        self._job: str | None = None
+        self._owner = None
+        self._text: str = ""
+        self._pos: tuple[int, int] = (0, 0)
+
+    def schedule(self, owner, text: str, x_root: int, y_root: int, delay_ms: int = 220) -> None:
+        msg = (text or "").strip()
+        if not msg or ui.is_headless():
+            self.hide()
+            return
+        # 已经在当前行显示相同内容时不再重复抖动重建
+        if self._win is not None and self._owner is owner and self._text == msg:
+            return
+        self._cancel_job()
+        if self._owner is not owner:
+            self._destroy_win()
+        self._owner = owner
+        self._text = msg
+        self._pos = (int(x_root), int(y_root))
+        try:
+            self._job = owner.after(delay_ms, self._show)
+        except tk.TclError:
+            self._job = None
+
+    def show_now(self, owner, text: str, x_root: int, y_root: int) -> None:
+        msg = (text or "").strip()
+        if not msg or ui.is_headless():
+            self.hide()
+            return
+        self._cancel_job()
+        self._owner = owner
+        self._text = msg
+        self._pos = (int(x_root), int(y_root))
+        self._show()
+
+    def _cancel_job(self) -> None:
+        job = self._job
+        self._job = None
+        if not job:
+            return
+        for target in (self._owner, self._anchor):
+            if target is None:
+                continue
+            try:
+                target.after_cancel(job)
+                return
+            except tk.TclError:
+                continue
+
+    def _destroy_win(self) -> None:
+        win = self._win
+        self._win = None
+        if win is None:
+            return
+        try:
+            if win.winfo_exists():
+                win.destroy()
+        except tk.TclError:
+            pass
+
+    def _show(self) -> None:
+        self._job = None
+        if ui.is_headless() or not self._text or self._owner is None:
+            return
+        try:
+            if not self._owner.winfo_exists():
+                self.hide()
+                return
+            self._destroy_win()
+            win = tk.Toplevel(self._owner)
+            win.withdraw()
+            win.overrideredirect(True)
+            try:
+                win.wm_attributes("-topmost", True)
+            except tk.TclError:
+                pass
+            box = tk.Frame(win, bg="#1F2430", highlightthickness=1,
+                           highlightbackground="#343B4D", bd=0)
+            box.pack(fill="both", expand=True)
+            tk.Label(
+                box, text=self._text, bg="#1F2430", fg="#FFFFFF",
+                justify="left", wraplength=380, padx=10, pady=7,
+                font=T.f(11.5),
+            ).pack()
+            win.update_idletasks()
+            tw = win.winfo_reqwidth()
+            th = win.winfo_reqheight()
+            sw = win.winfo_screenwidth()
+            sh = win.winfo_screenheight()
+            x = self._pos[0] + 14
+            y = self._pos[1] + 18
+            if x + tw > sw - 12:
+                x = max(12, self._pos[0] - tw - 12)
+            if y + th > sh - 12:
+                y = max(12, self._pos[1] - th - 12)
+            win.wm_geometry(f"+{x}+{y}")
+            win.deiconify()
+            self._win = win
+        except tk.TclError:
+            self._destroy_win()
+
+    def hide(self, owner=None) -> None:
+        if owner is not None and self._owner is not None and self._owner is not owner:
+            return
+        self._cancel_job()
+        self._destroy_win()
+        self._owner = None
+        self._text = ""
 
 
 class TreeShim:
@@ -188,6 +384,14 @@ class ImportStep:
         self.head.pack(fill="x", padx=(14, 23), pady=(10, 0))
         self.rows = T.VScroll(body, bg=T.CARD)
         self.rows.pack(fill="both", expand=True, padx=14, pady=(6, 14))
+        self._hover_tip = _HoverTip(self.card)
+        for w, seq in (
+            (self.rows.canvas, "<MouseWheel>"),
+            (self.rows.canvas, "<Configure>"),
+            (self.rows._track, "<Button-1>"),
+            (self.rows._track, "<B1-Motion>"),
+        ):
+            w.bind(seq, lambda _e: self._hover_tip.hide(), add="+")
         self.empty = tk.Label(self.rows.inner, text="还没有扫描", bg=T.CARD, fg=T.T4,
                               font=T.f(12.5))
         self.empty.pack(pady=40)
@@ -272,6 +476,9 @@ class ImportStep:
         return tuple(result)
 
     def _clear_rows(self) -> None:
+        tip = getattr(self, "_hover_tip", None)
+        if tip is not None:
+            tip.hide()
         for w in self.rows.inner.winfo_children():
             w.destroy()
         self._row_widgets = {}
@@ -362,13 +569,17 @@ class ImportStep:
         self.btn_scan.state(["disabled"])
         self.app.status(f"扫描 {Path(folder).name} …")
         self.log.line(f"扫描文件夹：{folder}")
+        runlog.record("素材导入", f"扫描文件夹：{folder}")
 
         def work():
             try:
                 items = self._scan_unpublished(folder, pb.existing_index())
                 self.q.put(("log", f"扫到 {len(items)} 个视频，正在查「商品对应表」…"))
                 goods = mi.resolve_goods(
-                    items, progress=lambda i, n, kh: self.q.put(("scan_prog", (i, n, kh))))
+                    items,
+                    progress=lambda i, n, kh: self.q.put(("scan_prog", (i, n, kh))),
+                    refresh=True,
+                )
                 mi.annotate(items, goods)
                 self.q.put(("scanned", (items, None)))
             except Exception as exc:  # noqa: BLE001
@@ -383,10 +594,16 @@ class ImportStep:
         self.btn_scan.set_text("扫描文件夹")
         self.btn_scan.state(["!disabled"])
         if err is not None:
+            err_msg = f"扫描失败：{type(err).__name__}: {err}"
+            self.log.line(err_msg)
+            runlog.record("素材导入", err_msg, level="ERROR")
+            for line in diag.log_lines(err):
+                runlog.record("素材导入", line, level="ERROR")
             self.app.status_done("扫描失败")
             ui.error(self, "扫描失败", diag.body(err, "扫描失败"))
             return
         if Path(self.folder_var.get()) != Path(self._scanning_path):
+            runlog.record("素材导入", "扫描结果已忽略：文件夹已更换，请重新扫描")
             self.app.status_done("文件夹已更换，请重新扫描")
             return
         self.scan_folder = self._scanning_path
@@ -404,8 +621,16 @@ class ImportStep:
             self.checked[iid] = bool(it.hit)
         self._render_rows()
         hit = sum(1 for i in items if i.hit)
-        self.log.line(f"扫描到 {len(items)} 个视频，{len({i.kuanhao for i in items})} 个款号；"
-                      f"其中 {hit} 个能查到商品，{len(items) - hit} 个缺商品主数据")
+        partial = sum(1 for i in items if i.hit and (i.note or "").strip())
+        miss = len(items) - hit
+        kh_count = len({i.kuanhao for i in items if i.kuanhao})
+        ready_desc = f"{hit} 个就绪（{partial} 个缺单平台ID）" if partial else f"{hit} 个就绪"
+        summary = f"扫描到 {len(items)} 个视频，{kh_count} 个款号；其中 {ready_desc}，{miss} 个缺商品主数据"
+        self.log.line(summary)
+        runlog.record("素材导入", summary)
+        for line in _summarize_scan_issues(items):
+            self.log.line(line)
+            runlog.record("素材导入", line, level="WARN")
         self.app.status_done(f"扫描完成：{len(items)} 个视频")
 
     def _refresh_catalog(self) -> None:
@@ -789,13 +1014,43 @@ class ImportStep:
 class _ScanRow(tk.Canvas):
     """第 3 步的一行（6 列：选 / 视频文件 / 款号 / 光合ID / 抖音ID / 状态）。"""
 
+    _BADGE_STYLE = {
+        "ok": (T.GREEN_SOFT, "#12795A"),
+        "warn": (T.WARN_SOFT, T.WARN),
+        "err": (T.RED_SOFT, T.RED),
+    }
+
     def __init__(self, master, panel: ImportStep, it, iid: str):
         super().__init__(master, bg=T.CARD, highlightthickness=0, bd=0,
                          height=ImportStep.ROW_H)
         self.panel, self.it, self.iid = panel, it, iid
         self.bind("<Configure>", lambda e: self.redraw())
         self.bind("<Button-1>", self._click)
+        self.bind("<Enter>", self._schedule_tip)
+        self.bind("<Motion>", self._schedule_tip)
+        self.bind("<Leave>", self._hide_tip)
+        self.bind("<MouseWheel>", self._hide_tip)
+        self.bind("<Unmap>", self._hide_tip)
+        self.bind("<Destroy>", self._hide_tip)
         self.configure(cursor="hand2")
+
+    def _tip(self) -> _HoverTip | None:
+        return getattr(self.panel, "_hover_tip", None)
+
+    def _schedule_tip(self, e) -> None:
+        note = (getattr(self.it, "note", "") or "").strip()
+        tip = self._tip()
+        if tip is None:
+            return
+        if not note:
+            tip.hide(self)
+            return
+        tip.schedule(self, note, e.x_root, e.y_root)
+
+    def _hide_tip(self, _e=None) -> None:
+        tip = self._tip()
+        if tip is not None:
+            tip.hide(self)
 
     def _geometry(self):
         W = self.winfo_width()
@@ -842,20 +1097,27 @@ class _ScanRow(tk.Canvas):
                          fill=T.T4 if tb == "—" else T.T2, font=T.f(11.8))
         self.create_text(x[4], cy, text=dy, anchor="w",
                          fill=T.T4 if dy == "—" else T.T2, font=T.f(11.8))
-        # 状态胶囊
-        ok = bool(self.it.hit)
-        txt = "就绪" if ok else ((self.it.note or "缺商品主图")[:14])
+        # 状态胶囊（短因标签，完整说明通过鼠标悬停 tooltip 查看）
+        txt, kind = _scan_status_badge(self.it)
+        bg, fg = self._BADGE_STYLE.get(kind, self._BADGE_STYLE["err"])
         fnt = T.f(11.5)
-        pw = T.text_w(txt, fnt) + 18
+        max_pill_text_w = max(48, _w[5] - 22)
+        shown = txt
+        while T.text_w(shown, fnt) > max_pill_text_w and len(shown) > 2:
+            shown = shown[:-1]
+        if shown != txt:
+            shown = shown.rstrip("…") + "…"
+        pw = T.text_w(shown, fnt) + 18
         px = x[5]
         T.round_rect(self, px, cy - 12, px + pw, cy + 12, 9,
-                     fill=T.GREEN_SOFT if ok else T.RED_SOFT, outline="")
-        self.create_text(px + 9, cy, text=txt, anchor="w",
-                         fill="#12795A" if ok else T.RED, font=fnt)
+                     fill=bg, outline="")
+        self.create_text(px + 9, cy, text=shown, anchor="w",
+                         fill=fg, font=fnt, tags=("status_text",))
         # 底部分隔线
         self.create_line(0, H - 1, W, H - 1, fill=T.LINE2)
 
     def _click(self, _e=None):
+        self._hide_tip()
         self.panel._toggle(self.iid)
 
 

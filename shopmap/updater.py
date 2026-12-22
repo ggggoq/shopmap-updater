@@ -33,10 +33,68 @@ def norm(s: str) -> str:
     return (s or "").strip().upper()
 
 
+def _cell_str(row: tuple, idx: int | None) -> str:
+    if idx is None or idx < 0 or idx >= len(row):
+        return ""
+    v = row[idx]
+    if v in (None, ""):
+        return ""
+    if isinstance(v, bool):
+        return str(v).strip()
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, float) and v.is_integer():
+        return str(int(v))
+    return str(v).strip()
+
+
+def _detect_taobao_columns(header: tuple) -> dict[str, int]:
+    """按第 1 行表头名自动定位列索引，兼容新版 4 列及任意列序。"""
+    cols: dict[str, int] = {}
+    headers = [str(c or "").strip() for c in header]
+    lowers = [h.lower() for h in headers]
+
+    def _find(exact: tuple[str, ...], contains: tuple[str, ...]) -> int | None:
+        for i, hl in enumerate(lowers):
+            if hl in exact:
+                return i
+        for i, hl in enumerate(lowers):
+            if any(k in hl for k in contains):
+                return i
+        return None
+
+    tb = _find(
+        ("商品id", "宝贝id", "淘宝商品id", "光合商品id", "商品id(淘宝)", "商品id（淘宝）"),
+        ("商品id", "宝贝id"),
+    )
+    code = _find(
+        ("商家编码", "货号", "款号", "商家货号"),
+        ("商家编码", "商家货号", "货号", "款号"),
+    )
+    link = _find(("商品链接", "宝贝链接"), ("商品链接", "宝贝链接", "链接"))
+    cat = _find(("淘宝类目", "类目"), ("淘宝类目", "类目"))
+    pic = _find(("1:1主图", "1:1主图1", "主图"), ("1:1主图", "主图"))
+
+    if tb is not None:
+        cols["tb"] = tb
+    if code is not None:
+        cols["code"] = code
+    if link is not None:
+        cols["link"] = link
+    if cat is not None:
+        cols["cat"] = cat
+    if pic is not None:
+        cols["pic"] = pic
+    return cols
+
+
 def read_taobao_source(xlsx: Path) -> dict:
     """读淘宝源表 → {归一款号: {"tb": 商品ID, "link":…, "cat":…, "pic":…}}
 
-    列序（实测）：商品ID(淘宝) | 商品链接 | 淘宝类目 | 1:1主图 | 商家编码
+    优先按第 1 行表头自动识别列（兼容新版 4 列 `[商品ID, 1:1主图1, 标题, 商家编码]`
+    与任意列序）；若第 1 行未命中标准表头且列数 >= 5，向后兼容旧 5 列位置
+    （商品ID | 商品链接 | 淘宝类目 | 1:1主图 | 商家编码）。
+    无法识别有效表头或解析出 0 个有效货号时抛出 ValueError，避免静默漏写淘宝 ID。
     同一商家编码有多行时取第一条。
     """
     import openpyxl
@@ -45,21 +103,52 @@ def read_taobao_source(xlsx: Path) -> dict:
     if not xlsx.is_file():
         raise FileNotFoundError(f"淘宝源表不存在：{xlsx}")
     wb = openpyxl.load_workbook(xlsx, read_only=True, data_only=True)
-    ws = wb[wb.sheetnames[0]]
-    out: dict[str, dict] = {}
-    for i, row in enumerate(ws.iter_rows(values_only=True)):
-        if i == 0 or not row or row[0] in (None, ""):
-            continue
-        tb_id = str(row[0]).strip()
-        link = str(row[1]).strip() if len(row) > 1 and row[1] else ""
-        cat = str(row[2]).strip() if len(row) > 2 and row[2] else ""
-        pic = str(row[3]).strip() if len(row) > 3 and row[3] else ""
-        code = norm(str(row[4])) if len(row) > 4 and row[4] else ""
-        if not code or code in out:
-            continue
-        out[code] = {"tb": tb_id, "link": link, "cat": cat, "pic": pic}
-    wb.close()
-    return out
+    try:
+        ws = wb[wb.sheetnames[0]]
+        row_iter = ws.iter_rows(values_only=True)
+        header = next(row_iter, None)
+        if not header:
+            raise ValueError(f"淘宝源表为空，未读取到表头：{xlsx}")
+        actual_headers = [str(c or "").strip() for c in header]
+        cols = _detect_taobao_columns(header)
+        if "tb" in cols and "code" in cols:
+            tb_idx = cols["tb"]
+            code_idx = cols["code"]
+            link_idx = cols.get("link")
+            cat_idx = cols.get("cat")
+            pic_idx = cols.get("pic")
+        elif len(header) >= 5:
+            tb_idx, link_idx, cat_idx, pic_idx, code_idx = 0, 1, 2, 3, 4
+        else:
+            raise ValueError(
+                f"无法识别淘宝源表表头（需要包含「商品ID」与「商家编码」列）；"
+                f"实际表头：{actual_headers}"
+            )
+
+        out: dict[str, dict] = {}
+        for row in row_iter:
+            if not row:
+                continue
+            tb_id = _cell_str(row, tb_idx)
+            if not tb_id:
+                continue
+            code = norm(_cell_str(row, code_idx))
+            if not code or code in out:
+                continue
+            out[code] = {
+                "tb": tb_id,
+                "link": _cell_str(row, link_idx),
+                "cat": _cell_str(row, cat_idx),
+                "pic": _cell_str(row, pic_idx),
+            }
+        if not out:
+            raise ValueError(
+                f"淘宝源表未解析出任何有效货号（0 条），请检查表头与「商家编码」列是否为空；"
+                f"实际表头：{actual_headers}"
+            )
+        return out
+    finally:
+        wb.close()
 
 
 def read_current_map() -> dict:
@@ -134,6 +223,10 @@ def build_plan(taobao: dict, catalog: dict, current: dict) -> dict:
                     updates.append({"recordId": cur["recordId"], "kh": code,
                                     "tb": tb_id or cur["tb"], "dy": best["id"],
                                     "title": best["title"] or cur["title"], "note": AUTO_NOTE})
+            elif not cur["manual"] and not cur["tb"] and tb_id:
+                updates.append({"recordId": cur["recordId"], "kh": code,
+                                "tb": tb_id, "dy": cur["dy"],
+                                "title": best["title"] or cur["title"], "note": AUTO_NOTE})
             else:
                 unchanged.append(code)
         else:
@@ -209,6 +302,7 @@ def update(taobao_xlsx: Path, *, progress=None, log=None, dry_run: bool = False)
         checkpoint()
         from .catalog import scrape_catalog
         scrape_catalog(progress=lambda t: step(45, t), log=say)
+        pmc.invalidate_sales_cache()
 
         step(70, "计算变更计划…")
         catalog = read_catalog()
@@ -226,13 +320,19 @@ def update(taobao_xlsx: Path, *, progress=None, log=None, dry_run: bool = False)
             say("演练模式：不写表")
         else:
             written = 0
-            for start in range(0, len(rows), dws.WRITE_CHUNK):
-                checkpoint()
-                res = pmc.write_map_rows(rows[start:start + dws.WRITE_CHUNK], allow_write=True)
-                written += res.get("written", 0)
-                # 保留既有只读核对路径，退出不能跳过刚提交组的读回。
-                read_current_map()
-                say(f"已写入 {written}/{len(rows)} 行")
+            wrote_any = False
+            try:
+                for start in range(0, len(rows), dws.WRITE_CHUNK):
+                    checkpoint()
+                    res = pmc.write_map_rows(rows[start:start + dws.WRITE_CHUNK], allow_write=True)
+                    wrote_any = True
+                    written += res.get("written", 0)
+                    # 保留既有只读核对路径，退出不能跳过刚提交组的读回。
+                    read_current_map()
+                    say(f"已写入 {written}/{len(rows)} 行")
+            finally:
+                if wrote_any:
+                    pmc.invalidate_cache()
 
         step(95, "生成报告…")
         if plan["pending_manual"]:

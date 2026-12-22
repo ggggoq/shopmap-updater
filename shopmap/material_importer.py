@@ -119,14 +119,19 @@ def scan_folder(folder: Path, recursive: bool = False) -> list[VideoItem]:
     return out
 
 
-def resolve_goods(items: list[VideoItem], progress=None) -> dict:
+def resolve_goods(items: list[VideoItem], progress=None, refresh: bool = False) -> dict:
     """按款号查「商品对应表」，返回 {款号: {ok, entry, reason}}。
 
     progress(i, n, 款号)：每查完一个款号回调一次。这一步要读对照表、可能要联网，
     是最慢的一段，界面必须能显示「第几个 / 共几个」，否则看着像卡死。
+    refresh=True 时在查表前统一强刷一次全表，避免循环内按款号重复拉表。
     """
     res: dict[str, dict] = {}
     khs = sorted({i.kuanhao for i in items if i.kuanhao})
+    if refresh and khs:
+        from .lifecycle import checkpoint
+        checkpoint()
+        pmc.load_map(refresh=True)
     for i, kh in enumerate(khs, 1):
         from .lifecycle import checkpoint
         checkpoint()
@@ -410,6 +415,7 @@ def refresh_catalog(progress=None, log=None) -> int:
     from .catalog import scrape_catalog
     try:
         recs = scrape_catalog(progress=progress, log=log)
+        pmc.invalidate_sales_cache()
         return len(recs)
     except Exception as exc:  # noqa: BLE001
         if log:

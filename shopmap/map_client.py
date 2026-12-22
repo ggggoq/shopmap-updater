@@ -35,6 +35,33 @@ def _norm(kh: str) -> str:
 _sales_cache: dict[str, int] | None = None
 
 
+def invalidate_sales_cache() -> None:
+    """清空进程内抖店销量缓存（刷新抖店目录后调用）。"""
+    global _sales_cache
+    _sales_cache = None
+
+
+def invalidate_cache(*, sales: bool = False) -> None:
+    """清空商品对应表的内存缓存与本地磁盘缓存。"""
+    global _cache
+    _cache = None
+    if sales:
+        invalidate_sales_cache()
+    try:
+        CACHE_PATH.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _is_fresh(data: dict | None) -> bool:
+    if not isinstance(data, dict):
+        return False
+    try:
+        return (time.time() - float(data.get("fetched_at", 0))) <= CACHE_TTL_SEC
+    except (TypeError, ValueError):
+        return False
+
+
 def sales_index(refresh: bool = False) -> dict[str, int]:
     """抖店目录里的「总销量」：{商品ID: sell_num}。
 
@@ -122,7 +149,7 @@ def _read_cache() -> dict | None:
         if not CACHE_PATH.is_file():
             return None
         data = json.loads(CACHE_PATH.read_text(encoding="utf-8"))
-        if time.time() - float(data.get("fetched_at", 0)) > CACHE_TTL_SEC:
+        if not _is_fresh(data):
             return None
         return data
     except Exception:
@@ -131,9 +158,10 @@ def _read_cache() -> dict | None:
 
 def load_map(refresh: bool = False) -> dict:
     global _cache
-    if not refresh and _cache is not None:
-        return _cache
     if not refresh:
+        if _is_fresh(_cache):
+            return _cache  # type: ignore[return-value]
+        _cache = None
         cached = _read_cache()
         if cached is not None:
             _cache = cached
