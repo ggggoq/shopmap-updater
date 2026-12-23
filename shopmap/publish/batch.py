@@ -162,10 +162,22 @@ def build(folder: str | Path, per_day: int, base_date: str | None = None,
             "plan": plan, "info": chk, "skipped": skipped}
 
 
-def existing_index() -> dict:
-    """主表「视频路径」→ {rid, workid, row}，用来判断"已建行 / 已发过"。"""
+_PUBLISHED_INDEX_FIELDS = (
+    MAIN_FIELD["视频路径"],
+    PLATFORM_FIELD["tmall"]["workid"],
+    PLATFORM_FIELD["douyin"]["workid"],
+)
+
+
+def existing_index(*, published_only: bool = False) -> dict:
+    """主表「视频路径」→ {rid, workid, row}，用来判断"已建行 / 已发过"。
+
+    published_only=True 时仅查询视频路径与双平台作品 ID 三列，用于第 3 步扫描已发布清理，
+    减少单页传输载荷与服务端耗时；默认读取全列以兼容排期预览等调用方。
+    """
+    rows = dws.read_rows(field_ids=list(_PUBLISHED_INDEX_FIELDS)) if published_only else dws.read_rows()
     out = {}
-    for r in dws.read_rows():
+    for r in rows:
         v = dws.row_value(r, "视频路径")
         if not v:
             continue

@@ -573,7 +573,7 @@ class ImportStep:
 
         def work():
             try:
-                items = self._scan_unpublished(folder, pb.existing_index())
+                items = self._scan_unpublished(folder, pb.existing_index(published_only=True))
                 self.q.put(("log", f"扫到 {len(items)} 个视频，正在查「商品对应表」…"))
                 goods = mi.resolve_goods(
                     items,

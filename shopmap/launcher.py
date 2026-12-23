@@ -714,6 +714,24 @@ def _cli_schedule(argv: list[str]) -> int:
     return 0
 
 
+def _is_app_busy_for_recheck(app) -> bool:
+    """只要任一前台步骤/后台工作线程活跃，后台光合复查就让路，避免与扫描/导入/更新抢 dws 锁。"""
+    workers = getattr(app, "workers", None)
+    if workers is not None and workers.active():
+        return True
+    return bool(
+        getattr(getattr(app, "env_step", None), "_busy", False)
+        or getattr(getattr(app, "tab_map", None), "running", False)
+        or getattr(getattr(app, "tab_import", None), "running", False)
+        or getattr(getattr(app, "tab_import", None), "_scanning", False)
+        or getattr(getattr(app, "sched_step", None), "_busy", False)
+        or getattr(getattr(app, "review_step", None), "_loading", False)
+        or getattr(getattr(app, "review_step", None), "saving", False)
+        or getattr(getattr(app, "tab_publish", None), "running", False)
+        or getattr(getattr(app, "tab_publish", None), "_loading", False)
+    )
+
+
 def main() -> int:
     try:
         if len(sys.argv) >= 3 and sys.argv[1] == "--apply-update":
@@ -762,7 +780,7 @@ def main() -> int:
             scheduler = RecheckScheduler(
                 state=instance.state,
                 workers=app.workers,
-                is_busy=lambda: bool(getattr(app, "tab_publish", None) and app.tab_publish.running),
+                is_busy=lambda: _is_app_busy_for_recheck(app),
             )
             app.recheck_scheduler = scheduler
             def do_pause_recheck():

@@ -20,7 +20,7 @@ import traceback
 from datetime import datetime
 from pathlib import Path
 from . import __version__
-from .dws_client import DwsError, DwsNetworkError
+from .dws_client import DwsError, DwsNetworkError, safe_error_summary
 from .settings import log_dir
 
 # 程序自身缺陷：和用户操作无关，重开即可恢复，重复出现要报维护者
@@ -85,10 +85,7 @@ def _report_message(exc):
     text = str(exc)
     if isinstance(exc, DwsError) and not isinstance(exc, DwsNetworkError) and (
             exc.payload is not None or text.startswith("dws 退出码")):
-        err = exc.payload.get("error") if isinstance(exc.payload, dict) else None
-        code = str(err.get("code") or "") if isinstance(err, dict) else ""
-        label = f"（错误码 {code}）" if re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", code) else ""
-        return f"钉钉接口错误{label}；原始回执未收录"
+        return safe_error_summary(exc)
     if re.search(r"cookie|authorization|bearer|token|password|passwd|secret|api[_-]?key|"
                  r"密码|口令|令牌|set-cookie|storage.state", text, re.I):
         return "错误信息包含登录或凭据字段，详情未收录"

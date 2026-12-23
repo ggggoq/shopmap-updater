@@ -96,6 +96,66 @@ _CONNECTION_ERRORS = (
     (r"proxyconnect|dial tcp|connectex", "未能建立网络连接"),
 )
 
+# 只读瞬态重试的指数退避（第 1 次失败等 1.2s，第 2 次失败等 2.5s，共尝试 3 次）。
+READ_TRANSIENT_RETRY_DELAYS = (1.2, 2.5)
+
+_NON_RETRYABLE_CATEGORIES = frozenset({
+    "auth", "authentication", "authorization", "permission",
+    "validation", "invalid_argument", "client", "usage",
+})
+_TRANSIENT_CATEGORIES = frozenset({
+    "internal", "rate_limit", "ratelimit", "network",
+    "timeout", "unavailable", "server", "transient",
+})
+_NON_RETRYABLE_HTTP_STATUS = frozenset({400, 401, 403, 404, 405, 422})
+_TRANSIENT_HTTP_STATUS = frozenset({408, 429, 500, 502, 503, 504})
+_WIN_ABNORMAL_EXIT_CODES = frozenset({1073807364, 3221225794})
+
+_NON_RETRYABLE_PATTERNS = (
+    r"unauthoriz|\b401\b|not logged in|auth(?:entication)?[\s_-]*fail|"
+    r"token[\s_-]*(?:expired|invalid|missing)|credential|未授权|未登录|登录.*失效|需要登录",
+    r"forbidden|\b403\b|permission denied|access denied|无权限|没有权限",
+    r"invalid_table_id|invalid_base_id|invalid_field|invalid_record|invalid_param|"
+    r"invalid argument|bad request|\b400\b|\b404\b|not found|unknown flag|unknown command|"
+    r"required flag|must contain|does not exist|field.*not exist|table.*not exist",
+)
+
+_TRANSIENT_DWS_PATTERNS = (
+    r"hsf error",
+    r"base_resolution_unavailable",
+    r"service unavailable|bad gateway|gateway timeout|internal server error|"
+    r"temporarily unavailable|too many requests|rate[\s_-]*limit|throttl|"
+    r"server busy|system busy|try again|overloaded|unexpected eof|\beof\b|"
+    r"broken pipe|server closed|http[\s/:]*50[0234]|\b50[0234]\b|\b429\b|"
+    r"\[aitable retry \d+/\d+\]|mcp_tool_error",
+)
+
+_SAFE_SUBCODE_DENY = (
+    "TOKEN", "SECRET", "PASS", "COOKIE", "BEARER", "CREDENTIAL", "API_KEY", "AUTH_KEY",
+)
+
+_SAFE_CATEGORY_LABELS = (
+    (r"unauthoriz|\b401\b|not logged in|auth(?:entication)?[\s_-]*fail|"
+     r"token[\s_-]*(?:expired|invalid|missing)|credential|未授权|未登录|登录.*失效|需要登录",
+     "登录或令牌失效"),
+    (r"forbidden|\b403\b|permission denied|access denied|无权限|没有权限",
+     "权限不足"),
+    (r"invalid_table_id|invalid_base_id|invalid_field|invalid_record|invalid_param|"
+     r"invalid argument|bad request|\b400\b|\b404\b|not found|unknown flag|unknown command|"
+     r"required flag|must contain|does not exist|field.*not exist|table.*not exist",
+     "参数或表结构错误"),
+    (r"hsf error", "HSF 服务端异常"),
+    (r"base_resolution_unavailable", "基础服务暂不可用"),
+    (r"too many requests|rate[\s_-]*limit|throttl|\b429\b", "请求触发限流(429)"),
+    (r"service unavailable|bad gateway|gateway timeout|internal server error|"
+     r"temporarily unavailable|overloaded|server busy|system busy|http[\s/:]*50[0234]|\b50[0234]\b",
+     "服务端暂不可用(5xx)"),
+    (r"timed? ?out|deadline exceeded|no such host|connection refused|connection reset|"
+     r"tls handshake|dial tcp|unexpected eof|\beof\b|broken pipe|server closed|超时",
+     "连接或超时异常"),
+    (r"mcp_tool_error", "钉钉 MCP 接口异常"),
+)
+
 
 def clean_env() -> dict:
     """钉钉/阿里系一律走国内直连流量。
@@ -202,13 +262,25 @@ def cli_network_args(executable: str | None, args: list[str], *, http_timeout: i
 
 
 def parse_json_payload(text: str) -> Any:
-    """从 CLI stdout/stderr 文本中提取最后一个完整 JSON 对象。"""
+    """从 CLI stdout/stderr 文本中提取最后一个完整顶层 JSON 对象。"""
     i, k = text.find("{"), text.rfind("}")
     if i >= 0 and k > i:
         try:
             return json.loads(text[i:k + 1])
         except json.JSONDecodeError:
-            return None
+            decoder = json.JSONDecoder()
+            pos = i + 1
+            while pos < k:
+                start = text.find("{", pos, k)
+                if start < 0:
+                    break
+                try:
+                    obj, end = decoder.raw_decode(text, start)
+                    if isinstance(obj, dict) and end >= k + 1:
+                        return obj
+                except json.JSONDecodeError:
+                    pass
+                pos = start + 1
     return None
 
 
@@ -235,6 +307,132 @@ def payload_error_message(payload: Any, fallback: str = "") -> str:
         if summary:
             return str(summary)
     return fallback
+
+
+def _extract_error_dict(payload: Any) -> dict[str, Any]:
+    if isinstance(payload, dict):
+        err = payload.get("error")
+        if isinstance(err, dict):
+            return err
+    return {}
+
+
+def _extract_http_status(err: dict[str, Any]) -> int | None:
+    for key in ("http_status", "httpStatus", "status_code", "statusCode"):
+        val = err.get(key)
+        if val is None or isinstance(val, bool):
+            continue
+        try:
+            num = int(val)
+        except (TypeError, ValueError):
+            continue
+        if 100 <= num <= 599:
+            return num
+    return None
+
+
+def _extract_safe_subcode(text: str, outer_code: str = "") -> str:
+    """仅从文本中提取显式声明的全大写标准错误子码，绝不回显自由文本或凭据词。"""
+    if not text:
+        return ""
+    candidates: list[str] = []
+    for m in re.finditer(r"\(\s*code\s*[:=]\s*([A-Z][A-Z0-9_]{2,63})\s*\)", text):
+        candidates.append(m.group(1))
+    for m in re.finditer(r"\b([A-Z]{2,}(?:_[A-Z0-9]{2,}){1,6})\b", text):
+        candidates.append(m.group(1))
+    for cand in candidates:
+        if cand in ("MCP_TOOL_ERROR", outer_code):
+            continue
+        if any(deny in cand for deny in _SAFE_SUBCODE_DENY):
+            continue
+        return cand
+    return ""
+
+
+def is_retryable_read_error(payload: Any, msg: str, returncode: int) -> bool:
+    """判断只读 dws 调用失败是否属于可安全重试的瞬态服务端/进程异常。
+
+    写操作严禁调用本函数决定重试；确定性错误（鉴权/权限/参数/表结构）优先拦截不重试。
+    """
+    err = _extract_error_dict(payload)
+    code = str(err.get("code") or "").strip()
+    category = str(err.get("category") or "").strip().lower()
+    reason = str(err.get("reason") or "").strip()
+    http_status = _extract_http_status(err)
+    probe = "\n".join(x for x in (code, category, reason, msg or "") if x)
+
+    if category in _NON_RETRYABLE_CATEGORIES:
+        return False
+    if http_status in _NON_RETRYABLE_HTTP_STATUS:
+        return False
+    if any(re.search(pat, probe, re.I) for pat in _NON_RETRYABLE_PATTERNS):
+        return False
+
+    if http_status in _TRANSIENT_HTTP_STATUS:
+        return True
+    if category in _TRANSIENT_CATEGORIES:
+        return True
+    if any(re.search(pat, probe, re.I) for pat in _TRANSIENT_DWS_PATTERNS):
+        return True
+    if returncode != 0 and (not (msg or "").strip() or returncode in _WIN_ABNORMAL_EXIT_CODES):
+        return True
+    return False
+
+
+def safe_error_summary(exc: DwsError) -> str:
+    """生成不含任何自由文本/凭据/业务内容的脱敏钉钉接口错误摘要（供错误报告写入）。"""
+    err = _extract_error_dict(exc.payload)
+    parts: list[str] = []
+
+    code = str(err.get("code") or "").strip()
+    if re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", code):
+        parts.append(f"错误码 {code}")
+
+    category = str(err.get("category") or "").strip()
+    if re.fullmatch(r"[A-Za-z0-9_.-]{1,32}", category):
+        parts.append(f"类别 {category}")
+
+    reason = str(err.get("reason") or "").strip()
+    if re.fullmatch(r"[A-Za-z0-9_.-]{1,48}", reason):
+        parts.append(f"原因 {reason}")
+
+    stage = str(err.get("stage") or "").strip()
+    if re.fullmatch(r"[A-Za-z0-9_.-]{1,32}", stage):
+        parts.append(f"阶段 {stage}")
+
+    http_status = _extract_http_status(err)
+    if http_status is not None:
+        parts.append(f"HTTP {http_status}")
+
+    raw_msg = payload_error_message(exc.payload)
+    if not raw_msg:
+        raw_msg = re.sub(r"^dws 退出码\s*-?\d+\s*[：:]\s*", "", str(exc or "")).strip()
+    probe = "\n".join(x for x in (code, category, reason, raw_msg) if x)
+
+    subcode = _extract_safe_subcode(raw_msg, outer_code=code)
+    if subcode:
+        parts.append(f"子码 {subcode}")
+
+    label = next((lbl for pat, lbl in _SAFE_CATEGORY_LABELS if re.search(pat, probe, re.I)), "")
+    if not label:
+        if http_status == 429:
+            label = "请求触发限流(429)"
+        elif http_status is not None and 500 <= http_status <= 599:
+            label = "服务端暂不可用(5xx)"
+        elif http_status == 401:
+            label = "登录或令牌失效"
+        elif http_status == 403:
+            label = "权限不足"
+        elif http_status in (400, 404, 422):
+            label = "参数或表结构错误"
+        elif exc.payload is None and not raw_msg:
+            label = "空回执或非 JSON 响应"
+    if label:
+        parts.append(f"分类 {label}")
+
+    if parts:
+        return f"钉钉接口错误（{'｜'.join(parts)}）；原始回执未收录"
+    return "钉钉接口错误；原始回执未收录"
 
 
 def is_proven_pre_execution_failure(payload: Any, reason: str | None) -> bool:
@@ -303,12 +501,15 @@ def run(args: list[str], timeout: int = 180, allow_write: bool = False) -> Any:
         except subprocess.TimeoutExpired:
             error = _request_error(args, f"钉钉命令在 {timeout} 秒内没有返回", allow_write)
             raise diagnostic(error, attempt, max_attempts, "未返回") from None
-        text = (proc.stdout or proc.stderr or "").strip()
-        payload = parse_json_payload(text)
+        stdout_txt = (proc.stdout or "").strip()
+        stderr_txt = (proc.stderr or "").strip()
+        payload = parse_json_payload(stdout_txt)
+        if payload is None and stderr_txt:
+            payload = parse_json_payload(stderr_txt)
         failed = payload_failed(payload)
         if proc.returncode == 0 and not failed:
             break
-        msg = payload_error_message(payload) or proc.stderr or text
+        msg = payload_error_message(payload) or stderr_txt or stdout_txt
         reason = next((reason for pattern, reason in _CONNECTION_ERRORS if re.search(pattern, msg, re.I)), None)
         if reason:
             if attempt < max_attempts:
@@ -322,6 +523,10 @@ def run(args: list[str], timeout: int = 180, allow_write: bool = False) -> Any:
                 time.sleep(delay)
                 continue
             raise diagnostic(_request_error(args, reason, allow_write, payload), attempt, max_attempts, proc.returncode)
+        if not allow_write and attempt < max_attempts and is_retryable_read_error(payload, msg, proc.returncode):
+            delay = READ_TRANSIENT_RETRY_DELAYS[min(attempt - 1, len(READ_TRANSIENT_RETRY_DELAYS) - 1)]
+            time.sleep(delay)
+            continue
         msg = re.sub(r"(https?://[^/\s\"']+)/server/[^\"'\\\s]+", r"\1/server/…", msg)
         raise diagnostic(DwsError(f"dws 退出码 {proc.returncode}：{msg[:400]}", payload),
                          attempt, max_attempts, proc.returncode)

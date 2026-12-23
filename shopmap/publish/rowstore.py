@@ -26,8 +26,10 @@ _field_cache: tuple[str, str, float, set[str]] | None = None
 _READBACK_DELAYS = (0, 0.4, 1.0, 2.0)
 
 
-def read_rows() -> list[dict]:
-    """读分发主表的全部记录。"""
+def read_rows(*, field_ids: list[str] | None = None) -> list[dict]:
+    """读分发主表的全部记录；可选传 field_ids 缩小单页传输载荷。"""
+    if field_ids:
+        return _dws.read_table_rows(MAIN_TABLE_ID, page_size=100, field_ids=field_ids)
     return _dws.read_table_rows(MAIN_TABLE_ID, page_size=100)
 
 
