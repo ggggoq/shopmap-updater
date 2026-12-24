@@ -31,10 +31,40 @@ OWNER = "ggggoq"
 REPO = "shopmap-updater"
 BRANCH = "main"
 ASSET_NAME = "OneClickDistributor.exe"
+MANIFEST_NAME = "latest.json"
 
 EXCLUDE_DIRS = {".git", "data", "logs", "dist", "build", "__pycache__", ".pytest_cache", ".venv"}
 EXCLUDE_FILES = {"upload_github.py", "settings.json", "hangdump.txt", "selftest.log"}
 EXCLUDE_SUFFIXES = {".exe", ".spec", ".pyc", ".pyo", ".zip", ".log", ".sqlite3", ".tmp"}
+
+
+def build_release_manifest(
+    tag: str,
+    title: str,
+    body: str,
+    asset_name: str,
+    size: int,
+    sha256: str,
+) -> dict:
+    """构造随 Release 一并上传的公开更新清单（下载直链不计入 GitHub API 60/h 限额）。"""
+    digest = sha256.strip().lower().removeprefix("sha256:")
+    return {
+        "tag_name": tag,
+        "version": tag.removeprefix("v"),
+        "name": title,
+        "draft": False,
+        "prerelease": False,
+        "body": body,
+        "assets": [
+            {
+                "name": asset_name,
+                "state": "uploaded",
+                "size": int(size),
+                "digest": f"sha256:{digest}",
+                "browser_download_url": f"https://github.com/{OWNER}/{REPO}/releases/download/{tag}/{asset_name}",
+            }
+        ],
+    }
 
 
 def _req(method: str, url: str, token: str = "", payload=None, *, timeout: int = 120, retries: int = 4):
@@ -113,7 +143,15 @@ def _collect_local_files() -> dict[str, bytes]:
     return out
 
 
-def _upload_asset_curl(upload_url: str, token: str, file_path: Path, *, timeout: int = 1800, retries: int = 5):
+def _upload_asset_curl(
+    upload_url: str,
+    token: str,
+    file_path: Path,
+    *,
+    timeout: int = 1800,
+    retries: int = 5,
+    content_type: str = "application/octet-stream",
+):
     last = (0, "")
     for attempt in range(1, retries + 1):
         cmd = [
@@ -125,7 +163,7 @@ def _upload_asset_curl(upload_url: str, token: str, file_path: Path, *, timeout:
             "-H", "X-GitHub-Api-Version: 2022-11-28",
             "-H", "Expect:",
             "-H", "User-Agent: shopmap-release-bot",
-            "-H", "Content-Type: application/octet-stream",
+            "-H", f"Content-Type: {content_type}",
             "--data-binary", f"@{file_path}",
             upload_url,
         ]
@@ -311,14 +349,15 @@ def main() -> int:
         rel_id = rel["id"]
         print(f"Created Release: {tag} (id={rel_id})")
 
-    # 若已有同名附件则先删再传，保证内容与 SHA-256 严格一致
+    # 若已有同名附件（主程序或清单）则先删再传，保证内容与 SHA-256 严格一致
     for asset in (rel.get("assets") or []):
-        if asset.get("name") == ASSET_NAME and asset.get("id"):
+        if asset.get("name") in (ASSET_NAME, MANIFEST_NAME) and asset.get("id"):
             st_d, _ = _req("DELETE", f"{API}/repos/{OWNER}/{REPO}/releases/assets/{asset['id']}", token)
-            print(f"Removed old asset {ASSET_NAME} (id={asset['id']}): HTTP {st_d}")
+            print(f"Removed old asset {asset['name']} (id={asset['id']}): HTTP {st_d}")
 
     upload_url = f"https://uploads.github.com/repos/{OWNER}/{REPO}/releases/{rel_id}/assets?name={ASSET_NAME}"
-    print(f"Uploading {ASSET_NAME} ({exe.stat().st_size} bytes, sha256={exe_sha256})...")
+    exe_size = exe.stat().st_size
+    print(f"Uploading {ASSET_NAME} ({exe_size} bytes, sha256={exe_sha256})...")
     st_u, ares = _upload_asset_curl(upload_url, token, exe)
     if st_u not in (200, 201):
         print(f"ERROR: 上传附件失败 HTTP {st_u}: {ares}", file=sys.stderr)
@@ -329,6 +368,29 @@ def main() -> int:
     if remote_digest and remote_digest.lower() != f"sha256:{exe_sha256}":
         print(f"ERROR: 远端 SHA-256 不一致: expected sha256:{exe_sha256}, got {remote_digest}", file=sys.stderr)
         return 9
+
+    # 上传无 API 限额的公开更新清单 latest.json，供客户端免 api.github.com 60/h 限额检查更新
+    import tempfile
+    manifest_obj = build_release_manifest(tag, rel_title, body, ASSET_NAME, exe_size, exe_sha256)
+    with tempfile.TemporaryDirectory(prefix="shopmap-manifest-") as tmp_dir:
+        manifest_path = Path(tmp_dir) / MANIFEST_NAME
+        manifest_path.write_text(json.dumps(manifest_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+        manifest_upload_url = (
+            f"https://uploads.github.com/repos/{OWNER}/{REPO}/releases/{rel_id}/assets?name={MANIFEST_NAME}"
+        )
+        st_m, mres = _upload_asset_curl(
+            manifest_upload_url,
+            token,
+            manifest_path,
+            timeout=120,
+            retries=4,
+            content_type="application/json",
+        )
+    if st_m not in (200, 201):
+        print(f"ERROR: 上传更新清单 {MANIFEST_NAME} 失败 HTTP {st_m}: {mres}", file=sys.stderr)
+        return 7
+    m_state = (mres.get("state") or "") if isinstance(mres, dict) else ""
+    print(f"Uploaded manifest: name={MANIFEST_NAME} state={m_state}")
 
     # 4) 核验 releases/latest
     st_l, latest = _req("GET", f"{API}/repos/{OWNER}/{REPO}/releases/latest", token)

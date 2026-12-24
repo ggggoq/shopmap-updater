@@ -94,6 +94,7 @@ class UpdateNotice:
 
     def render(self):
         version = "v" + self.release.version if self.release else ""
+        err_status = "检查更新" if (self.background_check and not self.visible) else "重试更新 ›"
         views = {
             "checking": ("检查中…", "正在检查更新", "正在查询最新正式版。", ""),
             "latest": ("已是最新", "已是最新版本", f"当前版本 v{update.CURRENT_VERSION}", "完成"),
@@ -103,14 +104,14 @@ class UpdateNotice:
             "download": (f"更新中 {self.progress}%", f"正在更新到 {version}",
                          f"正在下载 {self.progress}% · 可以收起提醒", ""),
             "ready": ("等待安装 ›", "已下载，等待安装", "请先完成当前任务并保存修改，再点安装重启。", "安装并重启"),
-            "error": ("重试更新 ›", "更新未完成", self.error, "重试"),
+            "error": (err_status, "更新未完成", self.error, "重试"),
         }
         status, title, info, action = views[self.state]
         self.status.configure(text=status)
         if not self.visible:
             return
         self.title.configure(text=title)
-        self.info.configure(text=info[:120])
+        self.info.configure(text=info[:160])
         self.actions.pack_forget()
         self.meter.pack_forget()
         if self.state == "download":
@@ -143,6 +144,12 @@ class UpdateNotice:
         self.render()
 
     def check(self, background=False):
+        if self.state in ("checking", "download"):
+            if not background:
+                self.background_check = False
+                self.visible = True
+                self.render()
+            return
         self.state = "checking"
         self.background_check = background
         self.visible = not background
@@ -157,6 +164,8 @@ class UpdateNotice:
         self.render()
 
     def activate(self):
+        if self.state in ("checking", "download"):
+            return
         if self.state in ("latest", "installed"):
             self.hide()
         elif self.package:

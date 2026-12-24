@@ -30,6 +30,8 @@ from .settings import UPDATE_MIRROR
 _REPO = "ggggoq/shopmap-updater"
 _LATEST = f"https://api.github.com/repos/{_REPO}/releases/latest"
 _DOWNLOAD = f"https://github.com/{_REPO}/releases/download"
+_MANIFEST_NAME = "latest.json"
+_LATEST_MANIFEST = f"https://github.com/{_REPO}/releases/latest/download/{_MANIFEST_NAME}"
 _CDNS = {"release-assets.githubusercontent.com", "objects.githubusercontent.com",
          "github-releases.githubusercontent.com"}
 _LIGHT = "OneClickDistributor.exe"
@@ -37,9 +39,14 @@ _SETUP = "OneClickDistributorSetup.exe"
 _MAIN = "一键分发工具.exe"
 _HELPER_EXE = "updater-helper.exe"
 _JOB_FILE = "update-job.json"
+_API_CACHE_FILE = "shopmap-update-api-cache.json"
 _STAGED_FILES = (_LIGHT, _SETUP, _HELPER_EXE, _JOB_FILE)
 _PART = r"(?:0|[1-9][0-9]*)"
 _VERSION = re.compile(rf"({_PART})\.({_PART})\.({_PART})")
+_TAG_MANIFEST_RE = re.compile(
+    rf"^https://github\.com/{re.escape(_REPO)}/releases/download/v?{_PART}\.{_PART}\.{_PART}/{re.escape(_MANIFEST_NAME)}$"
+)
+_RELEASES_PAGE = f"https://github.com/{_REPO}/releases/latest"
 _PREFIX = "shopmap-update-"
 _BLOCK = 1024 * 1024
 _NOTICE = "SHOPMAP_UPDATED_VERSION"
@@ -64,10 +71,8 @@ def _newer(version: str) -> bool:
                 tuple(map(int, CURRENT_VERSION.split("."))))
 
 
-def _mirror_base() -> str:
-    if not UPDATE_MIRROR or _office_share() is not None:
-        return ""
-    base = str(UPDATE_MIRROR).rstrip("/")
+def _validate_mirror_url(raw_base: str) -> str:
+    base = str(raw_base).strip().rstrip("/")
     parts = urlsplit(base)
     if (parts.scheme != "https" or not re.fullmatch(r"[a-zA-Z0-9.-]+(?::[0-9]+)?", parts.netloc)
             or not re.fullmatch(r"(?:/[A-Za-z0-9._~-]+)*", parts.path)
@@ -75,6 +80,23 @@ def _mirror_base() -> str:
             or parts.query or parts.fragment or not base.startswith("https://")):
         raise ValueError("国内更新地址须为管理员指定的 HTTPS 目录，不能含账号、查询参数或相对路径。")
     return base
+
+
+def _mirror_bases() -> list[str]:
+    if not UPDATE_MIRROR or _office_share() is not None:
+        return []
+    raw_items = [seg.strip() for seg in re.split(r"[,;\s]+", str(UPDATE_MIRROR)) if seg.strip()]
+    out: list[str] = []
+    for item in raw_items:
+        base = _validate_mirror_url(item)
+        if base not in out:
+            out.append(base)
+    return out
+
+
+def _mirror_base() -> str:
+    bases = _mirror_bases()
+    return bases[0] if bases else ""
 
 
 def _office_share() -> Path | None:
@@ -106,15 +128,18 @@ def _validate(release: Release) -> None:
 class _Redirects(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         target = urlsplit(newurl)
-        if (req.full_url == _LATEST or (_mirror_base() and req.full_url.startswith(_mirror_base() + "/"))
-                or target.scheme != "https"
-                or target.netloc.lower() not in _CDNS
-                or "\\" in newurl or target.fragment):
+        if "\\" in newurl or target.fragment or target.scheme != "https":
+            raise ValueError("拒绝非官方更新重定向。")
+        if req.full_url == _LATEST_MANIFEST and _TAG_MANIFEST_RE.fullmatch(newurl):
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+        if (req.full_url == _LATEST
+                or any(req.full_url.startswith(m + "/") for m in _mirror_bases())
+                or target.netloc.lower() not in _CDNS):
             raise ValueError("拒绝非官方更新重定向。")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def _open(url: str, offset: int = 0):
+def _open(url: str, offset: int = 0, extra_headers: dict[str, str] | None = None):
     headers = {"User-Agent": f"shopmap-updater/{CURRENT_VERSION}",
                "Accept-Encoding": "identity"}
     if url == _LATEST:
@@ -122,7 +147,86 @@ def _open(url: str, offset: int = 0):
                         "X-GitHub-Api-Version": "2022-11-28"})
     elif offset:
         headers["Range"] = f"bytes={offset}-"
-    return build_opener(_Redirects()).open(Request(url, headers=headers), timeout=30 if url == _LATEST else 60)
+    if extra_headers:
+        headers.update(extra_headers)
+    timeout = 30 if url in (_LATEST, _LATEST_MANIFEST) else 60
+    return build_opener(_Redirects()).open(Request(url, headers=headers), timeout=timeout)
+
+
+def _api_cache_path() -> Path:
+    return Path(tempfile.gettempdir()) / _API_CACHE_FILE
+
+
+def _read_api_cache() -> tuple[str, bytes]:
+    try:
+        path = _api_cache_path()
+        if not path.is_file():
+            return "", b""
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if data.get("url") != _LATEST:
+            return "", b""
+        etag = str(data.get("etag") or "").strip()
+        raw_text = data.get("body")
+        if etag and isinstance(raw_text, str) and raw_text:
+            raw = raw_text.encode("utf-8")
+            if len(raw) <= _BLOCK:
+                return etag, raw
+    except Exception:
+        pass
+    return "", b""
+
+
+def _write_api_cache(etag: str, raw: bytes) -> None:
+    if not etag or not raw or len(raw) > _BLOCK:
+        return
+    try:
+        payload = {"url": _LATEST, "etag": etag.strip(), "body": raw.decode("utf-8")}
+        _api_cache_path().write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _is_rate_limited(exc: HTTPError) -> bool:
+    if exc.code == 429:
+        return True
+    if exc.code != 403:
+        return False
+    hdrs = exc.headers
+    if hdrs is not None and str(hdrs.get("X-RateLimit-Remaining", "")).strip() == "0":
+        return True
+    reason = str(getattr(exc, "reason", "") or "").lower()
+    if "rate limit" in reason or "too many" in reason:
+        return True
+    return False
+
+
+def _rate_limit_wait_hint(exc: HTTPError) -> str:
+    hdrs = exc.headers
+    if hdrs is None:
+        return "请稍后再试；"
+    retry_after = str(hdrs.get("Retry-After", "")).strip()
+    if retry_after.isdigit():
+        mins = max(1, (int(retry_after) + 59) // 60)
+        return f"预计约 {mins} 分钟后恢复；"
+    reset = str(hdrs.get("X-RateLimit-Reset", "")).strip()
+    if reset.isdigit():
+        delta = int(reset) - int(time.time())
+        if 0 < delta <= 7200:
+            mins = max(1, (delta + 59) // 60)
+            return f"预计约 {mins} 分钟后自动恢复；"
+    return "请稍后再试；"
+
+
+def _format_http_error(exc: HTTPError, stage: str) -> ValueError:
+    if _is_rate_limited(exc):
+        wait_hint = _rate_limit_wait_hint(exc)
+        return ValueError(
+            f"{stage}时遇到访问限流（HTTP {exc.code}），{wait_hint}"
+            f"原版本仍可正常使用，也可手动下载覆盖 {_MAIN}。"
+        )
+    if exc.code == 403:
+        return ValueError(f"{stage}被服务器拒绝（HTTP 403），原版本仍可使用，请稍后重试或手动覆盖更新。")
+    return ValueError(f"{stage}失败（HTTP {exc.code}），原版本仍可使用，请稍后重试。")
 
 
 class _TransferUnavailable(ValueError):
@@ -148,6 +252,28 @@ def _retry_transfer(operation, stage):
         time.sleep(attempt + 1)
 
 
+def _fetch_api_latest_with_etag() -> bytes | None:
+    """回退访问 GitHub API 时启用 ETag 条件请求（304 不计入 60/h 匿名限额）。"""
+    etag, cached = _read_api_cache()
+    try:
+        resp_cm = _open(_LATEST, extra_headers={"If-None-Match": etag}) if etag else _open(_LATEST)
+        with resp_cm as response:
+            raw = response.read(_BLOCK + 1)
+            headers = getattr(response, "headers", None)
+            new_etag = str(headers.get("ETag") or "").strip() if headers is not None else ""
+            if new_etag and len(raw) <= _BLOCK:
+                _write_api_cache(new_etag, raw)
+            return raw
+    except HTTPError as exc:
+        if exc.code == 304 and cached:
+            exc.close()
+            return cached
+        if exc.code == 404:
+            exc.close()
+            return None
+        raise
+
+
 def check_update() -> Release | None:
     """无更新返回 None；网络故障或新版附件不完整则抛出异常。"""
     def read_metadata(url, stage):
@@ -156,28 +282,41 @@ def check_update() -> Release | None:
                 return response.read(_BLOCK + 1)
         return _retry_transfer(read, stage)
 
+    def read_github_metadata():
+        # 优先走不计入 api.github.com 60/h 限额的官方 Release 清单直链；
+        # 仅在旧版本缺少 latest.json(404) 或直链返回 HTTP 错误时回退到带 ETag 的 API。
+        try:
+            with _open(_LATEST_MANIFEST) as response:
+                return response.read(_BLOCK + 1)
+        except HTTPError as manifest_err:
+            manifest_err.close()
+        return _fetch_api_latest_with_etag()
+
     share = _office_share()
-    mirror = _mirror_base()
+    mirrors = _mirror_bases()
     raw = None
     if share is not None:
         try:
-            with (share / "latest.json").open("rb") as f:
+            with (share / _MANIFEST_NAME).open("rb") as f:
                 raw = f.read(_BLOCK + 1)
         except OSError as exc:
             raise ValueError(f"读不到办公室更新清单，请确认已连办公网络且可访问：{share}") from exc
-    elif mirror:
-        try:
-            raw = read_metadata(mirror + "/latest.json", "获取国内更新信息")
-        except (URLError, _TransferUnavailable) as exc:
-            if isinstance(exc, HTTPError):
-                exc.close()
+    elif mirrors:
+        for base in mirrors:
+            try:
+                raw = read_metadata(f"{base}/{_MANIFEST_NAME}", "获取国内更新信息")
+                break
+            except (HTTPError, URLError, _TransferUnavailable) as exc:
+                if isinstance(exc, HTTPError):
+                    exc.close()
     if raw is None:
         try:
-            raw = read_metadata(_LATEST, "获取 GitHub 版本信息")
+            raw = _retry_transfer(read_github_metadata, "获取 GitHub 版本信息")
         except HTTPError as exc:
-            if exc.code != 404:
-                raise
+            err = _format_http_error(exc, "获取 GitHub 版本信息")
             exc.close()
+            raise err from None
+        if raw is None:
             return None
     if len(raw) > _BLOCK:
         raise ValueError("更新清单过大。")
@@ -222,6 +361,16 @@ def download_update(release: Release, progress: Callable[[int], None]) -> Path:
         with path.open("xb") as output:
             url = release.url
             share = _office_share()
+
+            def reset_output():
+                nonlocal digest, last
+                if output.tell():
+                    output.seek(0)
+                    output.truncate()
+                digest = hashlib.sha256()
+                last = 0
+                progress(0)
+
             def receive():
                 nonlocal digest, last
                 offset = output.tell()
@@ -243,11 +392,7 @@ def download_update(release: Release, progress: Callable[[int], None]) -> Path:
                             raise ValueError("更新服务器返回的续传范围不正确，请重新下载。")
                     elif offset:
                         # CDN 忽略 Range 时返回整个文件，不得拼在旧内容后。
-                        output.seek(0)
-                        output.truncate()
-                        digest = hashlib.sha256()
-                        last = 0
-                        progress(0)
+                        reset_output()
                     while chunk := response.read(_BLOCK):
                         if output.tell() + len(chunk) > release.size:
                             raise ValueError("下载内容超出 GitHub 标记的大小。")
@@ -260,20 +405,30 @@ def download_update(release: Release, progress: Callable[[int], None]) -> Path:
                     if output.tell() < release.size:
                         raise IncompleteRead(b"", release.size - output.tell())
 
-            mirror = _mirror_base()
             if share is not None:
                 _retry_transfer(receive, "从办公室共享文件夹复制更新包")
-            elif mirror:
+            else:
+                rel_suffix = release.url[len(_DOWNLOAD):]
                 # 从已验证的 GitHub URL 提取 tag/name，不接受清单指定的第三方跳转。
-                url = mirror + release.url[len(_DOWNLOAD):]
-                try:
-                    _retry_transfer(receive, "从国内地址下载更新包")
-                except (URLError, _TransferUnavailable) as exc:
-                    if isinstance(exc, HTTPError):
-                        exc.close()
-                    url = release.url
-            if share is None and url == release.url:
-                _retry_transfer(receive, "下载更新包")
+                candidates = [(m + rel_suffix, "从国内地址下载更新包") for m in _mirror_bases()]
+                candidates.append((release.url, "下载更新包"))
+                for idx, (cand_url, stage) in enumerate(candidates):
+                    url = cand_url
+                    try:
+                        _retry_transfer(receive, stage)
+                        break
+                    except (HTTPError, URLError, _TransferUnavailable) as exc:
+                        is_last = idx == len(candidates) - 1
+                        if not is_last:
+                            if isinstance(exc, HTTPError):
+                                exc.close()
+                            reset_output()
+                            continue
+                        if isinstance(exc, HTTPError):
+                            err = _format_http_error(exc, stage)
+                            exc.close()
+                            raise err from None
+                        raise
         if digest.hexdigest() != release.sha256:
             raise ValueError("下载不完整或 SHA-256 不符。")
         progress(100)

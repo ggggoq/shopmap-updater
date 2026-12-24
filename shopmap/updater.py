@@ -117,11 +117,16 @@ def read_taobao_source(xlsx: Path) -> dict:
             link_idx = cols.get("link")
             cat_idx = cols.get("cat")
             pic_idx = cols.get("pic")
-        elif len(header) >= 5:
+        elif not cols and len(header) >= 5:
             tb_idx, link_idx, cat_idx, pic_idx, code_idx = 0, 1, 2, 3, 4
         else:
+            missing = []
+            if "tb" not in cols:
+                missing.append("「商品ID」")
+            if "code" not in cols:
+                missing.append("「商家编码」")
             raise ValueError(
-                f"无法识别淘宝源表表头（需要包含「商品ID」与「商家编码」列）；"
+                f"淘宝源表缺少必需表头{''.join(missing)}列（需同时包含「商品ID」与「商家编码」）；"
                 f"实际表头：{actual_headers}"
             )
 

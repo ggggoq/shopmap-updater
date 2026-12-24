@@ -20,6 +20,7 @@ import traceback
 from datetime import datetime
 from pathlib import Path
 from . import __version__
+from .catalog import DouyinShopAuthError
 from .dws_client import DwsError, DwsNetworkError, safe_error_summary
 from .settings import log_dir
 
@@ -215,6 +216,33 @@ def describe(exc: BaseException) -> str:
             "【原因】操作未在限定时间内完成。\n\n"
             "【你要做什么】如果刚才在写表或发布，请先核对表格或平台上的实际结果。\n\n"
             + _need("报错时间", "刚才点的按钮和这张截图")
+        )
+
+    # ---- 5.5 抖店登录态缺失 / 过期 / 未选店 / 安全验证 ----
+    if isinstance(exc, DouyinShopAuthError):
+        code = getattr(exc, "reason_code", "expired")
+        if code == "captcha":
+            action = (
+                "1) 点左侧「① 确认环境」→ 点「登录抖店（扫码）」；\n"
+                "2) 在弹出的浏览器窗口里手动完成抖店安全验证并进入目标店铺后台；\n"
+                "3) 等系统提示抖店登录态保存成功后，回到第 ② 步重新点「开始更新」。"
+            )
+        elif code == "unselected_shop":
+            action = (
+                "1) 点左侧「① 确认环境」→ 重新点「登录抖店（扫码）」；\n"
+                "2) 扫码后在「请选择店铺」页面点选要同步的目标店铺，进入抖店后台；\n"
+                "3) 等系统自动保存登录态并关闭窗口后，回到第 ② 步重新点「开始更新」。"
+            )
+        else:
+            action = (
+                "1) 点左侧「① 确认环境」→ 点「登录抖店（扫码）」；\n"
+                "2) 扫码登录（多店铺账号请点选目标店铺进入抖店后台）；\n"
+                "3) 等系统提示保存成功后，回到第 ② 步重新点「开始更新」。"
+            )
+        return (
+            f"【原因】{msg}\n\n"
+            f"【你要做什么】{action}\n\n"
+            + _need("① 扫码后是否已成功进入目标店铺后台", "② 重新登录后如仍失败，附上这张截图")
         )
 
     # ---- 6. 授权过期 ----

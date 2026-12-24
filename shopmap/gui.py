@@ -17,6 +17,10 @@ from .settings import DEFAULT_TAOBAO_XLSX, app_dir, log_dir, work_dir
 STATE_FILE = work_dir() / "updater_state.json"
 MAP_TABLE_URL = ("https://alidocs.dingtalk.com/i/nodes/2Amq4vjg89ya0wz4TYp29R5483kdP0wQ"
                  "?iframeQuery=entrance%3Ddata%26sheetId%3DogdbxPX")
+TAOBAO_SOURCE_HINT = (
+    "淘宝源表必含两列表头：「商品ID」「商家编码」（= 货号），按表头名自动识别；"
+    "其余列（链接、类目、主图、标题等）可留空或省略。"
+)
 
 
 def _load_state() -> dict:
@@ -69,8 +73,8 @@ class MapStep:
                               highlightcolor=T.PRIMARY_LINE, insertbackground=T.TEXT)
         self.entry.pack(side="left", fill="x", expand=True, ipady=4)
         T.Btn(path, "选择文件…", self._pick_xlsx).pack(side="left", padx=(8, 0))
-        tk.Label(sec, text="淘宝源表要含「商家编码」列（= 货号）。程序用它和抖店目录对号入座。",
-                 bg=T.CARD, fg=T.T4, font=T.f(11.5), anchor="w").pack(fill="x", pady=(7, 0))
+        tk.Label(sec, text=TAOBAO_SOURCE_HINT,
+                 bg=T.CARD, fg=T.T4, font=T.f(11.5), anchor="w", justify="left").pack(fill="x", pady=(7, 0))
 
         # 2) 操作行
         sec2 = tk.Frame(body, bg=T.CARD)
