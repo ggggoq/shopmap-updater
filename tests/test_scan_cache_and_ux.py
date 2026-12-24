@@ -470,9 +470,12 @@ class ScanUxAndRunlogTests(unittest.TestCase):
         self.assertIn("缺款号（1 个视频）：无款号.mp4", logs)
         self.assertIn("缺光合ID（1 个款号 / 1 个视频）：KF100003", logs)
 
-        # 测试扫描失败分支写入 ERROR 日志
+        # 测试扫描失败分支写入 ERROR 日志（隔离 diag 桌面/日志目录，绝不污染真实 Desktop）
         runlog.reset_for_tests()
-        with patch.object(ig.ui, "error") as err_box:
+        with patch.object(ig.diag, "_desktop_folder", return_value=self.tmp), \
+             patch.object(ig.diag, "log_dir", return_value=self.tmp), \
+             patch.object(ig.diag, "_last_report_folder", None), \
+             patch.object(ig.ui, "error") as err_box:
             step._apply_scan((None, RuntimeError("钉钉连接超时")))
         err_box.assert_called_once()
         err_logs = "\n".join(runlog.current_batch_lines())

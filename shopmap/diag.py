@@ -114,6 +114,8 @@ def report_hint(title, exc) -> str:
                 lines.append(current.batch_diagnostic)
             if getattr(current, "request_diagnostic", None):
                 lines.append(current.request_diagnostic)
+            if getattr(current, "auth_diagnostic", None):
+                lines.append(str(current.auth_diagnostic))
             if current.__traceback__:
                 lines.append("代码位置（调用顺序）：")
                 for frame, lineno in traceback.walk_tb(current.__traceback__):

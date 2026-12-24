@@ -2,23 +2,28 @@
 
 - 只做 goto，不点任何按钮、不提交任何表单
 - 强制 --no-proxy-server，避免代理把国内站点劫持掉
-- 检测到登录成功后自动把 storage_state 存盘，后续抓取/自动化直接复用
+- 检测到登录成功后自动把 storage_state 原子存盘，后续抓取/自动化直接复用
 
 登录态判据（实测踩过的坑）：
   1. 不能只看 URL —— 未登录时 fxg 首页也停在 fxg.jinritemai.com/；
-  2. 不能用 passport_csrf_token / msToken / SLARDARecom_login —— 未登录时也会下发；
+  2. 不能用 PHPSESSID / PHPSESSID_SS / csrf_session_id —— 实测全新未登录访问
+     /ffa/g/list 跳 /login/common 时服务端就已全部下发，且删除它们仍可正常抓商品；
   3. 账号级认证 cookie（sessionid / sessionid_ss / sid_guard / passport_auth_status）
-     对多店铺子账号来说在扫码后、「请选择店铺」之前就已下发；如果此时保存并关窗，
-     得到的只是未选店半成品，抓取 /ffa/g/list 会被跳回选店页。
-  4. 因此 douyin_shop 必须同时满足：
+     对多店铺子账号来说在扫码后、「请选择店铺」之前就已下发，且 /ffa/g/list 是纯前端 SPA，
+     刚跳转时 domcontentloaded 阶段 innerText 为空（"\\n"），若只靠文案判别会提前误保存半成品；
+  4. 因此 douyin_shop 必须同时满足四重条件：
      - 进入 /ffa/ 商家工作台路由（且非 login/passport/signin/选店路由）；
-     - 同时具备账号级认证 cookie 与店铺级会话 cookie（PHPSESSID / PHPSESSID_SS / csrf_session_id）；
-     - 页面可见文本不含「请选择店铺」等选店提示（读取异常时保守继续等待）。
+     - 具备账号级认证 cookie（AUTH_COOKIE_RE）；
+     - 页面已渲染非空可见文本且不含「请选择店铺」等选店提示；
+     - 页内只读业务探针 fetch('/product/tproduct/list?page=0&pageSize=1') 返回
+       HTTP 200、code == 0 且 data/list 为列表（服务端确认已绑定具体店铺）。
 """
 from __future__ import annotations
 
 import asyncio
+import os
 import re
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from .settings import chromium_path, work_dir
@@ -33,11 +38,11 @@ TABS = [
      {"buyin.jinritemai.com", "buyin.jinritemai.com.cn"}),
 ]
 AUTH_COOKIE_RE = re.compile(r"^(sessionid|sessionid_ss|sid_guard|passport_auth_status)$", re.I)
-# 经对比选店前样本与两份选店后真实成功样本的稳定新增差集确定：
-# PHPSESSID / PHPSESSID_SS（.jinritemai.com）与 csrf_session_id（fxg.jinritemai.com）
-# 在选店前均不存在，选定目标店铺进入商家后台后稳定下发。
+# [已废弃] 2026-12-24 真机实验证实：PHPSESSID/PHPSESSID_SS/csrf_session_id 在未登录时即已下发，
+# 且缺失时仍可正常抓商品列表，不再用于任何选店/登录判据（仅保留常量名防止外部导入报错）。
 SHOP_COOKIE_RE = re.compile(r"^(PHPSESSID|PHPSESSID_SS|csrf_session_id)$", re.I)
 
+POLL_INTERVAL_SEC = 2
 _DOUYIN_SHOP_HOST = "fxg.jinritemai.com"
 _LOGIN_ROUTE_MARKERS = ("login", "passport", "signin")
 _SHOP_SELECT_ROUTE_MARKERS = (
@@ -51,6 +56,31 @@ SHOP_SELECT_TEXTS = (
     "选择要进入的店铺",
     "选择您要登录的店铺",
 )
+_PROBE_LIST_JS = """async (timeoutMs) => {
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+    try {
+        const resp = await fetch('/product/tproduct/list?page=0&pageSize=1', {
+            credentials: 'include',
+            signal: ctrl ? ctrl.signal : undefined,
+        });
+        let data = null;
+        try {
+            data = await resp.json();
+        } catch (_) {
+            data = null;
+        }
+        const hasList = !!(data && (Array.isArray(data.data) || Array.isArray(data.list)));
+        const code = data && data.code !== undefined ? data.code : null;
+        const st = data && data.st !== undefined ? data.st : null;
+        const ok = resp.status === 200 && (code === 0 || code === '0') && hasList;
+        return {ok, status: resp.status, code, st, has_list: hasList, error: ''};
+    } catch (e) {
+        return {ok: false, status: null, code: null, st: null, has_list: false, error: String(e && e.name || 'fetch_error')};
+    } finally {
+        if (timer !== null) clearTimeout(timer);
+    }
+}"""
 
 
 def _has_cookie(cookies: list, host: str, pattern: re.Pattern[str]) -> bool:
@@ -87,10 +117,10 @@ def is_logged_in(url: str, hosts: set[str], cookies: list,
             return False
         if not (parts.path or "").lower().startswith("/ffa/"):
             return False
-        if not _has_cookie(cookies, host, SHOP_COOKIE_RE):
-            return False
-        if page_text is not None and is_shop_select_page(page_text):
-            return False
+        if page_text is not None:
+            # SPA 刚跳转白屏返回 "\n" 时绝不能判定就绪
+            if not page_text.strip() or is_shop_select_page(page_text):
+                return False
     return True
 
 
@@ -121,6 +151,53 @@ async def _read_page_text(page) -> str | None:
         return None
 
 
+async def _probe_douyin_shop_ready(page, timeout_ms: int = 6000) -> dict:
+    """在当前抖店页执行只读业务探针，由服务端权威确认已登录且已绑定具体店铺。
+
+    仅返回脱敏结构（status/code/st/has_list/ok/error），绝不返回商品或凭据内容。
+    """
+    default = {"ok": False, "status": None, "code": None, "st": None, "has_list": False, "error": "unavailable"}
+    try:
+        if page.is_closed():
+            return {**default, "error": "page_closed"}
+        res = await page.evaluate(_PROBE_LIST_JS, int(timeout_ms))
+        if not isinstance(res, dict):
+            return {**default, "error": "bad_probe_result"}
+        status = res.get("status")
+        code = res.get("code")
+        st = res.get("st")
+        has_list = bool(res.get("has_list"))
+        ok = bool(status == 200 and code in (0, "0") and has_list)
+        return {
+            "ok": ok,
+            "status": status,
+            "code": code,
+            "st": st,
+            "has_list": has_list,
+            "error": str(res.get("error") or "")[:48],
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {**default, "error": type(exc).__name__}
+
+
+probe_douyin_shop_ready = _probe_douyin_shop_ready
+
+
+async def _save_storage_state_atomic(ctx, target_path: Path) -> None:
+    """先写同目录临时文件再 os.replace 原子替换，避免中断留下半截 JSON。"""
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target_path.parent / f".{target_path.stem}.{os.getpid()}.tmp"
+    try:
+        await ctx.storage_state(path=str(tmp_path))
+        os.replace(str(tmp_path), str(target_path))
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 async def _check_page_state(name: str, pg, hosts: set[str],
                             cookies: list) -> tuple[bool, bool]:
     """返回 (是否已完全登录就绪, 是否已扫码登录但正在等待选店)。"""
@@ -138,12 +215,16 @@ async def _check_page_state(name: str, pg, hosts: set[str],
         return False, _is_waiting_shop_select(url, hosts, cookies)
 
     text = await _read_page_text(pg)
-    if text is None:
-        # 页面可能处于跳转过渡态，保守等待下一轮而非提前保存关窗
+    if text is None or not text.strip():
+        # SPA 刚跳转白屏或过渡态，保守等待下一轮而非提前保存关窗
         return False, False
     if is_shop_select_page(text):
         return False, True
-    return True, False
+
+    probe = await _probe_douyin_shop_ready(pg)
+    if probe.get("ok") is True:
+        return True, False
+    return False, True
 
 
 async def login(keep_minutes: int = 30, log=print, *, shop_only: bool = False) -> dict:
@@ -174,7 +255,7 @@ async def login(keep_minutes: int = 30, log=print, *, shop_only: bool = False) -
                     await page.goto(url, wait_until="domcontentloaded", timeout=90000)
                     if name == "douyin_shop":
                         log(f"{name}: 已打开登录窗口（如账号下有多个店铺，扫码后请点选目标店铺进入后台，"
-                            f"系统确认进入店铺后会自动保存并关闭）")
+                            f"系统确认绑定店铺后会自动保存并关闭）")
                     else:
                         log(f"{name}: 已打开登录窗口")
                 except Exception as exc:  # noqa: BLE001
@@ -209,16 +290,20 @@ async def login(keep_minutes: int = 30, log=print, *, shop_only: bool = False) -
                         if pg_waiting:
                             waiting_select = True
                     if ready:
-                        await ctx.storage_state(path=str(save_dir / f"{name}.json"))
+                        target_path = save_dir / f"{name}.json"
+                        await _save_storage_state_atomic(ctx, target_path)
                         saved.add(name)
-                        log(f"{name}: 已登录，登录态已保存 -> {save_dir / (name + '.json')}")
+                        if name == "douyin_shop":
+                            log(f"{name}: 已确认绑定具体店铺，登录态已保存 -> {target_path}")
+                        else:
+                            log(f"{name}: 已登录，登录态已保存 -> {target_path}")
                     elif waiting_select and name not in hinted_select:
                         hinted_select.add(name)
                         log(f"{name}: 已检测到扫码登录，正在等待你点选目标店铺进入后台…")
                 if len(saved) == len(tabs):
                     break
-                await asyncio.sleep(5)
-                waited += 5
+                await asyncio.sleep(POLL_INTERVAL_SEC)
+                waited += POLL_INTERVAL_SEC
             else:
                 timeout = True
         finally:

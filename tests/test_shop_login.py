@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
-"""聚焦测试：抖店多店铺选店完成判据、buyin 兼容性与 login() 异步轮询状态机。"""
+"""聚焦测试：抖店登录与选店完成四重判据（含 SPA 白屏防护、服务端只读探针与原子存盘）及 buyin 兼容。"""
 from __future__ import annotations
 
 import asyncio
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -12,57 +13,17 @@ from unittest.mock import AsyncMock, patch
 from shopmap import shop_login
 
 
-# 从真实选店前样本提取的纯 (name, domain) 列表（仅使用假值，绝不含任何真实凭据）
+# 纯 (name, domain) 假值列表，绝不含任何真实凭据
 _PRE_SELECT_COOKIE_SPECS = [
-    ("HMACCOUNT", ".fxg.jinritemai.com"),
-    ("HMACCOUNT_BFESS", ".hm.baidu.com"),
-    ("Hm_lpvt_b6520b076191ab4b36812da4c90f7a5e", ".fxg.jinritemai.com"),
-    ("Hm_lvt_b6520b076191ab4b36812da4c90f7a5e", ".fxg.jinritemai.com"),
-    ("bd_sso_hi3jfd", ".bytednsdoc.com"),
-    ("d_ticket_doudian", ".doudian-sso.jinritemai.com"),
-    ("fg_uid", "api.feelgood.cn"),
-    ("gfkadpd", "fxg.jinritemai.com"),
-    ("has_biz_token", ".jinritemai.com"),
-    ("is_staff_user", ".jinritemai.com"),
-    ("n_mh_doudian", ".doudian-sso.jinritemai.com"),
-    ("odin_tt", ".jinritemai.com"),
-    ("passport_auth_status", ".jinritemai.com"),
-    ("passport_auth_status_doudian", ".doudian-sso.jinritemai.com"),
-    ("passport_auth_status_ss", ".jinritemai.com"),
-    ("passport_auth_status_ss_doudian", ".doudian-sso.jinritemai.com"),
-    ("passport_csrf_token", ".jinritemai.com"),
-    ("passport_csrf_token_default", ".jinritemai.com"),
-    ("passport_mfa_token", ".jinritemai.com"),
-    ("s_v_web_id", "fxg.jinritemai.com"),
-    ("session_tlb_tag", ".jinritemai.com"),
     ("sessionid", ".jinritemai.com"),
     ("sessionid_ss", ".jinritemai.com"),
     ("sid_guard", ".jinritemai.com"),
-    ("sid_tt", ".jinritemai.com"),
-    ("sid_ucp_sso_v1_doudian", ".doudian-sso.jinritemai.com"),
-    ("sid_ucp_v1", ".jinritemai.com"),
-    ("source", "fxg.jinritemai.com"),
-    ("ssid_ucp_sso_v1_doudian", ".doudian-sso.jinritemai.com"),
-    ("ssid_ucp_v1", ".jinritemai.com"),
-    ("sso_auth_status_doudian", ".doudian-sso.jinritemai.com"),
-    ("sso_auth_status_ss_doudian", ".doudian-sso.jinritemai.com"),
-    ("sso_uid_tt_doudian", ".doudian-sso.jinritemai.com"),
-    ("sso_uid_tt_ss_doudian", ".doudian-sso.jinritemai.com"),
-    ("toutiao_sso_user_doudian", ".doudian-sso.jinritemai.com"),
-    ("toutiao_sso_user_ss_doudian", ".doudian-sso.jinritemai.com"),
-    ("tt_scid", "fxg.jinritemai.com"),
-    ("tt_scid", "mssdk.bytedance.com"),
-    ("ttcid", "fxg.jinritemai.com"),
-    ("ttcid", "mssdk.bytedance.com"),
-    ("ttwid", ".bytedance.com"),
+    ("passport_auth_status", ".jinritemai.com"),
     ("ttwid", ".jinritemai.com"),
-    ("uid_tt", ".jinritemai.com"),
-    ("uid_tt_ss", ".jinritemai.com"),
-    ("x-web-secsdk-uid", "fxg.jinritemai.com"),
-    ("zsgw_business_data", "fxg.jinritemai.com"),
 ]
 
-_SHOP_COOKIE_SPECS = [
+# 2026-12-24 真机实验证实：未登录访问 /ffa/g/list 跳 /login/common 时服务端就已下发以下 3 个 cookie
+_UNAUTH_SHOP_COOKIE_SPECS = [
     ("PHPSESSID", ".jinritemai.com"),
     ("PHPSESSID_SS", ".jinritemai.com"),
     ("csrf_session_id", "fxg.jinritemai.com"),
@@ -77,85 +38,71 @@ class ShopLoginPredicateTests(unittest.TestCase):
     def setUp(self):
         self.fxg_hosts = {"fxg.jinritemai.com"}
         self.buyin_hosts = {"buyin.jinritemai.com", "buyin.jinritemai.com.cn"}
-        self.pre_select_cookies = _fake_cookies(_PRE_SELECT_COOKIE_SPECS)
-        self.full_shop_cookies = self.pre_select_cookies + _fake_cookies(_SHOP_COOKIE_SPECS)
+        self.auth_only_cookies = _fake_cookies(_PRE_SELECT_COOKIE_SPECS)
+        self.auth_plus_unauth_php = self.auth_only_cookies + _fake_cookies(_UNAUTH_SHOP_COOKIE_SPECS)
 
-    def test_pre_select_account_cookies_only_must_be_false(self):
-        # 43 个选店前账号级 cookie（不含店铺级会话 cookie）无论停在 / 还是 /ffa/g/list 都必须判 False
-        self.assertEqual(len({c["name"] for c in self.pre_select_cookies}), 43)
-        for url in (
-            "https://fxg.jinritemai.com/",
-            "https://fxg.jinritemai.com/ffa/g/list",
-            "https://fxg.jinritemai.com/ffa/mshop/homepage/index",
-        ):
-            self.assertFalse(shop_login.is_logged_in(url, self.fxg_hosts, self.pre_select_cookies), url)
-            self.assertTrue(shop_login._is_waiting_shop_select(url, self.fxg_hosts, self.pre_select_cookies), url)
+    def test_spa_blank_screen_and_shop_select_text_always_rejected(self):
+        # 哪怕已带 PHPSESSID/csrf_session_id，SPA 白屏 "\n" 或 "   " 都必须判 False
+        for blank in ("", "\n", "   \n  "):
+            self.assertFalse(
+                shop_login.is_logged_in(
+                    "https://fxg.jinritemai.com/ffa/g/list",
+                    self.fxg_hosts,
+                    self.auth_plus_unauth_php,
+                    page_text=blank,
+                ),
+                repr(blank),
+            )
+        for text in ("抖店\n请选择店铺\n门店A\n门店B", "选择登录店铺"):
+            self.assertFalse(
+                shop_login.is_logged_in(
+                    "https://fxg.jinritemai.com/ffa/g/list",
+                    self.fxg_hosts,
+                    self.auth_plus_unauth_php,
+                    page_text=text,
+                )
+            )
 
-    def test_shop_cookies_on_login_root_or_shop_select_page_must_be_false(self):
+    def test_login_root_and_shop_select_routes_rejected(self):
         for url in (
             "https://fxg.jinritemai.com/login/common",
             "https://fxg.jinritemai.com/",
             "https://fxg.jinritemai.com/ffa/mshop/choose",
             "https://fxg.jinritemai.com/ffa/select-shop",
         ):
-            self.assertFalse(shop_login.is_logged_in(url, self.fxg_hosts, self.full_shop_cookies), url)
-
-        for text in ("抖店\n请选择店铺\n门店A\n门店B", "选择登录店铺"):
             self.assertFalse(
-                shop_login.is_logged_in(
-                    "https://fxg.jinritemai.com/ffa/g/list",
-                    self.fxg_hosts,
-                    self.full_shop_cookies,
-                    page_text=text,
-                )
+                shop_login.is_logged_in(url, self.fxg_hosts, self.auth_plus_unauth_php, page_text="商品管理"),
+                url,
             )
 
-    def test_shop_cookies_on_ffa_backend_returns_true_and_keeps_3arg_compat(self):
-        # 3 参数向下兼容调用
+    def test_auth_cookies_without_phpsessid_allowed_for_url_stage_and_3arg_compat(self):
+        # 缺失 PHPSESSID/csrf_session_id 不再在 URL/cookie 层被误杀（最终由服务端只读探针权威裁决）
         self.assertTrue(
             shop_login.is_logged_in(
                 "https://fxg.jinritemai.com/ffa/g/list",
                 self.fxg_hosts,
-                self.full_shop_cookies,
+                self.auth_only_cookies,
             )
         )
-        # 显式传入正常后台文本
         self.assertTrue(
             shop_login.is_logged_in(
                 "https://fxg.jinritemai.com/ffa/mshop/homepage/index",
                 self.fxg_hosts,
-                self.full_shop_cookies,
-                page_text="抖店商家后台\n商品管理 订单管理",
+                self.auth_only_cookies,
+                page_text="首页\n商品管理",
             )
         )
-        # 任一店铺级会话 cookie 存在且具备账号级 cookie 即可通过
-        for spec in _SHOP_COOKIE_SPECS:
-            cookies = self.pre_select_cookies + _fake_cookies([spec])
-            self.assertTrue(
-                shop_login.is_logged_in(
-                    "https://fxg.jinritemai.com/ffa/g/list",
-                    self.fxg_hosts,
-                    cookies,
-                ),
-                spec,
-            )
 
     def test_buyin_login_predicate_unchanged(self):
         buyin_cookies = [{"name": "sessionid", "domain": ".jinritemai.com", "value": "dummy_buyin"}]
         self.assertFalse(
-            shop_login.is_logged_in(
-                "https://buyin.jinritemai.com/index/login", self.buyin_hosts, buyin_cookies
-            )
+            shop_login.is_logged_in("https://buyin.jinritemai.com/index/login", self.buyin_hosts, buyin_cookies)
         )
         self.assertFalse(
-            shop_login.is_logged_in(
-                "https://buyin.jinritemai.com/dashboard/live/list", self.buyin_hosts, []
-            )
+            shop_login.is_logged_in("https://buyin.jinritemai.com/dashboard/live/list", self.buyin_hosts, [])
         )
         self.assertTrue(
-            shop_login.is_logged_in(
-                "https://buyin.jinritemai.com/dashboard/live/list", self.buyin_hosts, buyin_cookies
-            )
+            shop_login.is_logged_in("https://buyin.jinritemai.com/dashboard/live/list", self.buyin_hosts, buyin_cookies)
         )
 
 
@@ -192,7 +139,14 @@ class _FakePage:
             raise RuntimeError("Execution context was destroyed, most likely because of a navigation")
         return self._cur.get("title", "")
 
-    async def evaluate(self, _expr: str) -> str:
+    async def evaluate(self, expr: str, *args):
+        if "/product/tproduct/list" in expr:
+            if self._cur.get("raise_probe"):
+                raise RuntimeError("navigation during probe")
+            return self._cur.get(
+                "probe",
+                {"ok": False, "status": 200, "code": "10008", "st": 10000, "has_list": False, "error": ""},
+            )
         if self._cur.get("raise_text"):
             raise RuntimeError("Execution context was destroyed, most likely because of a navigation")
         return self._cur.get("body", "")
@@ -201,20 +155,20 @@ class _FakePage:
 class ShopLoginAsyncFlowTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory(dir="E:/Temp/opencode")))
-        self.pre_cookies = _fake_cookies(_PRE_SELECT_COOKIE_SPECS)
-        self.full_cookies = self.pre_cookies + _fake_cookies(_SHOP_COOKIE_SPECS)
+        self.auth_only = _fake_cookies(_PRE_SELECT_COOKIE_SPECS)
+        self.auth_with_unauth_php = self.auth_only + _fake_cookies(_UNAUTH_SHOP_COOKIE_SPECS)
 
     def _run_login_with_states(self, states: list[dict]) -> tuple[dict, list[str], list[str], _FakePage]:
         page = _FakePage(states)
-        saved_paths: list[str] = []
+        written_paths: list[str] = []
         logs: list[str] = []
 
         async def fake_cookies():
             return page._cur["cookies"]
 
         async def fake_storage_state(path: str):
-            saved_paths.append(path)
-            Path(path).write_text("{}", encoding="utf-8")
+            written_paths.append(path)
+            Path(path).write_text(json.dumps({"cookies": page._cur["cookies"]}), encoding="utf-8")
 
         ctx = SimpleNamespace(
             pages=[page],
@@ -244,48 +198,80 @@ class ShopLoginAsyncFlowTests(unittest.TestCase):
 
         ctx.close.assert_awaited_once()
         browser.close.assert_awaited_once()
-        return result, saved_paths, logs, page
+        return result, written_paths, logs, page
 
-    def test_multi_shop_waits_through_shop_select_and_navigation_then_saves_once(self):
+    def test_unauth_phpsessid_spa_blank_shop_select_and_probe_10008_all_wait_then_atomic_save(self):
         states = [
-            # 0) 扫码前登录页
-            {"url": "https://fxg.jinritemai.com/login/common", "cookies": [], "title": "抖店登录", "body": "扫码登录"},
-            # 1) 扫码刚完成：仅账号级 cookie，停在根路径选店页
-            {"url": "https://fxg.jinritemai.com/", "cookies": self.pre_cookies, "title": "请选择店铺", "body": "请选择店铺 店铺A 店铺B"},
-            # 2) 仍在选店页（第二轮等待：不应重复刷屏日志）
-            {"url": "https://fxg.jinritemai.com/ffa/g/list", "cookies": self.pre_cookies, "title": "请选择店铺", "body": "请选择店铺"},
-            # 3) 刚点选店铺，页面跳转过渡态 evaluate 抛错（必须保守继续等，不能提前保存）
-            {"url": "https://fxg.jinritemai.com/ffa/g/list", "cookies": self.full_cookies, "raise_text": True},
-            # 4) 即使带店铺级 cookie，若文案仍是「请选择店铺」也绝不提前保存
-            {"url": "https://fxg.jinritemai.com/ffa/g/list", "cookies": self.full_cookies, "title": "抖店", "body": "请选择店铺"},
-            # 5) 真正进入目标店铺商品页
-            {"url": "https://fxg.jinritemai.com/ffa/g/list", "cookies": self.full_cookies, "title": "商品管理", "body": "出售中 已下架"},
+            # 0) 未登录页（此时服务端已提前下发 PHPSESSID/csrf_session_id）
+            {
+                "url": "https://fxg.jinritemai.com/login/common",
+                "cookies": _fake_cookies(_UNAUTH_SHOP_COOKIE_SPECS),
+                "title": "抖店登录",
+                "body": "扫码登录",
+            },
+            # 1) 刚扫码跳回 /ffa/g/list 的 SPA 白屏（title="" & body="" -> "\n"）：绝不能提前保存！
+            {
+                "url": "https://fxg.jinritemai.com/ffa/g/list",
+                "cookies": self.auth_with_unauth_php,
+                "title": "",
+                "body": "",
+                "probe": {"ok": False, "status": 200, "code": "10008", "st": 10000, "has_list": False, "error": ""},
+            },
+            # 2) SPA 渲染出「请选择店铺」
+            {
+                "url": "https://fxg.jinritemai.com/ffa/g/list",
+                "cookies": self.auth_with_unauth_php,
+                "title": "抖店",
+                "body": "请选择店铺 店铺A 店铺B",
+                "probe": {"ok": False, "status": 200, "code": "10008", "st": 10000, "has_list": False, "error": ""},
+            },
+            # 3) 页面文本未含「请选择店铺」但服务端只读探针仍返回 code=10008（尚未绑店）：继续等！
+            {
+                "url": "https://fxg.jinritemai.com/ffa/g/list",
+                "cookies": self.auth_with_unauth_php,
+                "title": "抖店商家后台",
+                "body": "正在切换店铺…",
+                "probe": {"ok": False, "status": 200, "code": "10008", "st": 10000, "has_list": False, "error": ""},
+            },
+            # 4) 真正选店进入后台（即使没有 PHPSESSID/csrf_session_id 且店铺 0 商品 data=[]）：探针 code=0 放行并原子保存！
+            {
+                "url": "https://fxg.jinritemai.com/ffa/mshop/homepage/index",
+                "cookies": self.auth_only,
+                "title": "首页",
+                "body": "商品管理 订单管理",
+                "probe": {"ok": True, "status": 200, "code": 0, "st": 0, "has_list": True, "error": ""},
+            },
         ]
 
-        res, saved_paths, logs, page = self._run_login_with_states(states)
+        res, written_paths, logs, page = self._run_login_with_states(states)
         self.assertEqual(page.goto_urls, ["https://fxg.jinritemai.com/ffa/g/list"])
         self.assertEqual(res["saved"], ["douyin_shop"])
         self.assertFalse(res["timeout"])
-        self.assertEqual(res["waited_sec"], 25)  # 经过 5 次 sleep，在第 6 态（idx=5）才保存
-        self.assertEqual(len(saved_paths), 1)
-        self.assertTrue(Path(saved_paths[0]).is_file())
-
-        # 打开窗口时有清晰的多店铺引导，等待选店提示仅打印 1 次不刷屏
-        self.assertTrue(any("多个店铺" in m and "点选目标店铺" in m for m in logs))
+        self.assertEqual(res["waited_sec"], 4 * shop_login.POLL_INTERVAL_SEC)
+        # 验证原子写：storage_state 先写 .tmp，最终落盘目标文件存在且无残留 .tmp
+        self.assertEqual(len(written_paths), 1)
+        self.assertTrue(written_paths[0].endswith(".tmp"))
+        final_file = self.tmp / "shop_cookies" / "douyin_shop.json"
+        self.assertTrue(final_file.is_file())
+        self.assertEqual(list((self.tmp / "shop_cookies").glob("*.tmp")), [])
+        self.assertTrue(any("已确认绑定具体店铺" in m for m in logs))
         wait_hints = [m for m in logs if "正在等待你点选目标店铺" in m]
         self.assertEqual(len(wait_hints), 1)
 
-    def test_single_shop_account_saves_immediately_once_in_backend(self):
-        states = [
-            {"url": "https://fxg.jinritemai.com/login/common", "cookies": [], "title": "抖店登录", "body": "扫码登录"},
-            {"url": "https://fxg.jinritemai.com/ffa/g/list", "cookies": self.full_cookies, "title": "商品管理", "body": "全部商品"},
-        ]
-        res, saved_paths, logs, _page = self._run_login_with_states(states)
-        self.assertEqual(res["saved"], ["douyin_shop"])
-        self.assertFalse(res["timeout"])
-        self.assertEqual(res["waited_sec"], 5)
-        self.assertEqual(len(saved_paths), 1)
-        self.assertEqual([m for m in logs if "正在等待你点选目标店铺" in m], [])
+    def test_atomic_save_cleans_tmp_on_error_and_preserves_existing_file(self):
+        target = self.tmp / "shop_cookies" / "douyin_shop.json"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text('{"old": true}', encoding="utf-8")
+
+        async def broken_save(path: str):
+            Path(path).write_text("{broken", encoding="utf-8")
+            raise RuntimeError("disk interrupted")
+
+        ctx = SimpleNamespace(storage_state=AsyncMock(side_effect=broken_save))
+        with self.assertRaises(RuntimeError):
+            asyncio.run(shop_login._save_storage_state_atomic(ctx, target))
+        self.assertEqual(target.read_text(encoding="utf-8"), '{"old": true}')
+        self.assertEqual(list(target.parent.glob("*.tmp")), [])
 
 
 if __name__ == "__main__":

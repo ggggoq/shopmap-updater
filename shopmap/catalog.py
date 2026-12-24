@@ -15,13 +15,15 @@ import asyncio
 import json
 import re
 import re as _re
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import shop_login
-from .settings import chromium_path, work_dir
+from .settings import chromium_path, douyin_shop_cookie, work_dir
 
-SHOP_STATE = work_dir() / "shop_cookies" / "douyin_shop.json"
+_DEFAULT_SHOP_STATE = douyin_shop_cookie()
+SHOP_STATE = _DEFAULT_SHOP_STATE
 LIST_URL = "https://fxg.jinritemai.com/ffa/g/list"
 CATALOG_JSONL = work_dir() / "shop_catalog_api.jsonl"
 CATALOG_CSV = work_dir() / "shop_catalog_api.csv"
@@ -53,12 +55,55 @@ _FIELDS = {
 }
 
 
+def _safe_token(val: object, limit: int = 64) -> str:
+    s = re.sub(r"[^A-Za-z0-9_.:/+ -]", "", str(val or "")).strip()
+    return s[:limit]
+
+
+def _format_auth_diagnostic(info: dict | None) -> str:
+    """将脱敏诊断元数据格式化为单行文本（严格零 cookie 值、零商品/业务内容）。"""
+    if not isinstance(info, dict) or not info:
+        return ""
+    fields = (
+        ("stage", "阶段"),
+        ("cookie_mtime", "登录文件时间"),
+        ("cookie_count", "cookie数"),
+        ("has_auth_cookie", "含账号cookie"),
+        ("final_host", "落点主机"),
+        ("final_path", "落点路径"),
+        ("probe_status", "探针HTTP"),
+        ("probe_code", "探针code"),
+        ("probe_st", "探针st"),
+        ("matched_rule", "归因规则"),
+    )
+    parts: list[str] = []
+    for key, label in fields:
+        if key not in info or info[key] in (None, ""):
+            continue
+        val = info[key]
+        if isinstance(val, bool):
+            txt = "true" if val else "false"
+        else:
+            txt = _safe_token(val, limit=80)
+        if txt:
+            parts.append(f"{label}={txt}")
+    return ("抖店诊断：" + "；".join(parts)) if parts else ""
+
+
 class DouyinShopAuthError(RuntimeError):
     """抖店登录态缺失、过期、未选店或触发安全验证（需回到第 ① 步重新登录）。"""
 
-    def __init__(self, message: str, *, reason_code: str = "expired") -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason_code: str = "expired",
+        diagnostic: dict | None = None,
+    ) -> None:
         super().__init__(message)
         self.reason_code = reason_code
+        self.diagnostic_info = dict(diagnostic) if isinstance(diagnostic, dict) else {}
+        self.auth_diagnostic = _format_auth_diagnostic(self.diagnostic_info)
 
 
 def _pick(item: dict, keys) -> str:
@@ -69,35 +114,101 @@ def _pick(item: dict, keys) -> str:
     return ""
 
 
-def _validate_storage_cookies(storage: object) -> None:
-    """在启动浏览器前快速校验 douyin_shop.json 是否具备账号级 + 店铺级会话 cookie。"""
+def _resolve_shop_state_path() -> Path:
+    """保持与 settings.douyin_shop_cookie() 同步，同时兼容测试 monkeypatch catalog.SHOP_STATE。"""
+    if SHOP_STATE != _DEFAULT_SHOP_STATE:
+        return Path(SHOP_STATE)
+    return douyin_shop_cookie()
+
+
+def _cookie_file_meta(path: Path, cookies: list | None = None) -> dict:
+    mtime = ""
+    try:
+        if path.is_file():
+            mtime = datetime.fromtimestamp(path.stat().st_mtime).astimezone().isoformat(timespec="seconds")
+    except OSError:
+        mtime = ""
+    meta: dict[str, object] = {"cookie_mtime": mtime}
+    if isinstance(cookies, list):
+        meta["cookie_count"] = len(cookies)
+        meta["has_auth_cookie"] = shop_login._has_cookie(cookies, _FXG_HOST, shop_login.AUTH_COOKIE_RE)
+    return meta
+
+
+def _is_valid_list_payload(data: object) -> bool:
+    """判断 /product/tproduct/list? 响应是否为有效已登录业务列表（空列表 [] 也合法）。"""
+    if not isinstance(data, dict):
+        return False
+    code = data.get("code")
+    if code not in (0, "0"):
+        return False
+    return isinstance(data.get("data"), list) or isinstance(data.get("list"), list)
+
+
+def _probe_from_response(status: int | None, data: object) -> dict:
+    if isinstance(data, dict):
+        code = data.get("code")
+        st = data.get("st")
+        has_list = isinstance(data.get("data"), list) or isinstance(data.get("list"), list)
+        ok = bool(status == 200 and code in (0, "0") and has_list)
+        return {"ok": ok, "status": status, "code": code, "st": st, "has_list": has_list}
+    return {"ok": False, "status": status, "code": None, "st": None, "has_list": False}
+
+
+def _validate_storage_cookies(storage: object, *, cookie_meta: dict | None = None) -> None:
+    """开浏览器前仅检查 storage_state 结构非空，不再按 cookie 名称预先判死刑（避免误杀合法登录态）。"""
     cookies = storage.get("cookies") if isinstance(storage, dict) else None
     if not isinstance(cookies, list) or not cookies:
+        diag_info = {
+            "stage": "storage_empty",
+            **(cookie_meta or {}),
+            "cookie_count": 0,
+            "has_auth_cookie": False,
+            "matched_rule": "empty_cookies",
+        }
         raise DouyinShopAuthError(
             "抖店登录态已失效或内容为空，请先去第 ① 步重新点『登录抖店（扫码）』登录并进入店铺后台",
             reason_code="expired",
-        )
-    has_auth = shop_login._has_cookie(cookies, _FXG_HOST, shop_login.AUTH_COOKIE_RE)
-    if not has_auth:
-        raise DouyinShopAuthError(
-            "抖店登录态已过期，请先去第 ① 步重新点『登录抖店（扫码）』登录并进入店铺后台",
-            reason_code="expired",
-        )
-    has_shop = shop_login._has_cookie(cookies, _FXG_HOST, shop_login.SHOP_COOKIE_RE)
-    if not has_shop:
-        raise DouyinShopAuthError(
-            "抖店登录态尚未绑定具体店铺（停在『请选择店铺』），请先去第 ① 步重新点『登录抖店（扫码）』，扫码后点选目标店铺进入后台",
-            reason_code="unselected_shop",
+            diagnostic=diag_info,
         )
 
 
-def _diagnose_no_list_api(url: str, title: str, body_text: str, cookies: list[dict]) -> RuntimeError:
-    """未捕获到 /product/tproduct/list? 时按页面路由/文案/cookie 精准归因，避免误报页面结构变更。"""
+def _diagnose_no_list_api(
+    url: str,
+    title: str,
+    body_text: str,
+    cookies: list[dict],
+    *,
+    probe: dict | None = None,
+    stage: str = "list_api_probe",
+    cookie_meta: dict | None = None,
+) -> RuntimeError:
+    """未捕获到有效 /product/tproduct/list? 时按真实页面落点、文案与服务端探针精准归因。"""
     parsed = urlsplit(url or "")
     host = (parsed.hostname or "").lower()
     path = (parsed.path or "").strip() or "/"
     path_low = path.lower()
+    safe_host = re.sub(r"[^A-Za-z0-9.-]", "", host)[:80]
+    safe_path = re.sub(r"[^A-Za-z0-9/_.-]", "", path)[:80] or "/"
     combined = f"{title or ''}\n{body_text or ''}"
+
+    has_auth = shop_login._has_cookie(cookies, _FXG_HOST, shop_login.AUTH_COOKIE_RE)
+    probe_dict = probe if isinstance(probe, dict) else {}
+    probe_status = probe_dict.get("status")
+    probe_code = probe_dict.get("code")
+    probe_st = probe_dict.get("st")
+
+    base_diag: dict[str, object] = {
+        "stage": stage,
+        **(cookie_meta or {}),
+        "cookie_count": len(cookies or []),
+        "has_auth_cookie": has_auth,
+        "final_host": safe_host,
+        "final_path": safe_path,
+        "probe_status": probe_status,
+        "probe_code": probe_code,
+        "probe_st": probe_st,
+    }
 
     if (
         any(m in path_low for m in _CAPTCHA_PATH_MARKERS)
@@ -106,19 +217,17 @@ def _diagnose_no_list_api(url: str, title: str, body_text: str, cookies: list[di
         return DouyinShopAuthError(
             "抖店弹出安全验证，请先去第 ① 步打开抖店重新登录并手动完成验证后再更新",
             reason_code="captcha",
+            diagnostic={**base_diag, "matched_rule": "captcha_page"},
         )
-
-    has_auth = shop_login._has_cookie(cookies, _FXG_HOST, shop_login.AUTH_COOKIE_RE)
-    has_shop = shop_login._has_cookie(cookies, _FXG_HOST, shop_login.SHOP_COOKIE_RE)
 
     if (
         shop_login.is_shop_select_page(combined)
         or any(m in path_low for m in shop_login._SHOP_SELECT_ROUTE_MARKERS)
-        or (has_auth and not has_shop)
     ):
         return DouyinShopAuthError(
             "抖店登录态尚未绑定具体店铺（停在『请选择店铺』），请先去第 ① 步重新点『登录抖店（扫码）』，扫码后点选目标店铺进入后台",
             reason_code="unselected_shop",
+            diagnostic={**base_diag, "matched_rule": "shop_select_page"},
         )
 
     if (
@@ -126,17 +235,25 @@ def _diagnose_no_list_api(url: str, title: str, body_text: str, cookies: list[di
         or any(m in path_low for m in shop_login._LOGIN_ROUTE_MARKERS)
         or any(m in (title or "") for m in _LOGIN_TEXT_MARKERS)
         or not has_auth
+        or probe_code in (10008, "10008")
+        or probe_st in (10000, "10000")
     ):
+        rule = "probe_auth_expired" if probe_code in (10008, "10008") or probe_st in (10000, "10000") else "login_page_or_no_auth"
         return DouyinShopAuthError(
             "抖店登录态已过期，请先去第 ① 步重新点『登录抖店（扫码）』登录并进入店铺后台",
             reason_code="expired",
+            diagnostic={**base_diag, "matched_rule": rule},
         )
 
-    safe_path = re.sub(r"[^A-Za-z0-9/_.-]", "", path)[:80] or "/"
-    return RuntimeError(
-        f"已进入抖店后台（路径 {safe_path}），但暂未捕获到商品列表接口；"
+    extra = ""
+    if probe_status is not None or probe_code is not None:
+        extra = f"（探针 HTTP={probe_status}，code={probe_code}）"
+    err = RuntimeError(
+        f"已进入抖店后台（路径 {safe_path}）{extra}，但暂未捕获到商品列表接口；"
         "请稍后重试一次，如持续失败请到第 ① 步重新登录抖店后再试"
     )
+    err.auth_diagnostic = _format_auth_diagnostic({**base_diag, "matched_rule": "backend_no_list_api"})  # type: ignore[attr-defined]
+    return err
 
 
 async def _scrape(progress=None, log=None) -> list[dict]:
@@ -144,10 +261,12 @@ async def _scrape(progress=None, log=None) -> list[dict]:
         if log:
             log(msg)
 
-    if not SHOP_STATE.is_file():
+    shop_state_path = _resolve_shop_state_path()
+    if not shop_state_path.is_file():
         raise DouyinShopAuthError(
             "还没有抖店登录态，请先去第 ① 步点『登录抖店（扫码）』扫码并选店进入后台",
             reason_code="missing",
+            diagnostic={"stage": "file_missing", "matched_rule": "missing_cookie_file"},
         )
 
     from patchright.async_api import async_playwright
@@ -156,16 +275,18 @@ async def _scrape(progress=None, log=None) -> list[dict]:
     if not chrome:
         raise FileNotFoundError("没有浏览器运行时，请先在窗口里点【准备浏览器】下载")
 
+    file_meta = _cookie_file_meta(shop_state_path)
     try:
-        storage = json.loads(SHOP_STATE.read_text(encoding="utf-8"))
+        storage = json.loads(shop_state_path.read_text(encoding="utf-8"))
     except Exception as exc:  # noqa: BLE001
         raise DouyinShopAuthError(
             "抖店登录态文件损坏，请先去第 ① 步重新点『登录抖店（扫码）』登录并进入店铺后台",
             reason_code="expired",
+            diagnostic={"stage": "storage_corrupt", **file_meta, "matched_rule": "invalid_json"},
         ) from exc
-    _validate_storage_cookies(storage)
+    _validate_storage_cookies(storage, cookie_meta=file_meta)
 
-    tmpl = {"url": None}
+    tmpl: dict[str, object] = {"url": None, "last_probe": None}
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(
@@ -175,9 +296,19 @@ async def _scrape(progress=None, log=None) -> list[dict]:
         )
         ctx = None
 
-        async def on_req(req):
-            u = req.url
-            if tmpl["url"] is None and "/product/tproduct/list?" in u and "Traction" not in u:
+        async def on_resp(resp):
+            u = resp.url
+            if "/product/tproduct/list?" not in u or "Traction" in u:
+                return
+            try:
+                status = resp.status
+                data = await resp.json()
+            except Exception:  # noqa: BLE001
+                tmpl["last_probe"] = {"ok": False, "status": getattr(resp, "status", None), "code": None, "st": None, "has_list": False}
+                return
+            probe = _probe_from_response(status, data)
+            tmpl["last_probe"] = probe
+            if tmpl["url"] is None and probe["ok"]:
                 tmpl["url"] = u
 
         async def _wait_for_api(seconds: float) -> bool:
@@ -209,11 +340,17 @@ async def _scrape(progress=None, log=None) -> list[dict]:
         try:
             ctx = await browser.new_context(storage_state=storage, viewport={"width": 1700, "height": 1050})
             page = await ctx.new_page()
-            page.on("request", on_req)
+            page.on("response", on_resp)
             await page.goto(LIST_URL, wait_until="domcontentloaded", timeout=90000)
-            if not await _wait_for_api(10.0):
+            if not await _wait_for_api(15.0):
                 cur_url, title, body, cur_cookies = await _read_diag_state(page, ctx)
-                err = _diagnose_no_list_api(cur_url, title, body, cur_cookies)
+                probe = tmpl["last_probe"] or await shop_login._probe_douyin_shop_ready(page)
+                err = _diagnose_no_list_api(
+                    cur_url, title, body, cur_cookies,
+                    probe=probe if isinstance(probe, dict) else None,
+                    stage="list_api_probe",
+                    cookie_meta=file_meta,
+                )
                 if isinstance(err, DouyinShopAuthError):
                     raise err
                 # 已在 /ffa/ 后台但首次加载偏慢：安全刷新一次再等
@@ -222,9 +359,15 @@ async def _scrape(progress=None, log=None) -> list[dict]:
                     await page.reload(wait_until="domcontentloaded", timeout=60000)
                 except Exception:
                     pass
-                if not await _wait_for_api(8.0):
+                if not await _wait_for_api(10.0):
                     cur_url, title, body, cur_cookies = await _read_diag_state(page, ctx)
-                    raise _diagnose_no_list_api(cur_url, title, body, cur_cookies)
+                    probe2 = tmpl["last_probe"] or await shop_login._probe_douyin_shop_ready(page)
+                    raise _diagnose_no_list_api(
+                        cur_url, title, body, cur_cookies,
+                        probe=probe2 if isinstance(probe2, dict) else None,
+                        stage="list_api_probe_reload",
+                        cookie_meta=file_meta,
+                    )
             say("已定位商品列表接口")
 
             all_items: list[dict] = []
@@ -234,14 +377,33 @@ async def _scrape(progress=None, log=None) -> list[dict]:
                 from .lifecycle import checkpoint
                 checkpoint()
                 url = _re.sub(r"([?&])page=\d+", lambda m: f"{m.group(1)}page={page_no}",
-                              tmpl["url"], flags=_re.I)
+                              str(tmpl["url"]), flags=_re.I)
                 url = _re.sub(r"([?&])pageSize=\d+", lambda m: f"{m.group(1)}pageSize=20",
                               url, flags=_re.I)
                 data = await page.evaluate(
                     "async (u) => { const r = await fetch(u, {credentials:'include'}); "
                     "return await r.json(); }", url)
-                items = data.get("data") or data.get("list") or []
-                if total is None and data.get("total") is not None:
+                if isinstance(data, dict) and data.get("code") not in (0, "0", None):
+                    cur_url, _title, _body, cur_cookies = await _read_diag_state(page, ctx)
+                    parsed = urlsplit(cur_url or LIST_URL)
+                    raise DouyinShopAuthError(
+                        "抖店登录态在抓取过程中已失效，请先去第 ① 步重新点『登录抖店（扫码）』登录并进入店铺后台",
+                        reason_code="expired",
+                        diagnostic={
+                            "stage": "pagination",
+                            **file_meta,
+                            "cookie_count": len(cur_cookies),
+                            "has_auth_cookie": shop_login._has_cookie(cur_cookies, _FXG_HOST, shop_login.AUTH_COOKIE_RE),
+                            "final_host": (parsed.hostname or "").lower(),
+                            "final_path": (parsed.path or "/")[:80],
+                            "probe_status": 200,
+                            "probe_code": data.get("code"),
+                            "probe_st": data.get("st"),
+                            "matched_rule": "pagination_nonzero_code",
+                        },
+                    )
+                items = (data.get("data") or data.get("list") or []) if isinstance(data, dict) else []
+                if total is None and isinstance(data, dict) and data.get("total") is not None:
                     total = int(data["total"])
                 if not items:
                     break

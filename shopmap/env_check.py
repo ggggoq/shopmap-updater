@@ -50,6 +50,25 @@ def test_table_connection() -> str:
     return "钉钉主表当前可读" + ("（表中暂无记录）。" if not rows else "。")
 
 
+def _check_douyin_shop_cookie(path) -> tuple[bool, str]:
+    """轻量校验抖店登录态文件：存在 + JSON 有效 + 含账号级认证 cookie。"""
+    import json
+    from . import shop_login
+
+    if not path.is_file():
+        return False, "缺失（请点右上角『登录抖店（扫码）』，外部浏览器登录不生效）"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        cookies = data.get("cookies") if isinstance(data, dict) else None
+    except Exception:  # noqa: BLE001
+        return False, "文件已损坏（请点右上角『登录抖店（扫码）』，外部浏览器登录不生效）"
+    if not isinstance(cookies, list) or not cookies:
+        return False, "内容为空（请点右上角『登录抖店（扫码）』，外部浏览器登录不生效）"
+    if not shop_login._has_cookie(cookies, "fxg.jinritemai.com", shop_login.AUTH_COOKIE_RE):
+        return False, "登录态无效（请点右上角『登录抖店（扫码）』，外部浏览器登录不生效）"
+    return True, _age_text(path)
+
+
 def snapshot() -> dict:
     """检查一遍，返回 {"items": [(名称, 是否OK, 说明, 是否必须)], "ok": bool, "text": str}。"""
     items: list[tuple[str, bool, str, bool]] = []
@@ -83,7 +102,8 @@ def snapshot() -> dict:
     try:
         from .settings import douyin_shop_cookie
         p = douyin_shop_cookie()
-        items.append(("抖店登录态", p.is_file(), _age_text(p), True))
+        ok, detail = _check_douyin_shop_cookie(p)
+        items.append(("抖店登录态", ok, detail, True))
     except Exception as exc:  # noqa: BLE001
         items.append(("抖店登录态", False, str(exc)[:60], True))
 
