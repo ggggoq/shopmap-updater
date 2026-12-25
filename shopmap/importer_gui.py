@@ -248,6 +248,247 @@ class _HoverTip:
         self._text = ""
 
 
+def _copy_preview(text: str, max_chars: int = 42) -> str:
+    s = " ".join((text or "").splitlines()).strip()
+    if len(s) > max_chars:
+        return s[:max_chars - 1] + "…"
+    return s
+
+
+def _copy_to_clipboard(widget, text: str) -> bool:
+    """将文本写入系统剪贴板；headless / TclError 时安全降级不崩溃。"""
+    if text is None or text == "":
+        return False
+    try:
+        if widget is None or not widget.winfo_exists():
+            return False
+        widget.clipboard_clear()
+        widget.clipboard_append(text)
+        widget.update_idletasks()
+        return True
+    except Exception:
+        return False
+
+
+def _popup_menu_safe(menu: tk.Menu, x_root: int, y_root: int) -> None:
+    try:
+        menu.tk_popup(int(x_root), int(y_root))
+    except tk.TclError:
+        pass
+    finally:
+        try:
+            menu.grab_release()
+        except tk.TclError:
+            pass
+
+
+def _destroy_menu_safe(menu: tk.Menu | None) -> None:
+    if menu is None:
+        return
+    try:
+        if menu.winfo_exists():
+            menu.destroy()
+    except tk.TclError:
+        pass
+
+
+def _bind_label_copy(widget, get_text, copy_fn, label: str = "", *,
+                     click_copy: bool = True) -> None:
+    """给展示类文本控件（Label / Kicker Canvas）挂接单击复制与右键复制菜单。"""
+
+    def _do_copy(_e=None):
+        val = (get_text() or "").strip()
+        if val:
+            copy_fn(val, label)
+
+    def _build_menu() -> tk.Menu:
+        _destroy_menu_safe(getattr(widget, "_copy_menu", None))
+        menu = tk.Menu(widget, tearoff=0)
+        val = (get_text() or "").strip()
+        title = f"复制{label}" if label else "复制文字"
+        menu.add_command(label=title, state="normal" if val else "disabled",
+                         command=lambda v=val: copy_fn(v, label))
+        widget._copy_menu = menu
+        return menu
+
+    def _on_rclick(e):
+        menu = _build_menu()
+        _popup_menu_safe(menu, e.x_root, e.y_root)
+
+    widget._build_copy_menu = _build_menu
+    if click_copy:
+        try:
+            widget.configure(cursor="xterm")
+        except tk.TclError:
+            pass
+        widget.bind("<Button-1>", _do_copy, add="+")
+    widget.bind("<Button-3>", _on_rclick, add="+")
+
+
+def _bind_check_copy(chk: T.Check, copy_fn) -> None:
+    """给复选框控件挂接右键复制文案菜单，保留左键原有勾选行为。"""
+
+    def _build_menu() -> tk.Menu:
+        _destroy_menu_safe(getattr(chk, "_copy_menu", None))
+        menu = tk.Menu(chk, tearoff=0)
+        txt = (getattr(chk, "_text", "") or "").strip()
+        menu.add_command(label=f"复制文案（{txt}）" if txt else "复制文案",
+                         state="normal" if txt else "disabled",
+                         command=lambda v=txt: copy_fn(v, ""))
+        menu.add_separator()
+        menu.add_command(label="取消勾选" if chk.get() else "勾选",
+                         command=chk._click)
+        chk._copy_menu = menu
+        return menu
+
+    def _on_rclick(e):
+        menu = _build_menu()
+        _popup_menu_safe(menu, e.x_root, e.y_root)
+
+    chk._build_copy_menu = _build_menu
+    chk.bind("<Button-3>", _on_rclick, add="+")
+
+
+def _bind_entry_menu(entry: tk.Entry, copy_fn) -> None:
+    """给路径输入框补齐原生右键菜单（复制、复制完整路径、粘贴、全选）。"""
+
+    def _selected_text() -> str:
+        try:
+            if entry.selection_present():
+                return entry.selection_get()
+        except tk.TclError:
+            pass
+        return ""
+
+    def _copy_sel_or_all():
+        sel = _selected_text()
+        if sel:
+            copy_fn(sel, "")
+        else:
+            full = entry.get()
+            if full:
+                copy_fn(full, "文件夹路径")
+
+    def _copy_full():
+        full = entry.get()
+        if full:
+            copy_fn(full, "文件夹路径")
+
+    def _paste():
+        try:
+            entry.focus_set()
+            entry.event_generate("<<Paste>>")
+        except tk.TclError:
+            pass
+
+    def _select_all():
+        try:
+            entry.focus_set()
+            entry.select_range(0, "end")
+            entry.icursor("end")
+        except tk.TclError:
+            pass
+
+    def _build_menu() -> tk.Menu:
+        _destroy_menu_safe(getattr(entry, "_copy_menu", None))
+        menu = tk.Menu(entry, tearoff=0)
+        sel = _selected_text()
+        full = entry.get()
+        menu.add_command(label="复制选中文字" if sel else "复制",
+                         state="normal" if (sel or full) else "disabled",
+                         command=_copy_sel_or_all)
+        menu.add_command(label="复制完整路径",
+                         state="normal" if full else "disabled",
+                         command=_copy_full)
+        menu.add_command(label="粘贴", command=_paste)
+        menu.add_separator()
+        menu.add_command(label="全选", state="normal" if full else "disabled",
+                         command=_select_all)
+        entry._copy_menu = menu
+        return menu
+
+    def _on_rclick(e):
+        menu = _build_menu()
+        _popup_menu_safe(menu, e.x_root, e.y_root)
+
+    entry._build_copy_menu = _build_menu
+    entry.bind("<Button-3>", _on_rclick, add="+")
+
+
+def _bind_day_list_copy(tree: ttk.Treeview, copy_fn) -> None:
+    """给任务日表补齐 Ctrl+C 与右键复制菜单，不干扰切日与双击选文件夹。"""
+
+    def _row_values(iid: str | None) -> tuple[str, ...]:
+        if not iid or not tree.exists(iid):
+            sel = tree.selection()
+            iid = sel[0] if sel else None
+        if not iid or not tree.exists(iid):
+            return ()
+        return tuple(str(v) for v in (tree.item(iid, "values") or ()))
+
+    def _copy_folder(iid: str | None = None) -> bool:
+        vals = _row_values(iid)
+        if len(vals) >= 2 and vals[1] and vals[1] != "请选择文件夹":
+            return copy_fn(vals[1], "素材文件夹")
+        if vals:
+            return copy_fn("\t".join(vals), "任务日")
+        return False
+
+    def _copy_row(iid: str | None = None) -> bool:
+        vals = _row_values(iid)
+        if vals:
+            return copy_fn("\t".join(vals), "任务日")
+        return False
+
+    def _copy_all_rows() -> bool:
+        lines = []
+        for cid in tree.get_children():
+            vals = tuple(str(v) for v in (tree.item(cid, "values") or ()))
+            if vals:
+                lines.append("\t".join(vals))
+        if lines:
+            return copy_fn("\n".join(lines), "任务日表")
+        return False
+
+    def _on_copy_shortcut(_e=None):
+        if _copy_folder():
+            return "break"
+        return None
+
+    def _build_menu(iid: str | None = None) -> tk.Menu:
+        _destroy_menu_safe(getattr(tree, "_copy_menu", None))
+        menu = tk.Menu(tree, tearoff=0)
+        vals = _row_values(iid)
+        has_folder = len(vals) >= 2 and bool(vals[1]) and vals[1] != "请选择文件夹"
+        menu.add_command(label="复制任务日文件夹路径",
+                         state="normal" if has_folder else "disabled",
+                         command=lambda r=iid: _copy_folder(r))
+        menu.add_command(label="复制当前行",
+                         state="normal" if vals else "disabled",
+                         command=lambda r=iid: _copy_row(r))
+        has_any = bool(tree.get_children())
+        menu.add_command(label="复制全部任务日",
+                         state="normal" if has_any else "disabled",
+                         command=_copy_all_rows)
+        tree._copy_menu = menu
+        return menu
+
+    def _on_rclick(e):
+        iid = tree.identify_row(e.y) or None
+        if iid and tree.exists(iid):
+            try:
+                tree.selection_set(iid)
+            except tk.TclError:
+                pass
+        menu = _build_menu(iid)
+        _popup_menu_safe(menu, e.x_root, e.y_root)
+
+    tree._build_copy_menu = _build_menu
+    tree.bind("<Control-c>", _on_copy_shortcut, add="+")
+    tree.bind("<Control-C>", _on_copy_shortcut, add="+")
+    tree.bind("<Button-3>", _on_rclick, add="+")
+
+
 class TreeShim:
     """最小 Treeview 兼容层：只提供 --gui-run 用到的那几个方法。"""
 
@@ -306,6 +547,7 @@ class ImportStep:
         self.running = False
         self._scanning = False
         self._row_widgets: dict[str, tk.Canvas] = {}
+        self._selected_row: "_ScanRow | None" = None
 
         st = _load_state()
         self.folder_var = tk.StringVar(value=st.get("folder") or DEFAULT_FOLDER)
@@ -322,6 +564,7 @@ class ImportStep:
         head, act = T.panel_head(
             self.card.body, "第 3 步", "导入素材",
             "选文件夹 → 扫描 → 勾选；写入表格时自动建行、补主图、AI 写文案")
+        self._bind_panel_head_copy(head, "第 3 步")
         self.btn_next = T.Btn(act, "下一步：定日期 →", self._next, kind="primary")
         self.btn_next.pack(side="left")
 
@@ -332,13 +575,19 @@ class ImportStep:
         sec.pack(fill="x", padx=16, pady=(7, 10))
         days = tk.Frame(sec, bg=T.CARD)
         days.pack(fill="x", pady=(0, 6))
-        tk.Label(days, text="要发布多少天的任务", bg=T.CARD, font=T.f(12, "bold")).pack(side="left")
+        self.lbl_days_title = tk.Label(days, text="要发布多少天的任务", bg=T.CARD, font=T.f(12, "bold"))
+        self.lbl_days_title.pack(side="left")
+        _bind_label_copy(self.lbl_days_title, lambda: self.lbl_days_title.cget("text"),
+                         self._copy_text, "")
         count = ttk.Combobox(days, state="readonly", width=4, textvariable=self.day_count,
                              values=list(range(1, 32)))
         count.pack(side="left", padx=8)
         count.bind("<<ComboboxSelected>>", lambda _: self._resize_days())
-        tk.Label(days, text="天　·　每天选一个独立文件夹，点日期切换勾选素材", bg=T.CARD,
-                 fg=T.T3, font=T.f(11.5)).pack(side="left")
+        self.lbl_days_desc = tk.Label(days, text="天　·　每天选一个独立文件夹，点日期切换勾选素材", bg=T.CARD,
+                                      fg=T.T3, font=T.f(11.5))
+        self.lbl_days_desc.pack(side="left")
+        _bind_label_copy(self.lbl_days_desc, lambda: self.lbl_days_desc.cget("text"),
+                         self._copy_text, "")
         self.day_list = ttk.Treeview(sec, columns=("day", "folder", "count"),
                                      show="headings", height=1, selectmode="browse")
         for key, label, width in (("day", "任务日", 82), ("folder", "素材文件夹", 400),
@@ -348,6 +597,7 @@ class ImportStep:
         self.day_list.pack(fill="x", pady=(0, 5))
         self.day_list.bind("<<TreeviewSelect>>", self._select_day)
         self.day_list.bind("<Double-1>", lambda _: self._pick())
+        _bind_day_list_copy(self.day_list, self._copy_text)
         path = tk.Frame(sec, bg=T.CARD)
         path.pack(fill="x")
         self.entry = tk.Entry(path, textvariable=self.folder_var, relief="flat",
@@ -355,6 +605,7 @@ class ImportStep:
                               highlightthickness=1, highlightbackground=T.LINE,
                               highlightcolor=T.PRIMARY_LINE, insertbackground=T.TEXT)
         self.entry.pack(side="left", fill="x", expand=True, ipady=4)
+        _bind_entry_menu(self.entry, self._copy_text)
         T.Btn(path, "选择…", self._pick).pack(side="left", padx=(8, 0))
         self.btn_scan = T.Btn(path, "扫描文件夹", self._scan, kind="accent")
         self.btn_scan.pack(side="left", padx=(8, 0))
@@ -371,16 +622,20 @@ class ImportStep:
         tk.Frame(bar, bg=T.CARD, width=10).pack(side="left")
         self.chk_img = T.Check(bar, "上传主图", value=True, command=self.img_var.set)
         self.chk_img.pack(side="left")
+        _bind_check_copy(self.chk_img, self._copy_text)
         self.chk_ai = T.Check(bar, "跑 AI 生成标题/正文/话题", value=True,
                               command=self.ai_var.set)
         self.chk_ai.pack(side="left", padx=(16, 0))
+        _bind_check_copy(self.chk_ai, self._copy_text)
         self.img_var.trace_add("write", lambda *_: self.chk_img.set(bool(self.img_var.get())))
         self.ai_var.trace_add("write", lambda *_: self.chk_ai.set(bool(self.ai_var.get())))
-        self.hint = T.Chip(bar, "还没有扫描", kind="plain")
+        self.hint = T.Chip(bar, "还没有扫描", kind="plain",
+                           copy_handler=self._copy_from_chrome)
         self.hint.pack(side="right")
 
         # 表头 + 行
-        self.head = T.ListHead(body, [(t, w) for t, w in self.COLS], h=32)
+        self.head = T.ListHead(body, [(t, w) for t, w in self.COLS], h=32,
+                               copy_handler=self._copy_from_chrome)
         self.head.pack(fill="x", padx=(14, 23), pady=(10, 0))
         self.rows = T.VScroll(body, bg=T.CARD)
         self.rows.pack(fill="both", expand=True, padx=14, pady=(6, 14))
@@ -392,9 +647,18 @@ class ImportStep:
             (self.rows._track, "<B1-Motion>"),
         ):
             w.bind(seq, lambda _e: self._hover_tip.hide(), add="+")
+        for blank in (body, sec, bar, self.rows.canvas, self.rows.inner):
+            blank.bind("<Button-1>", lambda _e: self._clear_row_selections(), add="+")
+        try:
+            top = self.card.winfo_toplevel()
+            top.bind("<Control-c>", self._on_window_copy, add="+")
+            top.bind("<Control-C>", self._on_window_copy, add="+")
+        except tk.TclError:
+            pass
         self.empty = tk.Label(self.rows.inner, text="还没有扫描", bg=T.CARD, fg=T.T4,
                               font=T.f(12.5))
         self.empty.pack(pady=40)
+        _bind_label_copy(self.empty, lambda: self.empty.cget("text"), self._copy_text, "")
 
         # --gui-run 要读 .log；第 3 步界面不放日志框（Demo 没有），但保留控件
         self.log = T.LogBox(self.card.body, h=40)
@@ -402,6 +666,108 @@ class ImportStep:
         self._resize_days()
         self._refresh_hint()
         self._poll()
+
+    # ---------- 复制 / 选区管理 ----------
+    def _bind_panel_head_copy(self, head_box: tk.Frame, kicker_text: str) -> None:
+        """给第 3 步顶部标题区文字（步骤徽标 / 标题 / 说明）挂接右键与点击复制。"""
+        for child in head_box.winfo_children():
+            if not isinstance(child, tk.Frame):
+                continue
+            for w in child.winfo_children():
+                if isinstance(w, tk.Label):
+                    _bind_label_copy(w, lambda lbl=w: lbl.cget("text"), self._copy_text, "")
+                elif isinstance(w, tk.Canvas) and kicker_text:
+                    _bind_label_copy(w, lambda k=kicker_text: k, self._copy_text, "")
+
+    def _copy_text(self, text: str, label: str = "", *, widget=None) -> bool:
+        val = "" if text is None else str(text)
+        if not val:
+            return False
+        target = widget if widget is not None else getattr(self, "card", None)
+        ok = _copy_to_clipboard(target, val)
+        if ok:
+            app = getattr(self, "app", None)
+            toast = getattr(app, "toast", None)
+            if callable(toast):
+                preview = _copy_preview(val)
+                prefix = f"已复制{label}：" if label else "已复制："
+                toast(f"{prefix}{preview}")
+        return ok
+
+    def _copy_from_chrome(self, text: str, label: str = "") -> bool:
+        self._clear_row_selections()
+        return self._copy_text(text, label)
+
+    def _clear_row_selections(self, except_row=None) -> None:
+        for row in list(getattr(self, "_row_widgets", {}).values()):
+            if row is except_row:
+                continue
+            clear_fn = getattr(row, "clear_selection", None)
+            if callable(clear_fn):
+                clear_fn()
+        if except_row is None:
+            self._selected_row = None
+        else:
+            self._selected_row = except_row
+        # 切到扫描行操作时顺带清掉表头和统计胶囊的选区，避免多处残留蓝底
+        if except_row is not None:
+            for chrome in (getattr(self, "head", None), getattr(self, "hint", None)):
+                if chrome is not None:
+                    try:
+                        chrome.select_clear()
+                    except tk.TclError:
+                        pass
+
+    def _on_window_copy(self, _e=None):
+        """窗口级 Ctrl+C 兜底：焦点不在文本输入控件且扫描行有选区时执行复制。"""
+        row = getattr(self, "_selected_row", None)
+        if row is None:
+            return None
+        try:
+            if not row.winfo_exists() or not self.card.winfo_manager():
+                return None
+            focused = self.card.focus_get()
+        except tk.TclError:
+            return None
+        if focused is not None and focused is not row:
+            try:
+                cls = focused.winfo_class()
+            except tk.TclError:
+                cls = ""
+            if cls in ("Entry", "TEntry", "Text", "TCombobox", "Treeview", "Spinbox"):
+                return None
+            if focused is getattr(self, "head", None) or focused is getattr(self, "hint", None):
+                return None
+        if row.copy_selection_or_active():
+            return "break"
+        return None
+
+    def missed_kuanhaos(self) -> list[str]:
+        """按出现顺序返回当前扫描列表所有未命中款号（去重）。"""
+        raw = [
+            (getattr(it, "kuanhao", "") or "").strip()
+            for it in getattr(self, "items", [])
+            if not bool(getattr(it, "hit", False))
+        ]
+        return list(dict.fromkeys(kh for kh in raw if kh))
+
+    def copy_missed_kuanhaos(self) -> int:
+        """复制全部未命中款号（按出现顺序去重、换行分隔），返回数量。"""
+        khs = self.missed_kuanhaos()
+        if not khs:
+            app = getattr(self, "app", None)
+            toast = getattr(app, "toast", None)
+            if callable(toast):
+                toast("当前没有未命中款号")
+            return 0
+        val = "\n".join(khs)
+        if _copy_to_clipboard(getattr(self, "card", None), val):
+            app = getattr(self, "app", None)
+            toast = getattr(app, "toast", None)
+            if callable(toast):
+                toast(f"已复制 {len(khs)} 个未命中款号")
+            return len(khs)
+        return 0
 
     # ---------- 提示 / 行 ----------
     def _refresh_hint(self) -> None:
@@ -479,6 +845,7 @@ class ImportStep:
         tip = getattr(self, "_hover_tip", None)
         if tip is not None:
             tip.hide()
+        self._selected_row = None
         for w in self.rows.inner.winfo_children():
             w.destroy()
         self._row_widgets = {}
@@ -486,10 +853,16 @@ class ImportStep:
     def _render_rows(self) -> None:
         self._clear_rows()
         if not self.items:
-            tk.Label(self.rows.inner, text="没有待发布视频" if self.scan_folder else "还没有扫描", bg=T.CARD, fg=T.T4,
-                     font=T.f(13, "bold")).pack(pady=(44, 6))
-            tk.Label(self.rows.inner, text="选好素材文件夹后点【扫描文件夹】，程序会按款号匹配商品",
-                     bg=T.CARD, fg=T.T4, font=T.f(12.5)).pack()
+            lbl1 = tk.Label(self.rows.inner,
+                            text="没有待发布视频" if self.scan_folder else "还没有扫描",
+                            bg=T.CARD, fg=T.T4, font=T.f(13, "bold"))
+            lbl1.pack(pady=(44, 6))
+            _bind_label_copy(lbl1, lambda w=lbl1: w.cget("text"), self._copy_text, "")
+            lbl2 = tk.Label(self.rows.inner,
+                            text="选好素材文件夹后点【扫描文件夹】，程序会按款号匹配商品",
+                            bg=T.CARD, fg=T.T4, font=T.f(12.5))
+            lbl2.pack()
+            _bind_label_copy(lbl2, lambda w=lbl2: w.cget("text"), self._copy_text, "")
         for it in self.items:
             iid = getattr(it, "_iid", None)
             row = _ScanRow(self.rows.inner, self, it, iid)
@@ -1012,7 +1385,10 @@ class ImportStep:
 
 
 class _ScanRow(tk.Canvas):
-    """第 3 步的一行（6 列：选 / 视频文件 / 款号 / 光合ID / 抖音ID / 状态）。"""
+    """第 3 步的一行（6 列：选 / 视频文件 / 款号 / 光合ID / 抖音ID / 状态）。
+
+    支持字符级划选 + Ctrl+C、轻点文字一键复制（不误触勾选）、以及原生右键复制菜单。
+    """
 
     _BADGE_STYLE = {
         "ok": (T.GREEN_SOFT, "#12795A"),
@@ -1021,23 +1397,47 @@ class _ScanRow(tk.Canvas):
     }
 
     def __init__(self, master, panel: ImportStep, it, iid: str):
-        super().__init__(master, bg=T.CARD, highlightthickness=0, bd=0,
-                         height=ImportStep.ROW_H)
+        super().__init__(
+            master, bg=T.CARD, highlightthickness=0, bd=0,
+            height=ImportStep.ROW_H,
+            selectbackground="#CFE2FF",
+            selectforeground=T.TEXT,
+            selectborderwidth=0,
+        )
         self.panel, self.it, self.iid = panel, it, iid
-        self.bind("<Configure>", lambda e: self.redraw())
-        self.bind("<Button-1>", self._click)
-        self.bind("<Enter>", self._schedule_tip)
-        self.bind("<Motion>", self._schedule_tip)
-        self.bind("<Leave>", self._hide_tip)
+        self._cols_x: list[int] = []
+        self._cols_w: list[int] = []
+        self._text_fields: dict[int, dict] = {}
+        self._field_by_key: dict[str, int] = {}
+        self._active_item: int | None = None
+        self._press_mode: str | None = None
+        self._press_item: int | None = None
+        self._press_xy: tuple[int, int] | None = None
+        self._drag_anchor: int = 0
+        self._dragging = False
+        self._menu: tk.Menu | None = None
+
+        self.bind("<Configure>", lambda _e: self.redraw())
+        self.bind("<ButtonPress-1>", self._on_press)
+        self.bind("<B1-Motion>", self._on_drag)
+        self.bind("<ButtonRelease-1>", self._on_release)
+        self.bind("<Button-3>", self._on_right_click)
+        self.bind("<Control-c>", self._on_copy_shortcut)
+        self.bind("<Control-C>", self._on_copy_shortcut)
+        self.bind("<Enter>", self._on_motion)
+        self.bind("<Motion>", self._on_motion)
+        self.bind("<Leave>", self._on_leave)
         self.bind("<MouseWheel>", self._hide_tip)
         self.bind("<Unmap>", self._hide_tip)
-        self.bind("<Destroy>", self._hide_tip)
-        self.configure(cursor="hand2")
+        self.bind("<Destroy>", self._on_destroy)
 
     def _tip(self) -> _HoverTip | None:
         return getattr(self.panel, "_hover_tip", None)
 
     def _schedule_tip(self, e) -> None:
+        if self._dragging:
+            self._hide_tip()
+            return
         note = (getattr(self.it, "note", "") or "").strip()
         tip = self._tip()
         if tip is None:
@@ -1052,6 +1452,19 @@ class _ScanRow(tk.Canvas):
         if tip is not None:
             tip.hide(self)
 
+    def _on_destroy(self, _e=None) -> None:
+        self._hide_tip()
+        _destroy_menu_safe(self._menu)
+        self._menu = None
+        if getattr(self.panel, "_selected_row", None) is self:
+            try:
+                self.panel._selected_row = None
+            except Exception:
+                pass
+
+    def _on_leave(self, _e=None) -> None:
+        self._hide_tip()
+
     def _geometry(self):
         W = self.winfo_width()
         pad, gap = 14, 8
@@ -1063,20 +1476,78 @@ class _ScanRow(tk.Canvas):
             x.append(x[-1] + w[i] + gap)
         return x, w
 
+    def _is_check_zone(self, x_pos: float) -> bool:
+        cols_x = self._cols_x
+        if len(cols_x) < 2:
+            cols_x, _ = self._geometry()
+        return x_pos < cols_x[1] - 4
+
+    def field_item(self, key: str) -> int | None:
+        return self._field_by_key.get(key)
+
+    def _hit_text_item(self, x_pos: float, y_pos: float) -> int | None:
+        if self._is_check_zone(x_pos):
+            return None
+        for tid, info in self._text_fields.items():
+            x1, y1, x2, y2 = info["box"]
+            if x1 <= x_pos <= x2 and y1 <= y_pos <= y2:
+                return tid
+        return None
+
+    def _register_field(self, tid: int, *, key: str, label: str,
+                        display: str, copy_value: str,
+                        box: tuple[float, float, float, float]) -> None:
+        self._text_fields[tid] = {
+            "key": key,
+            "label": label,
+            "display": display,
+            "copy_value": copy_value,
+            "box": box,
+        }
+        self._field_by_key[key] = tid
+
+    def _text_box(self, tid: int, fallback: tuple[float, float, float, float],
+                  *, y_min: float, y_max: float, x_max: float) -> tuple[float, float, float, float]:
+        try:
+            bb = self.bbox(tid)
+        except tk.TclError:
+            bb = None
+        if bb is None:
+            return fallback
+        return (
+            max(0.0, bb[0] - 3),
+            max(y_min, bb[1] - 2),
+            min(x_max, bb[2] + 6),
+            min(y_max, bb[3] + 2),
+        )
+
     def redraw(self):
-        self.delete("all")
+        try:
+            self.delete("all")
+        except tk.TclError:
+            return
+        self._text_fields = {}
+        self._field_by_key = {}
+        self._active_item = None
+        self._press_mode = None
+        self._press_item = None
+        self._press_xy = None
+        self._dragging = False
+
         W, H = self.winfo_width(), self.winfo_height()
         if W < 40:
             return
         x, _w = self._geometry()
+        self._cols_x, self._cols_w = x, _w
         on = bool(self.panel.checked.get(self.iid))
-        # 勾选框
+        # 勾选框（不登记进可复制文本字段）
         bx, by = x[0] + 2, H / 2 - 8.5
         if on:
             T.round_rect(self, bx, by, bx + 17, by + 17, 5, fill=T.PRIMARY, outline=T.PRIMARY)
             self.create_text(bx + 8.5, by + 9, text="✓", fill="#FFFFFF", font=T.f(11, "bold"))
         else:
             T.round_rect(self, bx, by, bx + 17, by + 17, 5, fill=T.CARD, outline="#D6D9E4")
+
         # 文件名 + 主图状态
         cy = H / 2
         name = self.it.name
@@ -1085,18 +1556,57 @@ class _ScanRow(tk.Canvas):
             name = name[:-2]
         if name != self.it.name:
             name = name + "…"
-        self.create_text(x[1], cy - 9, text=name, anchor="w", fill=T.TEXT, font=T.f(13, "bold"))
+        name_id = self.create_text(x[1], cy - 9, text=name, anchor="w",
+                                   fill=T.TEXT, font=T.f(13, "bold"))
+        self._register_field(
+            name_id, key="name", label="视频文件名",
+            display=name, copy_value=self.it.name,
+            box=self._text_box(name_id, (x[1], 2, x[1] + _w[1], cy - 1),
+                               y_min=0, y_max=cy, x_max=x[1] + _w[1]),
+        )
+
         meta = ("主图已上传" if self.it.hit else "未上传主图") + "    " + _mb(self.it.size)
-        self.create_text(x[1], cy + 9, text=meta, anchor="w", fill=T.T4, font=T.f(11))
+        meta_id = self.create_text(x[1], cy + 9, text=meta, anchor="w",
+                                   fill=T.T4, font=T.f(11))
+        self._register_field(
+            meta_id, key="meta", label="主图与大小",
+            display=meta, copy_value=meta,
+            box=self._text_box(meta_id, (x[1], cy + 1, x[1] + _w[1], H - 2),
+                               y_min=cy, y_max=H, x_max=x[1] + _w[1]),
+        )
+
         e = self.it.goods or {}
+        kh = self.it.kuanhao or "-"
         tb = e.get("光合商品ID") or "—"
         dy = e.get("抖音商品ID") or "—"
-        self.create_text(x[2], cy, text=self.it.kuanhao or "-", anchor="w", fill=T.T2,
-                         font=T.f(11.8))
-        self.create_text(x[3], cy, text=tb, anchor="w",
-                         fill=T.T4 if tb == "—" else T.T2, font=T.f(11.8))
-        self.create_text(x[4], cy, text=dy, anchor="w",
-                         fill=T.T4 if dy == "—" else T.T2, font=T.f(11.8))
+
+        kh_id = self.create_text(x[2], cy, text=kh, anchor="w", fill=T.T2,
+                                 font=T.f(11.8))
+        self._register_field(
+            kh_id, key="kuanhao", label="款号",
+            display=kh, copy_value=kh,
+            box=self._text_box(kh_id, (x[2], 4, x[2] + _w[2], H - 4),
+                               y_min=2, y_max=H - 2, x_max=x[2] + _w[2]),
+        )
+
+        tb_id = self.create_text(x[3], cy, text=tb, anchor="w",
+                                 fill=T.T4 if tb == "—" else T.T2, font=T.f(11.8))
+        self._register_field(
+            tb_id, key="tb_id", label="光合商品ID",
+            display=tb, copy_value=tb,
+            box=self._text_box(tb_id, (x[3], 4, x[3] + _w[3], H - 4),
+                               y_min=2, y_max=H - 2, x_max=x[3] + _w[3]),
+        )
+
+        dy_id = self.create_text(x[4], cy, text=dy, anchor="w",
+                                 fill=T.T4 if dy == "—" else T.T2, font=T.f(11.8))
+        self._register_field(
+            dy_id, key="dy_id", label="抖音商品ID",
+            display=dy, copy_value=dy,
+            box=self._text_box(dy_id, (x[4], 4, x[4] + _w[4], H - 4),
+                               y_min=2, y_max=H - 2, x_max=x[4] + _w[4]),
+        )
+
         # 状态胶囊（短因标签，完整说明通过鼠标悬停 tooltip 查看）
         txt, kind = _scan_status_badge(self.it)
         bg, fg = self._BADGE_STYLE.get(kind, self._BADGE_STYLE["err"])
@@ -1111,14 +1621,333 @@ class _ScanRow(tk.Canvas):
         px = x[5]
         T.round_rect(self, px, cy - 12, px + pw, cy + 12, 9,
                      fill=bg, outline="")
-        self.create_text(px + 9, cy, text=shown, anchor="w",
-                         fill=fg, font=fnt, tags=("status_text",))
+        st_id = self.create_text(px + 9, cy, text=shown, anchor="w",
+                                 fill=fg, font=fnt, tags=("status_text",))
+        self._register_field(
+            st_id, key="status", label="状态",
+            display=shown, copy_value=txt,
+            box=(px, cy - 12, px + pw, cy + 12),
+        )
         # 底部分隔线
         self.create_line(0, H - 1, W, H - 1, fill=T.LINE2)
 
-    def _click(self, _e=None):
+    # ---------- 选区与复制 ----------
+    def clear_selection(self) -> None:
+        self._active_item = None
+        try:
+            if self.winfo_exists():
+                self.select_clear()
+        except tk.TclError:
+            pass
+
+    def _clear_other_selections(self) -> None:
+        fn = getattr(self.panel, "_clear_row_selections", None)
+        if callable(fn):
+            fn(except_row=self)
+
+    def _clear_other_selections_all(self) -> None:
+        fn = getattr(self.panel, "_clear_row_selections", None)
+        if callable(fn):
+            fn(except_row=None)
+
+    def _select_all_in_item(self, tid: int) -> None:
+        try:
+            txt = self.itemcget(tid, "text")
+            if txt:
+                self.select_from(tid, 0)
+                self.select_to(tid, len(txt) - 1)
+        except tk.TclError:
+            pass
+
+    def get_selected_text(self) -> str:
+        """返回当前行 Canvas 内被选中的精确文本；无选区返回空串。"""
+        try:
+            item = self.select_item()
+            if not item:
+                return ""
+            txt = self.itemcget(item, "text")
+            if not txt:
+                return ""
+            first = self.index(item, "sel.first")
+            last = self.index(item, "sel.last")
+            if first > last or first >= len(txt):
+                return ""
+            return txt[first:min(last + 1, len(txt))]
+        except tk.TclError:
+            return ""
+
+    def _copy_value(self, text: str, label: str = "") -> bool:
+        val = "" if text is None else str(text)
+        if not val:
+            return False
+        panel_copy = getattr(self.panel, "_copy_text", None)
+        if callable(panel_copy):
+            return bool(panel_copy(val, label, widget=self))
+        ok = _copy_to_clipboard(self, val)
+        if ok:
+            app = getattr(self.panel, "app", None)
+            toast = getattr(app, "toast", None)
+            if callable(toast):
+                preview = _copy_preview(val)
+                prefix = f"已复制{label}：" if label else "已复制："
+                toast(f"{prefix}{preview}")
+        return ok
+
+    def copy_selection_or_active(self) -> bool:
+        """复制当前划选子串（若全选截断字段则返回完整未截断值）；无选区则复制激活字段。"""
+        try:
+            sel_item = self.select_item()
+        except tk.TclError:
+            sel_item = None
+        sel = self.get_selected_text()
+        if sel and sel_item in self._text_fields:
+            info = self._text_fields[sel_item]
+            if sel == info["display"]:
+                return self._copy_value(info["copy_value"], info["label"])
+            return self._copy_value(sel, "")
+        if sel:
+            return self._copy_value(sel, "")
+        if self._active_item in self._text_fields:
+            info = self._text_fields[self._active_item]
+            return self._copy_value(info["copy_value"], info["label"])
+        return False
+
+    def status_full_text(self) -> str:
+        txt, _kind = _scan_status_badge(self.it)
+        note = (getattr(self.it, "note", "") or "").strip()
+        if note:
+            return f"{txt}：{note}"
+        return txt
+
+    def row_summary_text(self) -> str:
+        e = self.it.goods or {}
+        kh = self.it.kuanhao or "-"
+        tb = e.get("光合商品ID") or "—"
+        dy = e.get("抖音商品ID") or "—"
+        return "\t".join([self.it.name, kh, tb, dy, self.status_full_text()])
+
+    def _missed_kuanhaos(self) -> list[str]:
+        fn = getattr(self.panel, "missed_kuanhaos", None)
+        if callable(fn):
+            return list(fn())
+        items = getattr(self.panel, "items", []) or []
+        raw = [
+            (getattr(it, "kuanhao", "") or "").strip()
+            for it in items
+            if not bool(getattr(it, "hit", False))
+        ]
+        return list(dict.fromkeys(kh for kh in raw if kh))
+
+    def _copy_missed_kuanhaos(self) -> int:
+        fn = getattr(self.panel, "copy_missed_kuanhaos", None)
+        if callable(fn):
+            return int(fn())
+        khs = self._missed_kuanhaos()
+        if not khs:
+            return 0
+        if self._copy_value("\n".join(khs), f" {len(khs)} 个未命中款号"):
+            return len(khs)
+        return 0
+
+    # ---------- 鼠标与键盘事件 ----------
+    def _on_motion(self, e) -> None:
+        if self._is_check_zone(e.x):
+            cursor = "hand2"
+        elif self._hit_text_item(e.x, e.y) is not None:
+            cursor = "xterm"
+        else:
+            cursor = ""
+        try:
+            if self.cget("cursor") != cursor:
+                self.configure(cursor=cursor)
+        except tk.TclError:
+            pass
+        self._schedule_tip(e)
+
+    def _on_press(self, e) -> None:
         self._hide_tip()
-        self.panel._toggle(self.iid)
+        if self._is_check_zone(e.x):
+            self._clear_other_selections_all()
+            self._press_mode = "check"
+            self._press_item = None
+            self._press_xy = (e.x, e.y)
+            self._dragging = False
+            self.clear_selection()
+            return
+        hit = self._hit_text_item(e.x, e.y)
+        if hit is not None:
+            self._clear_other_selections()
+            self._press_mode = "text"
+            self._press_item = hit
+            self._press_xy = (e.x, e.y)
+            self._dragging = False
+            self._active_item = hit
+            try:
+                self.select_clear()
+                self._drag_anchor = self.index(hit, f"@{int(e.x)},{int(e.y)}")
+                self.focus_set()
+            except tk.TclError:
+                self._drag_anchor = 0
+            return
+        self._clear_other_selections_all()
+        self._press_mode = "blank"
+        self._press_item = None
+        self._press_xy = None
+        self._dragging = False
+        self.clear_selection()
+
+    def _on_drag(self, e) -> None:
+        if self._press_mode != "text" or self._press_item is None or self._press_xy is None:
+            return
+        if (not self._dragging
+                and abs(e.x - self._press_xy[0]) < 3
+                and abs(e.y - self._press_xy[1]) < 3):
+            return
+        self._dragging = True
+        self._hide_tip()
+        tid = self._press_item
+        try:
+            txt = self.itemcget(tid, "text")
+            if not txt:
+                return
+            cur = self.index(tid, f"@{int(e.x)},{int(e.y)}")
+            if cur >= self._drag_anchor:
+                if self._drag_anchor >= len(txt):
+                    self.select_clear()
+                    return
+                self.select_from(tid, self._drag_anchor)
+                self.select_to(tid, min(cur, len(txt) - 1))
+            else:
+                self.select_from(tid, self._drag_anchor)
+                self.select_to(tid, cur)
+        except tk.TclError:
+            pass
+
+    def _on_release(self, _e=None) -> None:
+        mode = self._press_mode
+        item = self._press_item
+        was_drag = self._dragging
+        self._press_mode = None
+        self._press_item = None
+        self._press_xy = None
+        self._dragging = False
+
+        if mode == "check":
+            self._hide_tip()
+            if _e is None or self._is_check_zone(_e.x):
+                self.panel._toggle(self.iid)
+            return
+        if mode == "text" and item in self._text_fields:
+            if was_drag:
+                # 拖拽划选结束：保留高亮选区，不触发勾选切换
+                return
+            info = self._text_fields[item]
+            self._active_item = item
+            self._select_all_in_item(item)
+            self._copy_value(info["copy_value"], info["label"])
+
+    def _on_copy_shortcut(self, _e=None):
+        if self.copy_selection_or_active():
+            return "break"
+        return None
+
+    def build_context_menu(self, hit_item: int | None = None,
+                           sel_text: str | None = None) -> tk.Menu:
+        """构建行内右键快捷菜单（抽离构造，便于静默单测直接验证命令）。"""
+        _destroy_menu_safe(self._menu)
+        menu = tk.Menu(self, tearoff=0)
+        sel = self.get_selected_text() if sel_text is None else sel_text
+        hit_info = self._text_fields.get(hit_item) if hit_item is not None else None
+        added_top = False
+        if sel:
+            try:
+                sel_item = self.select_item()
+            except tk.TclError:
+                sel_item = None
+            sel_info = self._text_fields.get(sel_item) if sel_item else None
+            if sel_info and sel == sel_info["display"]:
+                val_to_copy = sel_info["copy_value"]
+                lbl = sel_info["label"]
+            else:
+                val_to_copy = sel
+                lbl = ""
+            menu.add_command(
+                label=f"复制选中文字（{_copy_preview(sel, 18)}）",
+                command=lambda v=val_to_copy, l=lbl: self._copy_value(v, l),
+            )
+            added_top = True
+        if hit_info is not None:
+            menu.add_command(
+                label=f"复制当前项（{hit_info['label']}）",
+                command=lambda v=hit_info["copy_value"], l=hit_info["label"]: self._copy_value(v, l),
+            )
+            added_top = True
+        if added_top:
+            menu.add_separator()
+
+        e = self.it.goods or {}
+        kh_val = self.it.kuanhao or "-"
+        tb_val = e.get("光合商品ID") or "—"
+        dy_val = e.get("抖音商品ID") or "—"
+        status_full = self.status_full_text()
+        summary = self.row_summary_text()
+
+        menu.add_command(label="复制视频文件名",
+                         command=lambda v=self.it.name: self._copy_value(v, "视频文件名"))
+        menu.add_command(label="复制完整视频路径",
+                         command=lambda v=self.it.abs_path: self._copy_value(v, "视频路径"))
+        menu.add_command(label="复制款号",
+                         command=lambda v=kh_val: self._copy_value(v, "款号"))
+        menu.add_command(label="复制光合商品ID",
+                         command=lambda v=tb_val: self._copy_value(v, "光合商品ID"))
+        menu.add_command(label="复制抖音商品ID",
+                         command=lambda v=dy_val: self._copy_value(v, "抖音商品ID"))
+        menu.add_command(label="复制状态与完整说明",
+                         command=lambda v=status_full: self._copy_value(v, "状态说明"))
+        menu.add_command(label="复制整行摘要（制表符分隔）",
+                         command=lambda v=summary: self._copy_value(v, "整行摘要"))
+
+        menu.add_separator()
+        miss_khs = self._missed_kuanhaos()
+        if miss_khs:
+            menu.add_command(
+                label=f"复制全部未命中款号（去重，{len(miss_khs)} 个）",
+                command=self._copy_missed_kuanhaos,
+            )
+        else:
+            menu.add_command(label="复制全部未命中款号（无）", state="disabled")
+
+        menu.add_separator()
+        on = bool(self.panel.checked.get(self.iid))
+        menu.add_command(
+            label="取消勾选此行" if on else "勾选此行",
+            command=lambda: self.panel._toggle(self.iid),
+        )
+        self._menu = menu
+        return menu
+
+    def _on_right_click(self, e) -> None:
+        self._hide_tip()
+        hit = self._hit_text_item(e.x, e.y)
+        menu = self.build_context_menu(hit_item=hit)
+        _popup_menu_safe(menu, e.x_root, e.y_root)
+
+    def _click(self, _e=None):
+        """向后兼容入口：无参调用时直接切勾选；有事件时按坐标区分勾选区与文字区。"""
+        self._hide_tip()
+        if _e is None:
+            self.panel._toggle(self.iid)
+            return
+        if self._is_check_zone(_e.x):
+            self.panel._toggle(self.iid)
+            return
+        hit = self._hit_text_item(_e.x, _e.y)
+        if hit in self._text_fields:
+            self._clear_other_selections()
+            self._active_item = hit
+            self._select_all_in_item(hit)
+            info = self._text_fields[hit]
+            self._copy_value(info["copy_value"], info["label"])
 
 
 # ==================================================================== 第 4 步

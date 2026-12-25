@@ -341,20 +341,41 @@ class Chip(tk.Canvas):
 
     def __init__(self, master, text: str = "", kind: str = "plain", h: int = 30,
                  fs: float = 12, dot: bool = False, bg: str = CARD, padx: int = 11,
-                 command=None, **kw):
+                 command=None, copy_handler=None, **kw):
         self._fs = f(fs)
         w = text_w(text, self._fs) + padx * 2 + (13 if dot else 0)
+        if copy_handler is not None:
+            kw.setdefault("selectbackground", "#CFE2FF")
+            kw.setdefault("selectforeground", TEXT)
+            kw.setdefault("selectborderwidth", 0)
         super().__init__(master, bg=bg, highlightthickness=0, bd=0, width=w,
                          height=h, **kw)
         self._text, self._kind, self._h = text, kind, h
         self._dot, self._padx, self._cmd = dot, padx, command
+        self._copy_handler = copy_handler
+        self._text_id: int | None = None
         self._hover = False
+        self._drag_xy: tuple[int, int] | None = None
+        self._drag_anchor: int = 0
+        self._dragging = False
+        self._menu: tk.Menu | None = None
         self.bind("<Configure>", lambda e: self._draw())
         if command:
             self.configure(cursor="hand2")
             self.bind("<Button-1>", lambda e: self._cmd())
             self.bind("<Enter>", self._enter)
             self.bind("<Leave>", self._leave)
+        elif copy_handler is not None:
+            self.configure(cursor="xterm")
+            self.bind("<ButtonPress-1>", self._copy_press)
+            self.bind("<B1-Motion>", self._copy_drag)
+            self.bind("<ButtonRelease-1>", self._copy_release)
+            self.bind("<Button-3>", self._copy_right_click)
+            self.bind("<Control-c>", self._copy_shortcut)
+            self.bind("<Control-C>", self._copy_shortcut)
+
+    def text(self) -> str:
+        return self._text
 
     def _enter(self, _e=None):
         self._hover = True
@@ -366,6 +387,7 @@ class Chip(tk.Canvas):
 
     def _draw(self):
         self.delete("all")
+        self._text_id = None
         fill, line, fg, dotc = self.PAL[self._kind]
         W = self.winfo_width() or (text_w(self._text, self._fs) + self._padx * 2)
         H = self._h
@@ -375,7 +397,114 @@ class Chip(tk.Canvas):
         if self._dot and dotc:
             self.create_oval(x, cy - 3.5, x + 7, cy + 3.5, fill=dotc, outline=dotc)
             x += 13
-        self.create_text(x, cy, text=self._text, anchor="w", fill=fg, font=self._fs)
+        self._text_id = self.create_text(x, cy, text=self._text, anchor="w",
+                                         fill=fg, font=self._fs, tags=("chip_text",))
+
+    def get_selected_text(self) -> str:
+        try:
+            item = self.select_item()
+            if not item:
+                return ""
+            txt = self.itemcget(item, "text")
+            if not txt:
+                return ""
+            first = self.index(item, "sel.first")
+            last = self.index(item, "sel.last")
+            if first > last or first >= len(txt):
+                return ""
+            return txt[first:min(last + 1, len(txt))]
+        except tk.TclError:
+            return ""
+
+    def _copy_press(self, e):
+        if self._text_id is None:
+            return
+        self._drag_xy = (e.x, e.y)
+        self._dragging = False
+        try:
+            self.select_clear()
+            self._drag_anchor = self.index(self._text_id, f"@{int(e.x)},{int(e.y)}")
+            self.focus_set()
+        except tk.TclError:
+            self._drag_anchor = 0
+
+    def _copy_drag(self, e):
+        if self._text_id is None or self._drag_xy is None:
+            return
+        if not self._dragging and abs(e.x - self._drag_xy[0]) < 3 and abs(e.y - self._drag_xy[1]) < 3:
+            return
+        self._dragging = True
+        try:
+            txt = self.itemcget(self._text_id, "text")
+            if not txt:
+                return
+            cur = self.index(self._text_id, f"@{int(e.x)},{int(e.y)}")
+            if cur >= self._drag_anchor:
+                if self._drag_anchor >= len(txt):
+                    self.select_clear()
+                    return
+                self.select_from(self._text_id, self._drag_anchor)
+                self.select_to(self._text_id, min(cur, len(txt) - 1))
+            else:
+                self.select_from(self._text_id, self._drag_anchor)
+                self.select_to(self._text_id, cur)
+        except tk.TclError:
+            pass
+
+    def _copy_release(self, _e=None):
+        was_drag = self._dragging
+        self._drag_xy = None
+        self._dragging = False
+        if was_drag:
+            return
+        if self._text_id is not None and self._text:
+            try:
+                self.select_from(self._text_id, 0)
+                self.select_to(self._text_id, len(self._text) - 1)
+            except tk.TclError:
+                pass
+        if self._copy_handler is not None and self._text:
+            self._copy_handler(self._text, "统计")
+
+    def _copy_shortcut(self, _e=None):
+        if self._copy_handler is None:
+            return None
+        val = self.get_selected_text() or self._text
+        if val:
+            self._copy_handler(val, "")
+            return "break"
+        return None
+
+    def build_copy_menu(self) -> tk.Menu:
+        if self._menu is not None:
+            try:
+                self._menu.destroy()
+            except tk.TclError:
+                pass
+        menu = tk.Menu(self, tearoff=0)
+        sel = self.get_selected_text()
+        if sel and sel != self._text and self._copy_handler is not None:
+            menu.add_command(label="复制选中文字",
+                             command=lambda t=sel: self._copy_handler(t, ""))
+        if self._text and self._copy_handler is not None:
+            menu.add_command(label="复制统计文字",
+                             command=lambda t=self._text: self._copy_handler(t, "统计"))
+        self._menu = menu
+        return menu
+
+    def _copy_right_click(self, e):
+        if self._copy_handler is None or not self._text:
+            return
+        menu = self.build_copy_menu()
+        try:
+            menu.tk_popup(e.x_root, e.y_root)
+        except tk.TclError:
+            pass
+        finally:
+            try:
+                menu.grab_release()
+            except tk.TclError:
+                pass
 
     def set(self, text: str = None, kind: str = None):
         if text is not None:
@@ -543,14 +672,40 @@ class ListHead(tk.Canvas):
     """列表表头：圆角 9 的浅灰条，列宽与行完全一致。"""
 
     def __init__(self, master, cols: list[tuple[str, int]], h: int = 32,
-                 bg: str = CARD, padx: int = 14, gap: int = 8, **kw):
+                 bg: str = CARD, padx: int = 14, gap: int = 8,
+                 copy_handler=None, **kw):
+        if copy_handler is not None:
+            kw.setdefault("selectbackground", "#CFE2FF")
+            kw.setdefault("selectforeground", TEXT)
+            kw.setdefault("selectborderwidth", 0)
         super().__init__(master, bg=bg, highlightthickness=0, bd=0, height=h, **kw)
         self._cols, self._pad, self._gap, self._labels = cols, padx, gap, []
+        self._text_items: dict[int, tuple[str, float, float]] = {}
+        self._copy_handler = copy_handler
+        self._press_item: int | None = None
+        self._drag_xy: tuple[int, int] | None = None
+        self._drag_anchor: int = 0
+        self._dragging = False
+        self._active_item: int | None = None
+        self._menu: tk.Menu | None = None
         self.bind("<Configure>", lambda e: self._draw())
+        if copy_handler is not None:
+            self.bind("<Motion>", self._on_motion)
+            self.bind("<ButtonPress-1>", self._on_press)
+            self.bind("<B1-Motion>", self._on_drag)
+            self.bind("<ButtonRelease-1>", self._on_release)
+            self.bind("<Button-3>", self._on_right_click)
+            self.bind("<Control-c>", self._on_copy_shortcut)
+            self.bind("<Control-C>", self._on_copy_shortcut)
 
     def _draw(self):
         self.delete("all")
         self._labels = []
+        self._text_items = {}
+        self._active_item = None
+        self._press_item = None
+        self._drag_xy = None
+        self._dragging = False
         W, H = self.winfo_width(), self.winfo_height()
         if W < 20:
             return
@@ -562,10 +717,156 @@ class ListHead(tk.Canvas):
         x = self._pad
         for text, w in self._cols:
             ww = w or auto_w
-            self.create_text(x, H / 2, text=text, anchor="w", fill=HEAD_FG,
-                             font=f(11, "bold"))
+            tid = self.create_text(x, H / 2, text=text, anchor="w", fill=HEAD_FG,
+                                   font=f(11, "bold"), tags=("head_text",))
             self._labels.append((text, x, ww))
+            self._text_items[tid] = (text, x, x + ww)
             x += ww + self._gap
+
+    def _hit_text_item(self, x: float, y: float) -> int | None:
+        for tid, (_text, x1, x2) in self._text_items.items():
+            try:
+                bb = self.bbox(tid)
+            except tk.TclError:
+                bb = None
+            if bb is not None:
+                if bb[0] - 4 <= x <= bb[2] + 6 and bb[1] - 4 <= y <= bb[3] + 4:
+                    return tid
+            elif x1 <= x <= x2:
+                return tid
+        return None
+
+    def get_selected_text(self) -> str:
+        try:
+            item = self.select_item()
+            if not item:
+                return ""
+            txt = self.itemcget(item, "text")
+            if not txt:
+                return ""
+            first = self.index(item, "sel.first")
+            last = self.index(item, "sel.last")
+            if first > last or first >= len(txt):
+                return ""
+            return txt[first:min(last + 1, len(txt))]
+        except tk.TclError:
+            return ""
+
+    def _on_motion(self, e):
+        hit = self._hit_text_item(e.x, e.y)
+        try:
+            self.configure(cursor="xterm" if hit is not None else "")
+        except tk.TclError:
+            pass
+
+    def _on_press(self, e):
+        hit = self._hit_text_item(e.x, e.y)
+        self._press_item = hit
+        self._active_item = hit
+        self._drag_xy = (e.x, e.y) if hit is not None else None
+        self._dragging = False
+        try:
+            self.select_clear()
+        except tk.TclError:
+            pass
+        if hit is not None:
+            try:
+                self._drag_anchor = self.index(hit, f"@{int(e.x)},{int(e.y)}")
+                self.focus_set()
+            except tk.TclError:
+                self._drag_anchor = 0
+
+    def _on_drag(self, e):
+        if self._press_item is None or self._drag_xy is None:
+            return
+        if not self._dragging and abs(e.x - self._drag_xy[0]) < 3 and abs(e.y - self._drag_xy[1]) < 3:
+            return
+        self._dragging = True
+        try:
+            txt = self.itemcget(self._press_item, "text")
+            if not txt:
+                return
+            cur = self.index(self._press_item, f"@{int(e.x)},{int(e.y)}")
+            if cur >= self._drag_anchor:
+                if self._drag_anchor >= len(txt):
+                    self.select_clear()
+                    return
+                self.select_from(self._press_item, self._drag_anchor)
+                self.select_to(self._press_item, min(cur, len(txt) - 1))
+            else:
+                self.select_from(self._press_item, self._drag_anchor)
+                self.select_to(self._press_item, cur)
+        except tk.TclError:
+            pass
+
+    def _on_release(self, _e=None):
+        item = self._press_item
+        was_drag = self._dragging
+        self._press_item = None
+        self._drag_xy = None
+        self._dragging = False
+        if was_drag or item is None:
+            return
+        meta = self._text_items.get(item)
+        if not meta:
+            return
+        text = meta[0]
+        if text:
+            try:
+                self.select_from(item, 0)
+                self.select_to(item, len(text) - 1)
+            except tk.TclError:
+                pass
+            if self._copy_handler is not None:
+                self._copy_handler(text, "表头")
+
+    def _on_copy_shortcut(self, _e=None):
+        if self._copy_handler is None:
+            return None
+        val = self.get_selected_text()
+        if not val and self._active_item in self._text_items:
+            val = self._text_items[self._active_item][0]
+        if val:
+            self._copy_handler(val, "")
+            return "break"
+        return None
+
+    def build_copy_menu(self, hit_item: int | None = None) -> tk.Menu:
+        if self._menu is not None:
+            try:
+                self._menu.destroy()
+            except tk.TclError:
+                pass
+        menu = tk.Menu(self, tearoff=0)
+        sel = self.get_selected_text()
+        if sel and self._copy_handler is not None:
+            menu.add_command(label="复制选中文字",
+                             command=lambda t=sel: self._copy_handler(t, ""))
+        if hit_item in self._text_items and self._copy_handler is not None:
+            col_txt = self._text_items[hit_item][0]
+            menu.add_command(label=f"复制列标题（{col_txt}）",
+                             command=lambda t=col_txt: self._copy_handler(t, "表头"))
+        all_cols = "\t".join(t for t, _w in self._cols if t)
+        if all_cols and self._copy_handler is not None:
+            menu.add_command(label="复制全部表头",
+                             command=lambda t=all_cols: self._copy_handler(t, "全部表头"))
+        self._menu = menu
+        return menu
+
+    def _on_right_click(self, e):
+        if self._copy_handler is None:
+            return
+        hit = self._hit_text_item(e.x, e.y)
+        menu = self.build_copy_menu(hit_item=hit)
+        try:
+            menu.tk_popup(e.x_root, e.y_root)
+        except tk.TclError:
+            pass
+        finally:
+            try:
+                menu.grab_release()
+            except tk.TclError:
+                pass
 
 
 # ---------------------------------------------------------------- 滚动容器
