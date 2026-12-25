@@ -203,6 +203,7 @@ class TaobaoSourceAndPlanTests(unittest.TestCase):
             "link": "https://item/1",
             "cat": "童装/毛衣",
             "pic": "https://img/1.jpg",
+            "title": "",
         })
 
         # 3) 旧 5 列无标准表头兼容回退（0/1/2/3/4）

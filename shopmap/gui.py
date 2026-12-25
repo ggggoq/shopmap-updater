@@ -19,7 +19,9 @@ MAP_TABLE_URL = ("https://alidocs.dingtalk.com/i/nodes/2Amq4vjg89ya0wz4TYp29R548
                  "?iframeQuery=entrance%3Ddata%26sheetId%3DogdbxPX")
 TAOBAO_SOURCE_HINT = (
     "淘宝源表必含两列表头：「商品ID」「商家编码」（= 货号），按表头名自动识别；"
-    "其余列（链接、类目、主图、标题等）可留空或省略。"
+    "其余列（链接、类目、主图、标题等）可留空或省略。\n"
+    "入表规则：淘宝源表全部商品均会入表，抖店有对应会自动填入抖音商品ID，"
+    "暂无对应则抖音列留空待补充（后续抖店上架后再更新自动补齐）。"
 )
 
 
@@ -52,7 +54,7 @@ class MapStep:
 
         self.card = T.Card(app.stage, pad=0, shadow=False)
         head, act = T.panel_head(self.card.body, "第 2 步", "更新商品对照表",
-                                 "抓抖店目录 + 读淘宝源表 → 增量维护「商品对应表」")
+                                 "淘宝全量入表，抖店有则自动填抖音ID，暂无则留空待补充")
         T.Btn(act, "跳过这一步（只发光合不需要）", self._skip).pack(side="left", padx=(0, 8))
         self.btn_run = T.Btn(act, "开始更新 →", self._start, kind="primary")
         self.btn_run.pack(side="left")
@@ -244,7 +246,9 @@ class MapStep:
                          progress=lambda pct, msg: self.q.put(("progress", (pct, msg))),
                          log=lambda m: self.q.put(("log", m)),
                          dry_run=dry)
-            summary = (f"新增 {len(rep['adds'])} 行 · 更新 {len(rep['updates'])} 行 · "
+            tb_only = sum(1 for a in rep["adds"] if a.get("tb") and not a.get("dy"))
+            add_note = f"（其中仅淘宝待补抖音ID {tb_only} 行）" if tb_only else ""
+            summary = (f"新增 {len(rep['adds'])} 行{add_note} · 更新 {len(rep['updates'])} 行 · "
                        f"需人工指定 {len(rep['pending_manual'])} 个 · "
                        f"用时 {rep['seconds']} 秒" + ("（演练模式，未写表）" if dry else ""))
             self.q.put(("log", ""))

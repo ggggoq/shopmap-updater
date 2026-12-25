@@ -4,12 +4,15 @@
 
 更新语义（本程序最重要的约定，不要改）：
 1. **只新增、只更新，绝不删除**。表里的行是人工审过的资产，程序无权删。
-2. **只自动改"自动命中"的行**。凡是「多ID区分依据」写着"人工指定"的行，
+2. **淘宝源表全量入表**：淘宝有的商品都应进入对照表——抖店唯一命中则同时写入抖音ID，
+   抖店暂无则先写光合商品ID、抖音列留空待补充（后续抖店上架后再更新自动补齐）；
+   已有行绝不因抖店缺失而清空原有抖音ID。
+3. **只自动改"自动命中"的行**。凡是「多ID区分依据」写着"人工指定"且已有抖音ID的行，
    哪怕源数据变了也**只提示、不自动改**——因为那是你手动选过的。
-3. **同货号多个抖音ID（撞车）一律不自动选**：
-   - 表里已有该款号 → 保留你之前指定的那个，只在报告里提醒
-   - 表里没有 → 不写入，列入「需人工指定」清单，等你选
-4. 源数据里消失的款号（可能已下架）→ 只报告，不删除。
+4. **同货号多个抖音ID（撞车）一律不自动选**：
+   - 表里已有且已指定抖音ID → 保留原抖音ID，列入撞车已指定（必要时补光合ID）
+   - 表里没有（或抖音列仍空） → 若淘宝有则先写入光合商品ID、抖音列留空，同时列入「需人工指定」清单等你选
+5. 源数据里消失的款号（可能已下架）→ 只报告，不删除。
 """
 from __future__ import annotations
 
@@ -74,6 +77,8 @@ def _detect_taobao_columns(header: tuple) -> dict[str, int]:
     link = _find(("商品链接", "宝贝链接"), ("商品链接", "宝贝链接", "链接"))
     cat = _find(("淘宝类目", "类目"), ("淘宝类目", "类目"))
     pic = _find(("1:1主图", "1:1主图1", "主图"), ("1:1主图", "主图"))
+    title = _find(("商品标题", "宝贝标题", "标题"), ("商品标题", "宝贝标题", "标题"))
+    sku = _find(("sku id", "skuid", "sku编号", "sku编码"), ("sku id", "skuid"))
 
     if tb is not None:
         cols["tb"] = tb
@@ -85,15 +90,21 @@ def _detect_taobao_columns(header: tuple) -> dict[str, int]:
         cols["cat"] = cat
     if pic is not None:
         cols["pic"] = pic
+    if title is not None:
+        cols["title"] = title
+    if sku is not None:
+        cols["sku"] = sku
     return cols
 
 
 def read_taobao_source(xlsx: Path) -> dict:
-    """读淘宝源表 → {归一款号: {"tb": 商品ID, "link":…, "cat":…, "pic":…}}
+    """读淘宝源表 → {归一款号: {"tb": 商品ID, "link":…, "cat":…, "pic":…, "title":…}}
 
     优先按第 1 行表头自动识别列（兼容新版 4 列 `[商品ID, 1:1主图1, 标题, 商家编码]`
     与任意列序）；若第 1 行未命中标准表头且列数 >= 5，向后兼容旧 5 列位置
     （商品ID | 商品链接 | 淘宝类目 | 1:1主图 | 商家编码）。
+    若源表包含「SKU ID」列且存在 SKU ID 为空的商品主行（一口价/SPU 行），
+    则仅提取商品主行，避免把尺码/颜色级 SKU 编码（如 AF97104230120）误写入商品对应表。
     无法识别有效表头或解析出 0 个有效货号时抛出 ValueError，避免静默漏写淘宝 ID。
     同一商家编码有多行时取第一条。
     """
@@ -117,8 +128,12 @@ def read_taobao_source(xlsx: Path) -> dict:
             link_idx = cols.get("link")
             cat_idx = cols.get("cat")
             pic_idx = cols.get("pic")
+            title_idx = cols.get("title")
+            sku_idx = cols.get("sku")
         elif not cols and len(header) >= 5:
             tb_idx, link_idx, cat_idx, pic_idx, code_idx = 0, 1, 2, 3, 4
+            title_idx = None
+            sku_idx = None
         else:
             missing = []
             if "tb" not in cols:
@@ -131,6 +146,7 @@ def read_taobao_source(xlsx: Path) -> dict:
             )
 
         out: dict[str, dict] = {}
+        fallback_out: dict[str, dict] = {}
         for row in row_iter:
             if not row:
                 continue
@@ -138,14 +154,23 @@ def read_taobao_source(xlsx: Path) -> dict:
             if not tb_id:
                 continue
             code = norm(_cell_str(row, code_idx))
-            if not code or code in out:
+            if not code:
                 continue
-            out[code] = {
+            rec = {
                 "tb": tb_id,
                 "link": _cell_str(row, link_idx),
                 "cat": _cell_str(row, cat_idx),
                 "pic": _cell_str(row, pic_idx),
+                "title": _cell_str(row, title_idx),
             }
+            if sku_idx is not None and _cell_str(row, sku_idx):
+                if code not in fallback_out:
+                    fallback_out[code] = rec
+                continue
+            if code not in out:
+                out[code] = rec
+        if not out and fallback_out:
+            out = fallback_out
         if not out:
             raise ValueError(
                 f"淘宝源表未解析出任何有效货号（0 条），请检查表头与「商家编码」列是否为空；"
@@ -206,9 +231,13 @@ def build_plan(taobao: dict, catalog: dict, current: dict) -> dict:
     adds, updates, manual_changed = [], [], []
     pending_manual, kept_manual, unchanged, missing = [], [], [], []
 
-    for code, cands in sorted(catalog.items()):
-        tb_id = taobao.get(code, {}).get("tb", "")
+    for code in sorted(set(taobao) | set(catalog)):
+        tb_info = taobao.get(code) or {}
+        tb_id = tb_info.get("tb", "")
+        tb_title = tb_info.get("title", "")
+        cands = catalog.get(code) or []
         cur = current.get(code)
+
         if len(cands) == 1:
             best = cands[0]
             if cur is None:
@@ -218,31 +247,118 @@ def build_plan(taobao: dict, catalog: dict, current: dict) -> dict:
                 note = AUTO_NOTE
                 if not tb_id:
                     note = AUTO_NOTE + "-抖店唯一命中（淘宝无对应商品，光合暂不可发）"
-                adds.append({"kh": code, "tb": tb_id, "dy": best["id"],
-                             "title": best["title"], "xhc": "", "note": note})
+                adds.append({
+                    "kh": code,
+                    "tb": tb_id,
+                    "dy": best["id"],
+                    "title": best["title"] or tb_title,
+                    "xhc": "",
+                    "note": note,
+                })
             elif cur["dy"] != best["id"]:
-                if cur["manual"]:
-                    manual_changed.append({"kh": code, "old": cur["dy"], "new": best["id"],
-                                           "cands": [c["id"] for c in cands]})
+                if cur["manual"] and cur["dy"]:
+                    manual_changed.append({
+                        "kh": code,
+                        "old": cur["dy"],
+                        "new": best["id"],
+                        "cands": [c["id"] for c in cands],
+                    })
                 else:
-                    updates.append({"recordId": cur["recordId"], "kh": code,
-                                    "tb": tb_id or cur["tb"], "dy": best["id"],
-                                    "title": best["title"] or cur["title"], "note": AUTO_NOTE})
+                    eff_tb = tb_id or cur["tb"]
+                    note = AUTO_NOTE
+                    if not eff_tb:
+                        note = AUTO_NOTE + "-抖店唯一命中（淘宝无对应商品，光合暂不可发）"
+                    updates.append({
+                        "recordId": cur["recordId"],
+                        "kh": code,
+                        "tb": eff_tb,
+                        "dy": best["id"],
+                        "title": best["title"] or cur["title"] or tb_title,
+                        "note": note,
+                    })
             elif not cur["manual"] and not cur["tb"] and tb_id:
-                updates.append({"recordId": cur["recordId"], "kh": code,
-                                "tb": tb_id, "dy": cur["dy"],
-                                "title": best["title"] or cur["title"], "note": AUTO_NOTE})
+                updates.append({
+                    "recordId": cur["recordId"],
+                    "kh": code,
+                    "tb": tb_id,
+                    "dy": cur["dy"],
+                    "title": best["title"] or cur["title"] or tb_title,
+                    "note": AUTO_NOTE,
+                })
             else:
                 unchanged.append(code)
-        else:
+        elif len(cands) > 1:
             ids = [c["id"] for c in cands]
+            pm_entry = {
+                "kh": code,
+                "tb": tb_id or (cur["tb"] if cur else ""),
+                "cands": [
+                    {
+                        "id": c["id"],
+                        "title": c["title"],
+                        "price": c["price"],
+                        "sell": c["sell"],
+                        "pic": c["pic"],
+                    }
+                    for c in cands
+                ],
+            }
             if cur is None:
-                pending_manual.append({
-                    "kh": code, "tb": tb_id,
-                    "cands": [{"id": c["id"], "title": c["title"], "price": c["price"],
-                                "sell": c["sell"], "pic": c["pic"]} for c in cands]})
+                if tb_id:
+                    adds.append({
+                        "kh": code,
+                        "tb": tb_id,
+                        "dy": "",
+                        "title": tb_title,
+                        "xhc": "",
+                        "note": AUTO_NOTE + "-抖店多ID撞车（抖音ID待人工指定）",
+                    })
+                pending_manual.append(pm_entry)
+            elif not cur["dy"]:
+                pending_manual.append(pm_entry)
+                if not cur["manual"] and not cur["tb"] and tb_id:
+                    updates.append({
+                        "recordId": cur["recordId"],
+                        "kh": code,
+                        "tb": tb_id,
+                        "dy": "",
+                        "title": cur["title"] or tb_title,
+                        "note": cur["note"] or (AUTO_NOTE + "-抖店多ID撞车（抖音ID待人工指定）"),
+                    })
             else:
                 kept_manual.append({"kh": code, "dy": cur["dy"], "cands": ids})
+                if not cur["manual"] and not cur["tb"] and tb_id:
+                    updates.append({
+                        "recordId": cur["recordId"],
+                        "kh": code,
+                        "tb": tb_id,
+                        "dy": cur["dy"],
+                        "title": cur["title"] or tb_title,
+                        "note": cur["note"],
+                    })
+        else:
+            # 淘宝有、抖店暂无：全量入表，抖音列留空待补充；已有行绝不清空原有抖音ID。
+            if cur is None:
+                if tb_id:
+                    adds.append({
+                        "kh": code,
+                        "tb": tb_id,
+                        "dy": "",
+                        "title": tb_title,
+                        "xhc": "",
+                        "note": AUTO_NOTE + "-仅淘宝有（抖店暂无，抖音ID待补充）",
+                    })
+            elif not cur["manual"] and not cur["tb"] and tb_id:
+                updates.append({
+                    "recordId": cur["recordId"],
+                    "kh": code,
+                    "tb": tb_id,
+                    "dy": cur["dy"],
+                    "title": cur["title"] or tb_title,
+                    "note": cur["note"],
+                })
+            else:
+                unchanged.append(code)
 
     for code in current:
         if code not in catalog and code not in taobao:
@@ -313,7 +429,9 @@ def update(taobao_xlsx: Path, *, progress=None, log=None, dry_run: bool = False)
         catalog = read_catalog()
         say(f"抖店目录：{sum(len(v) for v in catalog.values())} 个商品 / {len(catalog)} 个货号")
         plan = build_plan(taobao, catalog, current)
-        say(f"计划：新增 {len(plan['adds'])}，更新 {len(plan['updates'])}，"
+        tb_only_adds = sum(1 for a in plan["adds"] if a["tb"] and not a["dy"])
+        say(f"计划：新增 {len(plan['adds'])}（其中仅淘宝待补抖音ID {tb_only_adds} 个），"
+            f"更新 {len(plan['updates'])}，"
             f"需人工指定 {len(plan['pending_manual'])}，"
             f"人工指定行有变动 {len(plan['manual_changed'])}，"
             f"撞车但已指定 {len(plan['kept_manual'])}，未变 {len(plan['unchanged'])}")
