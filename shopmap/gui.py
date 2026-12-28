@@ -259,7 +259,7 @@ class MapStep:
                 self.q.put(("log", f"  需人工指定 {pm['kh']} → 候选 {ids}"))
             self.q.put(("log", f"明细日志：{log_dir() / 'product_map_update.log'}", "dim"))
             self.q.put(("adds", (len(rep["adds"]), dry)))
-            self.q.put(("done", None))
+            self.q.put(("done", rep))
         except Exception as exc:  # noqa: BLE001
             self.q.put(("log", f"❌ {type(exc).__name__}: {exc}", "no"))
             self.q.put(("error", exc))
@@ -288,7 +288,16 @@ class MapStep:
                     self.btn_run.set_text("下一步 →")
                     self.btn_run.set_command(lambda: self.app.after_step(2, 3))
                     self.app.status_done("对照表更新完成")
-                    self._load_counts()
+                    if isinstance(payload, dict):
+                        n_src = payload.get("src_count")
+                        n_map = payload.get("after")
+                        n_cat = None
+                        try:
+                            from . import material_importer as mi
+                            n_cat = len(mi.catalog_pics(auto_fetch=False) or {})
+                        except Exception:
+                            n_cat = None
+                        self._apply_counts(n_src, n_map, n_cat)
                 elif kind == "error":
                     self.running = False
                     self.btn_run.state(["!disabled"])

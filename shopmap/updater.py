@@ -22,7 +22,7 @@ from pathlib import Path
 
 from . import dws_client as dws
 from . import map_client as pmc
-from .settings import MANUAL_PREFIX, MAP_FIELD, log_dir, work_dir
+from .settings import MANUAL_PREFIX, MAP_FIELD, MAP_TABLE_ID, log_dir, work_dir
 
 DATA_DIR = work_dir()
 UPDATE_LOG = log_dir() / "product_map_update.log"
@@ -181,10 +181,9 @@ def read_taobao_source(xlsx: Path) -> dict:
         wb.close()
 
 
-def read_current_map() -> dict:
-    """读现有「商品对应表」→ {归一款号: {recordId, tb, dy, title, xhc, note, manual}}"""
+def _parse_map_rows(rows: list[dict]) -> dict:
     out: dict[str, dict] = {}
-    for row in pmc.read_rows_raw():
+    for row in rows:
         cells = row.get("cells") or {}
         kh = dws.cell_to_text(cells.get(MAP_FIELD["款号"])).strip()
         if not kh:
@@ -201,6 +200,14 @@ def read_current_map() -> dict:
             "manual": note.startswith(MANUAL_PREFIX),
         }
     return out
+
+
+def read_current_map(*, prime_cache: bool = False) -> dict:
+    """读现有「商品对应表」→ {归一款号: {recordId, tb, dy, title, xhc, note, manual}}"""
+    rows = pmc.read_rows_raw()
+    if prime_cache:
+        pmc.prime_cache_from_rows(rows)
+    return _parse_map_rows(rows)
 
 
 def read_catalog(catalog_csv: Path | None = None) -> dict:
@@ -447,11 +454,17 @@ def update(taobao_xlsx: Path, *, progress=None, log=None, dry_run: bool = False)
             try:
                 for start in range(0, len(rows), dws.WRITE_CHUNK):
                     checkpoint()
-                    res = pmc.write_map_rows(rows[start:start + dws.WRITE_CHUNK], allow_write=True)
+                    batch_rows = rows[start:start + dws.WRITE_CHUNK]
+                    res = pmc.write_map_rows(batch_rows, allow_write=True)
                     wrote_any = True
                     written += res.get("written", 0)
-                    # 保留既有只读核对路径，退出不能跳过刚提交组的读回。
-                    read_current_map()
+                    # 仅按本批实际写入的 recordId 做 O(1) 精准窄读回核对，消除每 20 行扫全表的 O(N²) 瓶颈，
+                    # 同时保持退出不能跳过刚提交组读回的契约。
+                    created_ids = [str(x) for x in (res.get("created_ids") or []) if x]
+                    updated_ids = [str(r["recordId"]) for r in batch_rows if r.get("recordId")]
+                    batch_ids = list(dict.fromkeys([*created_ids, *updated_ids]))
+                    if batch_ids:
+                        dws.read_records(batch_ids, field_ids=pmc.MAP_READ_FIELDS, table_id=MAP_TABLE_ID)
                     say(f"已写入 {written}/{len(rows)} 行")
             finally:
                 if wrote_any:
@@ -468,13 +481,14 @@ def update(taobao_xlsx: Path, *, progress=None, log=None, dry_run: bool = False)
             say(f"需人工指定的清单已写出：{PENDING_CSV}")
 
         step(99, "读回核对…")
-        after = read_current_map()
+        after = read_current_map(prime_cache=True)
         say(f"更新后对照表：{len(after)} 个款号（更新前 {len(current)}）")
 
         step(100, "完成")
         report = {
             "ok": True, "seconds": round(time.time() - t0, 1),
             "before": len(current), "after": len(after),
+            "src_count": len(taobao),
             "adds": plan["adds"], "updates": plan["updates"],
             "pending_manual": plan["pending_manual"],
             "manual_changed": plan["manual_changed"],

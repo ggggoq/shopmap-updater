@@ -14,7 +14,7 @@ from . import executor as ex
 PF = ex.PLATFORMS["tmall"]
 MARKER = re.compile(re.escape(ex._SUBMIT_MARK) + r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}) \[([0-9a-f]{16})\]")
 RECHECK_INTERVAL_SEC = 30 * 60
-RECHECK_STARTUP_DELAY_SEC = 30.0
+RECHECK_STARTUP_DELAY_SEC = 180.0
 RECHECK_POST_PUBLISH_DELAY_SEC = 10.0
 RECHECK_MIN_GAP_SEC = 60.0
 
@@ -37,6 +37,14 @@ def _started(mark):
 
 def recheck_row(row, rows):
     rid = row["recordId"]
+    cells = row.get("cells") or {}
+    # 初筛只拉 3 列（workid/status/fail）；命中待复查行时按行号补拉全列再核对。
+    if ex.dws.MAIN_FIELD["标题"] not in cells and ex.dws.MAIN_FIELD["视频路径"] not in cells:
+        initial = dws_client.read_records([rid])
+        hydrated = next((r for r in initial if r.get("recordId") == rid), None)
+        if not hydrated or not pending(hydrated, datetime.now(ex.TZ8)):
+            return "行已更改，本轮跳过"
+        row.setdefault("cells", {}).update(hydrated.get("cells") or {})
     identity = ex.verification_identity(row)
     original_note = ex._cell(row, PF["fail"])
     mark = MARKER.search(original_note)
@@ -94,7 +102,7 @@ def _run_locked(state):
     with (log_dir() / "光合自动复查.log").open("a", encoding="utf-8") as log:
         now = datetime.now(ex.TZ8)
         try:
-            rows = ex.dws.read_rows()
+            rows = ex.dws.read_rows(field_ids=[PF["workid"], PF["status"], PF["fail"]])
             todo = [r for r in rows if pending(r, now)]
         except Exception as exc:
             print(f"{now:%F %R} 读取待核对队列失败：{exc}", file=log)

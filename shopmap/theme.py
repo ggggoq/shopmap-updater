@@ -162,6 +162,16 @@ def round_rect(cv: tk.Canvas, x1, y1, x2, y2, r, **kw):
     return cv.create_polygon(pts, smooth=True, **kw)
 
 
+def _alive(widget) -> bool:
+    """安全判断 Tk 组件是否仍存活（销毁途中 winfo_exists 可能返回 0 或抛 TclError）。"""
+    if widget is None:
+        return False
+    try:
+        return bool(widget.winfo_exists())
+    except tk.TclError:
+        return False
+
+
 # ---------------------------------------------------------------- 卡片
 class Card(tk.Frame):
     """白色圆角卡片：Canvas 画底，内容放进 `body`（透明感的同色 Frame）。"""
@@ -190,6 +200,8 @@ class Card(tk.Frame):
     def _sync_req(self, _e=None):
         if self._syncing:
             return
+        if not (_alive(self) and _alive(self.body)):
+            return
         self._syncing = True
         try:
             rh = self.body.winfo_reqheight() + self._pad * 2 + 2
@@ -199,6 +211,8 @@ class Card(tk.Frame):
                 cur = 0
             if rh > 4 and abs(rh - cur) > 1:
                 self.configure(height=rh)
+        except tk.TclError:
+            pass
         finally:
             self._syncing = False
 
@@ -206,33 +220,41 @@ class Card(tk.Frame):
         """换底色（结论卡绿/紫切换用）。"""
         self._fill = fill
         self._border = border or fill
-        try:
-            self.body.configure(bg=fill)
-        except Exception:
-            pass
+        if not _alive(self):
+            return
+        if _alive(self.body):
+            try:
+                self.body.configure(bg=fill)
+            except tk.TclError:
+                pass
         self._on_cfg()
 
     def _on_cfg(self, _e=None):
-        w, h = self.winfo_width(), self.winfo_height()
-        if w < 4 or h < 4:
+        if not (_alive(self) and _alive(self._cv)):
             return
-        self._cv.delete("shape")
-        if self._shadow:
-            # CSS 0 4px 16px rgba(23,25,45,.05)：Tk 没有模糊，用两层极淡的偏移近似
-            round_rect(self._cv, 3, 4, w - 2, h, self._r + 1,
-                       fill="#F4F5FA", outline="", tags=("shape",))
-            round_rect(self._cv, 2, 2, w - 2, h - 1, self._r,
-                       fill="#FAFAFD", outline="", tags=("shape",))
-        round_rect(self._cv, 0, 0, w - 1, h - 1, self._r, fill=self._fill,
-                   outline=self._border, tags=("shape",))
-        self._cv.tag_lower("shape")
-        if self._win is None:
+        try:
+            w, h = self.winfo_width(), self.winfo_height()
+            if w < 4 or h < 4:
+                return
+            self._cv.delete("shape")
+            if self._shadow:
+                # CSS 0 4px 16px rgba(23,25,45,.05)：Tk 没有模糊，用两层极淡的偏移近似
+                round_rect(self._cv, 3, 4, w - 2, h, self._r + 1,
+                           fill="#F4F5FA", outline="", tags=("shape",))
+                round_rect(self._cv, 2, 2, w - 2, h - 1, self._r,
+                           fill="#FAFAFD", outline="", tags=("shape",))
+            round_rect(self._cv, 0, 0, w - 1, h - 1, self._r, fill=self._fill,
+                       outline=self._border, tags=("shape",))
+            self._cv.tag_lower("shape")
+            if self._win is None:
+                return
+            p = self._pad + 1
+            self._cv.coords(self._win, p, p)
+            # 卡片外框正好 w×h，内容区 = w-2 / h-2（1px 边框）
+            self._cv.itemconfigure(self._win, width=max(1, w - 2 * p),
+                                   height=max(1, h - 2 * p))
+        except tk.TclError:
             return
-        p = self._pad + 1
-        self._cv.coords(self._win, p, p)
-        # 卡片外框正好 w×h，内容区 = w-2 / h-2（1px 边框）
-        self._cv.itemconfigure(self._win, width=max(1, w - 2 * p),
-                               height=max(1, h - 2 * p))
 
 
 # ---------------------------------------------------------------- 按钮
@@ -266,24 +288,29 @@ class Btn(tk.Canvas):
         self.configure(cursor="hand2")
 
     def _draw(self):
-        self.delete("all")
-        fill, line, fg, hfill, hline = self.KIND[self._kind]
-        if self._hover and self._enabled:
-            fill, line = hfill, hline or hfill
-        if not self._enabled:
-            fill = _mix(fill, CARD, 0.45) if fill != CARD else "#F7F7FA"
-            fg = _mix(fg, CARD, 0.55)
-        W = self.winfo_width() or (text_w(self._text, self._font) + self._pad * 2 + 2)
-        H = self._h
-        x1, y1, x2, y2 = 1, 1, max(3, W - 1), H
-        r = (y2 - y1) / 2
-        if self._kind in ("primary", "accent") and self._enabled:
-            glow = "#E4DEFF" if self._kind == "primary" else "#FFE3CC"
-            round_rect(self, x1, y1 + 2, x2, y2 + 2, r, fill=glow, outline=glow)
-        round_rect(self, x1, y1, x2, y2, r, fill=fill,
-                   outline=(line if self._kind in ("default", "ghost") and line else ""))
-        self.create_text((x1 + x2) / 2, (y1 + y2) / 2, text=self._text, fill=fg,
-                         font=self._font)
+        if not _alive(self):
+            return
+        try:
+            self.delete("all")
+            fill, line, fg, hfill, hline = self.KIND[self._kind]
+            if self._hover and self._enabled:
+                fill, line = hfill, hline or hfill
+            if not self._enabled:
+                fill = _mix(fill, CARD, 0.45) if fill != CARD else "#F7F7FA"
+                fg = _mix(fg, CARD, 0.55)
+            W = self.winfo_width() or (text_w(self._text, self._font) + self._pad * 2 + 2)
+            H = self._h
+            x1, y1, x2, y2 = 1, 1, max(3, W - 1), H
+            r = (y2 - y1) / 2
+            if self._kind in ("primary", "accent") and self._enabled:
+                glow = "#E4DEFF" if self._kind == "primary" else "#FFE3CC"
+                round_rect(self, x1, y1 + 2, x2, y2 + 2, r, fill=glow, outline=glow)
+            round_rect(self, x1, y1, x2, y2, r, fill=fill,
+                       outline=(line if self._kind in ("default", "ghost") and line else ""))
+            self.create_text((x1 + x2) / 2, (y1 + y2) / 2, text=self._text, fill=fg,
+                             font=self._font)
+        except tk.TclError:
+            return
 
     def _enter(self, _e=None):
         self._hover = True
@@ -304,12 +331,22 @@ class Btn(tk.Canvas):
                 self._enabled = False
             elif s == "!disabled":
                 self._enabled = True
-        self.configure(cursor="hand2" if self._enabled else "arrow")
+        if not _alive(self):
+            return
+        try:
+            self.configure(cursor="hand2" if self._enabled else "arrow")
+        except tk.TclError:
+            return
         self._draw()
 
     def set_text(self, text: str):
         self._text = text
-        self.configure(width=text_w(text, self._font) + self._pad * 2 + 2)
+        if not _alive(self):
+            return
+        try:
+            self.configure(width=text_w(text, self._font) + self._pad * 2 + 2)
+        except tk.TclError:
+            return
         self._draw()
 
     def set_kind(self, kind: str):
@@ -386,19 +423,24 @@ class Chip(tk.Canvas):
         self._draw()
 
     def _draw(self):
-        self.delete("all")
-        self._text_id = None
-        fill, line, fg, dotc = self.PAL[self._kind]
-        W = self.winfo_width() or (text_w(self._text, self._fs) + self._padx * 2)
-        H = self._h
-        round_rect(self, 1, 1, max(3, W - 1), H - 1, (H - 2) / 2, fill=fill, outline=line)
-        x = self._padx
-        cy = H / 2
-        if self._dot and dotc:
-            self.create_oval(x, cy - 3.5, x + 7, cy + 3.5, fill=dotc, outline=dotc)
-            x += 13
-        self._text_id = self.create_text(x, cy, text=self._text, anchor="w",
-                                         fill=fg, font=self._fs, tags=("chip_text",))
+        if not _alive(self):
+            return
+        try:
+            self.delete("all")
+            self._text_id = None
+            fill, line, fg, dotc = self.PAL[self._kind]
+            W = self.winfo_width() or (text_w(self._text, self._fs) + self._padx * 2)
+            H = self._h
+            round_rect(self, 1, 1, max(3, W - 1), H - 1, (H - 2) / 2, fill=fill, outline=line)
+            x = self._padx
+            cy = H / 2
+            if self._dot and dotc:
+                self.create_oval(x, cy - 3.5, x + 7, cy + 3.5, fill=dotc, outline=dotc)
+                x += 13
+            self._text_id = self.create_text(x, cy, text=self._text, anchor="w",
+                                             fill=fg, font=self._fs, tags=("chip_text",))
+        except tk.TclError:
+            return
 
     def get_selected_text(self) -> str:
         try:
@@ -511,8 +553,13 @@ class Chip(tk.Canvas):
             self._text = text
         if kind is not None:
             self._kind = kind
-        self.configure(width=text_w(self._text, self._fs) + self._padx * 2
-                       + (13 if self._dot else 0))
+        if not _alive(self):
+            return
+        try:
+            self.configure(width=text_w(self._text, self._fs) + self._padx * 2
+                           + (13 if self._dot else 0))
+        except tk.TclError:
+            return
         self._draw()
 
 
@@ -531,13 +578,18 @@ class Check(tk.Canvas):
         self.configure(cursor="hand2")
 
     def _draw(self):
-        self.delete("all")
-        if self._on:
-            round_rect(self, 0, 2, 15, 17, 4, fill=PRIMARY, outline=PRIMARY)
-            self.create_text(7.5, 9.5, text="✓", fill="#FFFFFF", font=f(9, "bold"))
-        else:
-            round_rect(self, 0.5, 2.5, 14.5, 16.5, 4, fill=CARD, outline="#D6D9E4")
-        self.create_text(21, 10, text=self._text, anchor="w", fill=T2, font=self._font)
+        if not _alive(self):
+            return
+        try:
+            self.delete("all")
+            if self._on:
+                round_rect(self, 0, 2, 15, 17, 4, fill=PRIMARY, outline=PRIMARY)
+                self.create_text(7.5, 9.5, text="✓", fill="#FFFFFF", font=f(9, "bold"))
+            else:
+                round_rect(self, 0.5, 2.5, 14.5, 16.5, 4, fill=CARD, outline="#D6D9E4")
+            self.create_text(21, 10, text=self._text, anchor="w", fill=T2, font=self._font)
+        except tk.TclError:
+            return
 
     def _click(self, _e=None):
         self._on = not self._on
@@ -566,12 +618,17 @@ class Switch(tk.Canvas):
         self.configure(cursor="hand2")
 
     def _draw(self):
-        self.delete("all")
-        fill = PRIMARY if self._on else "#DDE0EA"
-        round_rect(self, 0, 1, 34, 19, 9, fill=fill, outline=fill)
-        cx = 17 if self._on else 2
-        self.create_oval(cx, 2, cx + 15, 17, fill="#FFFFFF", outline="#E3E5EE")
-        self.create_text(41, 10, text=self._text, anchor="w", fill=T2, font=self._font)
+        if not _alive(self):
+            return
+        try:
+            self.delete("all")
+            fill = PRIMARY if self._on else "#DDE0EA"
+            round_rect(self, 0, 1, 34, 19, 9, fill=fill, outline=fill)
+            cx = 17 if self._on else 2
+            self.create_oval(cx, 2, cx + 15, 17, fill="#FFFFFF", outline="#E3E5EE")
+            self.create_text(41, 10, text=self._text, anchor="w", fill=T2, font=self._font)
+        except tk.TclError:
+            return
 
     def _click(self, _e=None):
         self._on = not self._on
@@ -611,54 +668,59 @@ class StepBar(tk.Canvas):
         self._draw()
 
     def _draw(self):
-        self.delete("all")
-        W, H = self.winfo_width(), self.winfo_height()
-        if W < 50 or H < 20:
+        if not _alive(self):
             return
-        # 格内纵向：留白8 + 圆30 + 5 + 名17 + 5 + 状态13 + 留白9 = 87
-        r = STEP_CIRCLE / 2 - 0.5   # Tk 的 oval 含端点，减 0.5 才是整 30px
-        cy = 9 + r                      # 圆心（相对格顶）
-        ty = 9 + STEP_CIRCLE + 5 + 5.5  # 步骤名中线（对齐 Demo 的 17px 行盒）
-        sy = ty + 8.5 + 5 + 6.5         # 状态行中线（对齐 Demo 的 13px 行盒）
-        cell = (W - 16 - 6 * 12) / 7
-        self._cells = []
-        x = 8.0
-        for i in range(7):
-            n = i + 1
-            on = (n == self._step)
-            skip = bool(self._skip.get(n)) and not on
-            done = bool(self._done.get(n)) and not on and not skip
-            if on:
-                round_rect(self, x + 1, 0, x + cell - 1, H, 14,
-                           fill=PRIMARY_SOFT, outline="")
-            cx = x + cell / 2
-            if on:
-                self.create_oval(cx - r, cy - r, cx + r, cy + r, fill=PRIMARY, outline="")
-                num, nfg = str(n), "#FFFFFF"
-            elif done:
-                self.create_oval(cx - r, cy - r, cx + r, cy + r, fill=GREEN, outline="")
-                num, nfg = "✓", "#FFFFFF"
-            elif skip:
-                self.create_oval(cx - r, cy - r, cx + r, cy + r, fill="#F4F5F9",
-                                 outline="#E3E5EE", dash=(3, 3), width=2)
-                num, nfg = str(n), "#B4B9C7"
-            else:
-                self.create_oval(cx - r, cy - r, cx + r, cy + r, fill=CARD,
-                                 outline="#E6E8F1", width=2)
-                num, nfg = str(n), T3
-            self.create_text(cx, cy, text=num, fill=nfg, font=f(13, "bold"))
+        try:
+            self.delete("all")
+            W, H = self.winfo_width(), self.winfo_height()
+            if W < 50 or H < 20:
+                return
+            # 格内纵向：留白8 + 圆30 + 5 + 名17 + 5 + 状态13 + 留白9 = 87
+            r = STEP_CIRCLE / 2 - 0.5   # Tk 的 oval 含端点，减 0.5 才是整 30px
+            cy = 9 + r                      # 圆心（相对格顶）
+            ty = 9 + STEP_CIRCLE + 5 + 5.5  # 步骤名中线（对齐 Demo 的 17px 行盒）
+            sy = ty + 8.5 + 5 + 6.5         # 状态行中线（对齐 Demo 的 13px 行盒）
+            cell = (W - 16 - 6 * 12) / 7
+            self._cells = []
+            x = 8.0
+            for i in range(7):
+                n = i + 1
+                on = (n == self._step)
+                skip = bool(self._skip.get(n)) and not on
+                done = bool(self._done.get(n)) and not on and not skip
+                if on:
+                    round_rect(self, x + 1, 0, x + cell - 1, H, 14,
+                               fill=PRIMARY_SOFT, outline="")
+                cx = x + cell / 2
+                if on:
+                    self.create_oval(cx - r, cy - r, cx + r, cy + r, fill=PRIMARY, outline="")
+                    num, nfg = str(n), "#FFFFFF"
+                elif done:
+                    self.create_oval(cx - r, cy - r, cx + r, cy + r, fill=GREEN, outline="")
+                    num, nfg = "✓", "#FFFFFF"
+                elif skip:
+                    self.create_oval(cx - r, cy - r, cx + r, cy + r, fill="#F4F5F9",
+                                     outline="#E3E5EE", dash=(3, 3), width=2)
+                    num, nfg = str(n), "#B4B9C7"
+                else:
+                    self.create_oval(cx - r, cy - r, cx + r, cy + r, fill=CARD,
+                                     outline="#E6E8F1", width=2)
+                    num, nfg = str(n), T3
+                self.create_text(cx, cy, text=num, fill=nfg, font=f(13, "bold"))
 
-            tfg = PRIMARY if on else T2
-            self.create_text(cx, ty, text=self.TITLES[i], fill=tfg,
-                             font=f(12.5, "bold" if (on or done) else ""))
-            stt = "进行中" if on else ("已完成" if done else ("已跳过" if skip else "待做"))
-            sfg = PRIMARY if on else (GREEN if done else T4)
-            self.create_text(cx, sy, text=stt, fill=sfg, font=f(10.5))
-            self._cells.append((x, x + cell, n))
-            x += cell
-            if i < 6:
-                self.create_text(x + 6, cy - 2, text="›", fill="#D3D6E2", font=f(13))
-                x += 12
+                tfg = PRIMARY if on else T2
+                self.create_text(cx, ty, text=self.TITLES[i], fill=tfg,
+                                 font=f(12.5, "bold" if (on or done) else ""))
+                stt = "进行中" if on else ("已完成" if done else ("已跳过" if skip else "待做"))
+                sfg = PRIMARY if on else (GREEN if done else T4)
+                self.create_text(cx, sy, text=stt, fill=sfg, font=f(10.5))
+                self._cells.append((x, x + cell, n))
+                x += cell
+                if i < 6:
+                    self.create_text(x + 6, cy - 2, text="›", fill="#D3D6E2", font=f(13))
+                    x += 12
+        except tk.TclError:
+            return
 
     def _click(self, e):
         for x1, x2, n in self._cells:
@@ -699,29 +761,34 @@ class ListHead(tk.Canvas):
             self.bind("<Control-C>", self._on_copy_shortcut)
 
     def _draw(self):
-        self.delete("all")
-        self._labels = []
-        self._text_items = {}
-        self._active_item = None
-        self._press_item = None
-        self._drag_xy = None
-        self._dragging = False
-        W, H = self.winfo_width(), self.winfo_height()
-        if W < 20:
+        if not _alive(self):
             return
-        round_rect(self, 0, 0, W, H, 9, fill=HEAD_BG, outline="")
-        n = len(self._cols)
-        fixed = sum(w for _t, w in self._cols if w)
-        avail = W - self._pad * 2 - fixed - self._gap * (n - 1)
-        auto_w = max(60, avail)
-        x = self._pad
-        for text, w in self._cols:
-            ww = w or auto_w
-            tid = self.create_text(x, H / 2, text=text, anchor="w", fill=HEAD_FG,
-                                   font=f(11, "bold"), tags=("head_text",))
-            self._labels.append((text, x, ww))
-            self._text_items[tid] = (text, x, x + ww)
-            x += ww + self._gap
+        try:
+            self.delete("all")
+            self._labels = []
+            self._text_items = {}
+            self._active_item = None
+            self._press_item = None
+            self._drag_xy = None
+            self._dragging = False
+            W, H = self.winfo_width(), self.winfo_height()
+            if W < 20:
+                return
+            round_rect(self, 0, 0, W, H, 9, fill=HEAD_BG, outline="")
+            n = len(self._cols)
+            fixed = sum(w for _t, w in self._cols if w)
+            avail = W - self._pad * 2 - fixed - self._gap * (n - 1)
+            auto_w = max(60, avail)
+            x = self._pad
+            for text, w in self._cols:
+                ww = w or auto_w
+                tid = self.create_text(x, H / 2, text=text, anchor="w", fill=HEAD_FG,
+                                       font=f(11, "bold"), tags=("head_text",))
+                self._labels.append((text, x, ww))
+                self._text_items[tid] = (text, x, x + ww)
+                x += ww + self._gap
+        except tk.TclError:
+            return
 
     def _hit_text_item(self, x: float, y: float) -> int | None:
         for tid, (_text, x1, x2) in self._text_items.items():
@@ -893,17 +960,27 @@ class VScroll(tk.Frame):
         self.canvas.bind_all("<MouseWheel>", self._wheel_any, add="+")
 
     def _on_cfg(self, e):
-        self.canvas.itemconfigure(self._win, width=e.width)
+        if not (_alive(self) and _alive(self.canvas)):
+            return
+        try:
+            self.canvas.itemconfigure(self._win, width=e.width)
+        except tk.TclError:
+            return
         self._sync()
 
     def _sync(self):
         """内容变化时只更新 scrollregion；滚动条重画合并到 idle，避免逐行刷新。"""
+        if not (_alive(self) and _alive(self.canvas)):
+            return
         try:
             self.canvas.configure(scrollregion=self.canvas.bbox("all"))
         except Exception:
             return
         if not self._track_job:
-            self._track_job = self.after_idle(self._after_sync)
+            try:
+                self._track_job = self.after_idle(self._after_sync)
+            except tk.TclError:
+                self._track_job = None
 
     def _after_sync(self):
         self._track_job = None
@@ -911,26 +988,41 @@ class VScroll(tk.Frame):
 
     def _draw_track(self):
         t = self._track
-        t.delete("all")
-        H = t.winfo_height()
-        bbox = self.canvas.bbox("all")
-        need = bool(bbox) and (bbox[3] - bbox[1]) > self.canvas.winfo_height() + 1
-        if not need or H < 20:
+        if not (_alive(self) and _alive(t) and _alive(self.canvas)):
             return
-        first, last = self.canvas.yview()
-        y1, y2 = first * H, last * H
-        y2 = max(y2, y1 + 24)
-        round_rect(t, 2, y1 + 1, self._track_w - 2, y2 - 1, 4,
-                   fill="#DDE0EA", outline="")
+        try:
+            t.delete("all")
+            H = t.winfo_height()
+            bbox = self.canvas.bbox("all")
+            need = bool(bbox) and (bbox[3] - bbox[1]) > self.canvas.winfo_height() + 1
+            if not need or H < 20:
+                return
+            first, last = self.canvas.yview()
+            y1, y2 = first * H, last * H
+            y2 = max(y2, y1 + 24)
+            round_rect(t, 2, y1 + 1, self._track_w - 2, y2 - 1, 4,
+                       fill="#DDE0EA", outline="")
+        except tk.TclError:
+            return
 
     def _track_click(self, e):
-        H = self._track.winfo_height() or 1
-        frac = min(max(e.y / H, 0), 1)
-        self.canvas.yview_moveto(max(0.0, min(1.0, frac - 0.1)))
+        if not (_alive(self) and _alive(self._track) and _alive(self.canvas)):
+            return
+        try:
+            H = self._track.winfo_height() or 1
+            frac = min(max(e.y / H, 0), 1)
+            self.canvas.yview_moveto(max(0.0, min(1.0, frac - 0.1)))
+        except tk.TclError:
+            return
         self._draw_track()
 
     def scroll(self, e):
-        self.canvas.yview_scroll(int(-e.delta / 120) * 2, "units")
+        if not (_alive(self) and _alive(self.canvas)):
+            return
+        try:
+            self.canvas.yview_scroll(int(-e.delta / 120) * 2, "units")
+        except tk.TclError:
+            return
         self._draw_track()
 
     def _wheel_any(self, e):
@@ -1129,22 +1221,27 @@ class Modal(tk.Toplevel):
 
     # ---- 绘制 ----
     def _draw(self):
-        w, h = self.winfo_width(), self.winfo_height()
-        if w < 8 or h < 8:
+        if not (_alive(self) and _alive(self.cv)):
             return
-        self.cv.delete("shape")
-        p, cw, ch = self._pad, self._cw, self._ch
-        x1, y1, x2, y2 = p, p, p + cw, p + ch
-        if self._pad:
-            # 有留白时才画投影（留白区域内才看得见）
-            for dy, grow, col in ((6, 2, "#E9ECF3"), (3, 1, "#F3F4F9")):
-                round_rect(self.cv, x1 - grow + 3, y1 + dy, x2 + grow - 3, y2 + dy - 3,
-                           18 + grow, fill=col, outline="", tags=("shape",))
-        round_rect(self.cv, x1, y1, x2 - 1, y2 - 1, 18, fill=CARD, outline=CARD,
-                   tags=("shape",))
-        self.cv.tag_lower("shape")
-        self.cv.coords(self._win, x1 + 1, y1 + 1)
-        self.cv.itemconfigure(self._win, width=max(1, cw - 2), height=max(1, ch - 2))
+        try:
+            w, h = self.winfo_width(), self.winfo_height()
+            if w < 8 or h < 8:
+                return
+            self.cv.delete("shape")
+            p, cw, ch = self._pad, self._cw, self._ch
+            x1, y1, x2, y2 = p, p, p + cw, p + ch
+            if self._pad:
+                # 有留白时才画投影（留白区域内才看得见）
+                for dy, grow, col in ((6, 2, "#E9ECF3"), (3, 1, "#F3F4F9")):
+                    round_rect(self.cv, x1 - grow + 3, y1 + dy, x2 + grow - 3, y2 + dy - 3,
+                               18 + grow, fill=col, outline="", tags=("shape",))
+            round_rect(self.cv, x1, y1, x2 - 1, y2 - 1, 18, fill=CARD, outline=CARD,
+                       tags=("shape",))
+            self.cv.tag_lower("shape")
+            self.cv.coords(self._win, x1 + 1, y1 + 1)
+            self.cv.itemconfigure(self._win, width=max(1, cw - 2), height=max(1, ch - 2))
+        except tk.TclError:
+            return
 
     def show(self):
         try:
@@ -1203,8 +1300,13 @@ class Badge(tk.Label):
     def set(self, text: str, kind=None):
         if kind:
             self._kind = kind
+        if not _alive(self):
+            return
         bg, fg = self.PAL[self._kind]
-        self.configure(text=text, bg=bg, fg=fg)
+        try:
+            self.configure(text=text, bg=bg, fg=fg)
+        except tk.TclError:
+            pass
 
 def hairline(master, color: str = LINE2, **kw) -> tk.Frame:
     return tk.Frame(master, bg=color, height=1, **kw)
@@ -1224,12 +1326,17 @@ def panel_head(master, kicker: str, title: str, desc: str = "") -> tuple:
     pk.pack(side="left", padx=(0, 14))
 
     def _draw(_e=None):
-        pk.delete("all")
-        w, h = pk.winfo_width(), pk.winfo_height()
-        if w < 4:
+        if not _alive(pk):
             return
-        round_rect(pk, 0, 0, w, h, 9, fill=PRIMARY_SOFT, outline="")
-        pk.create_text(w / 2, h / 2, text=kicker, fill=PRIMARY, font=fnt)
+        try:
+            pk.delete("all")
+            w, h = pk.winfo_width(), pk.winfo_height()
+            if w < 4:
+                return
+            round_rect(pk, 0, 0, w, h, 9, fill=PRIMARY_SOFT, outline="")
+            pk.create_text(w / 2, h / 2, text=kicker, fill=PRIMARY, font=fnt)
+        except tk.TclError:
+            return
 
     pk.bind("<Configure>", _draw)
     tk.Label(row, text=title, bg=CARD, fg=TEXT, font=f(15, "bold")).pack(side="left")

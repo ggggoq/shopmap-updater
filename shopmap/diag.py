@@ -79,6 +79,13 @@ def error_folder() -> Path:
         return _archive_folder()
 
 
+def _has_structured_dws_error(payload) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    err = payload.get("error")
+    return isinstance(err, dict) and bool(err)
+
+
 def _report_message(exc):
     # 不拷贝外部命令、原始回执、登录数据或期望/实际单元格内容。
     if isinstance(exc, subprocess.SubprocessError):
@@ -89,10 +96,15 @@ def _report_message(exc):
         return safe_error_summary(exc)
     if re.search(r"cookie|authorization|bearer|token|password|passwd|secret|api[_-]?key|"
                  r"密码|口令|令牌|set-cookie|storage.state", text, re.I):
+        if isinstance(exc, DwsNetworkError) and _has_structured_dws_error(exc.payload):
+            return f"错误信息包含登录或凭据字段，详情未收录｜{safe_error_summary(exc)}"
         return "错误信息包含登录或凭据字段，详情未收录"
     text = re.split(r"[，,；;]\s*(?:期望|实际)|\{", text, maxsplit=1)[0]
     text = re.sub(r"https?://\S+", "[网址已省略]", text, flags=re.I)
-    return " ".join(text.split())[:700]
+    clean = " ".join(text.split())[:700]
+    if isinstance(exc, DwsNetworkError) and _has_structured_dws_error(exc.payload):
+        return f"{clean}｜{safe_error_summary(exc)}"[:900]
+    return clean
 
 
 def report_hint(title, exc) -> str:

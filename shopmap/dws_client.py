@@ -96,8 +96,13 @@ _CONNECTION_ERRORS = (
     (r"proxyconnect|dial tcp|connectex", "未能建立网络连接"),
 )
 
-# 只读瞬态重试的指数退避（第 1 次失败等 1.2s，第 2 次失败等 2.5s，共尝试 3 次）。
-READ_TRANSIENT_RETRY_DELAYS = (1.2, 2.5)
+# 只读重试总次数与指数退避（总跨度 12.0s，足以跨过 HSF / 网关瞬时拥塞窗口；写操作保持 1 次绝不盲重）。
+READ_ATTEMPTS = 4
+READ_TRANSIENT_RETRY_DELAYS = (1.5, 3.5, 7.0)
+_CURSOR_INVALID_PATTERNS = (
+    r"\binvalid_cursor\b",
+    r"\bcursor_snapshot_changed\b",
+)
 
 _NON_RETRYABLE_CATEGORIES = frozenset({
     "auth", "authentication", "authorization", "permission",
@@ -236,6 +241,88 @@ def _probe_cli_flags(executable: str, subcmd: tuple[str, ...], modified_ns: int)
     except (OSError, subprocess.TimeoutExpired):
         pass
     return False, False
+
+
+@lru_cache(maxsize=16)
+def _probe_query_flags(executable: str, modified_ns: int) -> frozenset[str]:
+    """探测真实 dws 在 aitable record query 下对 --timeout/--proxy/--all/--page-limit/--limit 的支持。"""
+    del modified_ns
+    try:
+        help_text = subprocess.run(
+            [executable, "aitable", "record", "query", "--help"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=5,
+            env=clean_env(),
+            creationflags=NO_WINDOW,
+        )
+        if help_text.returncode == 0:
+            out = help_text.stdout or b""
+            found = {
+                f"--{m.group(1).decode('ascii')}"
+                for m in re.finditer(rb"(?m)^\s*--(timeout|proxy|all|page-limit|limit)(?:\s|$)", out)
+            }
+            return frozenset(found)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return frozenset()
+
+
+def _query_supports_all(executable: str | None) -> bool:
+    """判断真实 dws 是否支持单进程全表拉取（--all --page-limit 0 --limit）。"""
+    if not executable:
+        return False
+    path = Path(executable)
+    try:
+        if not path.is_file():
+            return False
+        mtime = path.stat().st_mtime_ns
+    except OSError:
+        return False
+    flags = _probe_query_flags(str(path), mtime)
+    return {"--all", "--page-limit", "--limit"}.issubset(flags)
+
+
+@lru_cache(maxsize=8)
+def _probe_cli_version(executable: str, modified_ns: int) -> str:
+    """轻量探测真实 dws 版本号（仅提取标准语义化版本号，用于故障诊断）。"""
+    del modified_ns
+    try:
+        res = subprocess.run(
+            [executable, "--version"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=3,
+            env=clean_env(),
+            creationflags=NO_WINDOW,
+        )
+        if res.returncode == 0:
+            first_line = (res.stdout or res.stderr or "").splitlines()[0:1]
+            if first_line:
+                m = re.search(r"\b(v?\d+\.\d+\.\d+(?:[.-][A-Za-z0-9]+)?)\b", first_line[0])
+                if m:
+                    return m.group(1)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return ""
+
+
+def _cli_diag_tag(executable: str | None) -> str:
+    """生成轻量 CLI 版本/文件名标签（仅真实文件时附加，不污染 mock 诊断）。"""
+    if not executable:
+        return ""
+    path = Path(executable)
+    try:
+        if not path.is_file():
+            return ""
+        mtime = path.stat().st_mtime_ns
+    except OSError:
+        return ""
+    ver = _probe_cli_version(str(path), mtime)
+    return f"{path.name}({ver})" if ver else path.name
 
 
 def cli_network_args(executable: str | None, args: list[str], *, http_timeout: int | None = None) -> list[str]:
@@ -447,19 +534,85 @@ def is_proven_pre_execution_failure(payload: Any, reason: str | None) -> bool:
     )
 
 
+def _is_deterministic_non_retryable(payload: Any, msg: str) -> bool:
+    """判断错误是否属于鉴权/权限/参数/表结构等确定性不可重试错误。"""
+    err = _extract_error_dict(payload)
+    code = str(err.get("code") or "").strip()
+    category = str(err.get("category") or "").strip().lower()
+    reason = str(err.get("reason") or "").strip()
+    http_status = _extract_http_status(err)
+    probe = "\n".join(x for x in (code, category, reason, msg or "") if x)
+    if category in _NON_RETRYABLE_CATEGORIES:
+        return True
+    if http_status in _NON_RETRYABLE_HTTP_STATUS:
+        return True
+    return any(re.search(pat, probe, re.I) for pat in _NON_RETRYABLE_PATTERNS)
+
+
+def _is_cursor_invalid_payload(payload: Any, msg: str = "") -> bool:
+    """判断回执或错误文本是否表明分页游标失效/快照漂移。"""
+    err = _extract_error_dict(payload)
+    probe = "\n".join(
+        str(x) for x in (
+            err.get("code"),
+            err.get("reason"),
+            err.get("cause"),
+            err.get("message"),
+            payload_error_message(payload),
+            msg,
+        ) if x
+    )
+    return any(re.search(pat, probe, re.I) for pat in _CURSOR_INVALID_PATTERNS)
+
+
+def _extract_all_partial(payload: Any) -> tuple[list[dict], str]:
+    """从 --all 失败的结构化 payload 中提取已拉取 records 与续传 cursor/nextCursor。"""
+    if not isinstance(payload, dict):
+        return [], ""
+    err = _extract_error_dict(payload)
+    details = err.get("details") if isinstance(err.get("details"), dict) else {}
+    incomplete = details.get("incomplete_result") if isinstance(details.get("incomplete_result"), dict) else {}
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+
+    for box in (incomplete, details, data):
+        if not isinstance(box, dict) or not box:
+            continue
+        cur = box.get("cursor") or box.get("nextCursor") or details.get("cursor") or details.get("nextCursor")
+        recs = box.get("records")
+        if cur and isinstance(recs, list):
+            return recs, str(cur)
+        if cur and recs is None and box is incomplete and box.get("fetchedCount") == 0:
+            return [], str(cur)
+    return [], ""
+
+
+def _merge_records(collected: list[dict], seen_ids: set[str], new_records: list[dict]) -> None:
+    """保序拼接记录并按 recordId 去重（无 recordId 的记录原样保留）。"""
+    for rec in new_records:
+        if isinstance(rec, dict):
+            rid = rec.get("recordId")
+            if rid:
+                rid_s = str(rid)
+                if rid_s in seen_ids:
+                    continue
+                seen_ids.add(rid_s)
+        collected.append(rec)
+
+
 def run(args: list[str], timeout: int = 180, allow_write: bool = False) -> Any:
     exe = dws_binary()
     if not exe:
         raise DwsError(
             "找不到钉钉命令行（dws.exe）。请先安装「千问办公」客户端，"
             "安装后重新打开本程序。")
-    default_http_timeout = min(timeout, 60 if allow_write else 30)
+    is_all_query = (not allow_write) and ("--all" in args)
+    default_http_timeout = min(timeout, 60 if allow_write else (90 if is_all_query else 30))
     extra = cli_network_args(exe, args, http_timeout=default_http_timeout)
     cmd = [exe, *args, *extra, "--format", "json"]
     if allow_write:
         cmd.append("--yes")
 
-    attempts = 1 if allow_write else 3
+    attempts = 1 if allow_write else READ_ATTEMPTS
     started = time.monotonic()
     total_lock_wait = 0.0
     use_tree_runner = exe.lower().endswith((".cmd", ".bat"))
@@ -468,10 +621,12 @@ def run(args: list[str], timeout: int = 180, allow_write: bool = False) -> Any:
         action = " ".join(a for a in args[:3] if a in
                           {"auth", "status", "aitable", "field", "record", "get", "query", "create", "update"})
         lock_note = f"；等锁 {total_lock_wait:.1f} 秒" if total_lock_wait >= 0.1 else ""
+        cli_tag = _cli_diag_tag(exe)
+        cli_note = f"；CLI {cli_tag}" if cli_tag else ""
         error.request_diagnostic = (
             f"dws：{action}；{'写入' if allow_write else '只读'}；"
             f"尝试 {attempt}/{total_attempts}；耗时 {time.monotonic() - started:.1f} 秒{lock_note}；"
-            f"单次进程时限 {timeout} 秒；退出码 {returncode}")
+            f"单次进程时限 {timeout} 秒；退出码 {returncode}{cli_note}")
         return error
 
     payload = None
@@ -510,10 +665,21 @@ def run(args: list[str], timeout: int = 180, allow_write: bool = False) -> Any:
         if proc.returncode == 0 and not failed:
             break
         msg = payload_error_message(payload) or stderr_txt or stdout_txt
+        # --all 分页若已返回结构化断点游标，或显式报游标失效，交回 read_table_rows 做续传/重置。
+        defer_to_all_resume = False
+        if is_all_query:
+            if "--cursor" in args and _is_cursor_invalid_payload(payload, msg):
+                defer_to_all_resume = True
+            elif not _is_deterministic_non_retryable(payload, msg):
+                _, resume_cursor = _extract_all_partial(payload)
+                if resume_cursor:
+                    defer_to_all_resume = True
+
         reason = next((reason for pattern, reason in _CONNECTION_ERRORS if re.search(pattern, msg, re.I)), None)
         if reason:
-            if attempt < max_attempts:
-                time.sleep(0.8 * attempt)
+            if not defer_to_all_resume and attempt < max_attempts:
+                delay = READ_TRANSIENT_RETRY_DELAYS[min(attempt - 1, len(READ_TRANSIENT_RETRY_DELAYS) - 1)]
+                time.sleep(delay)
                 continue
             # 写操作严禁盲目重放；仅当 dws 结构化证明连 TCP/请求都尚未开始执行时，按阶梯退避安全补试。
             if allow_write and pre_exec_retries < len(PRE_EXEC_RETRY_DELAYS) and is_proven_pre_execution_failure(payload, reason):
@@ -523,7 +689,7 @@ def run(args: list[str], timeout: int = 180, allow_write: bool = False) -> Any:
                 time.sleep(delay)
                 continue
             raise diagnostic(_request_error(args, reason, allow_write, payload), attempt, max_attempts, proc.returncode)
-        if not allow_write and attempt < max_attempts and is_retryable_read_error(payload, msg, proc.returncode):
+        if not defer_to_all_resume and not allow_write and attempt < max_attempts and is_retryable_read_error(payload, msg, proc.returncode):
             delay = READ_TRANSIENT_RETRY_DELAYS[min(attempt - 1, len(READ_TRANSIENT_RETRY_DELAYS) - 1)]
             time.sleep(delay)
             continue
@@ -543,9 +709,93 @@ def write_cells(record_id: str, cells: dict, table_id: str, *, allow_write: bool
                       allow_write=allow_write)
 
 
+def _read_table_rows_all(table_id: str, page_size: int = 100,
+                         *, field_ids: list[str] | None = None, timeout: int = 180) -> list[dict]:
+    """单进程 --all --page-limit 0 全表拉取（支持断点续传、游标失效重置、空表与残缺页拦截）。"""
+    collected: list[dict] = []
+    seen_ids: set[str] = set()
+    seen_cursors: set[str] = set()
+    cursor: str | None = None
+    failure_attempt = 0
+
+    while True:
+        args = [
+            "aitable", "record", "query",
+            "--base-id", BASE_ID,
+            "--table-id", table_id,
+            "--limit", str(page_size),
+            "--all",
+            "--page-limit", "0",
+        ]
+        if field_ids:
+            args += ["--field-ids", ",".join(field_ids)]
+        if cursor:
+            args += ["--cursor", cursor]
+        try:
+            payload = run(args, timeout=timeout)
+        except DwsError as exc:
+            failure_attempt += 1
+            if _is_cursor_invalid_payload(exc.payload, str(exc)):
+                if failure_attempt < READ_ATTEMPTS:
+                    collected.clear()
+                    seen_ids.clear()
+                    seen_cursors.clear()
+                    cursor = None
+                    delay = READ_TRANSIENT_RETRY_DELAYS[min(failure_attempt - 1, len(READ_TRANSIENT_RETRY_DELAYS) - 1)]
+                    time.sleep(delay)
+                    continue
+                raise
+            partial_recs, next_cursor = _extract_all_partial(exc.payload)
+            if (
+                next_cursor
+                and failure_attempt < READ_ATTEMPTS
+                and next_cursor not in seen_cursors
+                and not _is_deterministic_non_retryable(exc.payload, str(exc))
+            ):
+                _merge_records(collected, seen_ids, partial_recs)
+                seen_cursors.add(next_cursor)
+                cursor = next_cursor
+                delay = READ_TRANSIENT_RETRY_DELAYS[min(failure_attempt - 1, len(READ_TRANSIENT_RETRY_DELAYS) - 1)]
+                time.sleep(delay)
+                continue
+            raise
+
+        data = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(data, dict):
+            raise DwsError("钉钉没有返回完整的记录列表，不能据此判断主表为空", payload)
+        # 严禁把截断页当成全表返回。
+        if data.get("complete") is False or data.get("hasMore") is True:
+            raise DwsError("钉钉全表查询未完成，返回数据不完整，不能作为完整表格使用", payload)
+        recs = data.get("records")
+        if recs is None:
+            if data.get("complete") is True and data.get("fetchedCount") == 0 and not data.get("hasMore"):
+                recs = []
+            else:
+                raise DwsError("钉钉没有返回完整的记录列表，不能据此判断主表为空", payload)
+        elif not isinstance(recs, list):
+            raise DwsError("钉钉没有返回完整的记录列表，不能据此判断主表为空", payload)
+        _merge_records(collected, seen_ids, recs)
+        # 兼容未携带 complete/hasMore 的旧式分页回执（如单测 mock run 逐页返回 nextCursor）。
+        next_cur = data.get("nextCursor")
+        if next_cur and data.get("complete") is not True:
+            if next_cur in seen_cursors:
+                raise DwsError("钉钉分页游标重复，未读完主表，请重新读取", payload)
+            seen_cursors.add(next_cur)
+            cursor = str(next_cur)
+            continue
+        return collected
+
+
 def read_table_rows(table_id: str, page_size: int = 100, max_pages: int | None = None,
                     *, field_ids: list[str] | None = None, timeout: int = 180) -> list[dict]:
-    """读任意一张表的全部记录（自动翻页）。翻页参数是 --cursor，取上一页的 nextCursor。"""
+    """读任意一张表的全部记录（自动翻页）。
+
+    当 max_pages is None 且真实 dws 支持 --all 时，使用单进程 --all --page-limit 0；
+    否则（单页探测 max_pages=1 或旧 CLI / mock）自动回退 --page-size + --cursor 分页循环。
+    """
+    if max_pages is None and _query_supports_all(dws_binary()):
+        return _read_table_rows_all(table_id, page_size=page_size, field_ids=field_ids, timeout=timeout)
+
     out: list[dict] = []
     cursor = None
     seen = set()

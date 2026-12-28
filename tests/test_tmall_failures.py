@@ -95,7 +95,7 @@ class TmallFailureTests(unittest.TestCase):
         proc = SimpleNamespace(returncode=1, stdout=json.dumps(err), stderr="")
         with patch.object(dws_client, "dws_binary", return_value="mock"), \
              patch.object(dws_client.time, "sleep"), patch.object(dws_client.subprocess, "run", return_value=proc) as run:
-            for writing, attempts in [(True, 1), (False, 3)]:
+            for writing, attempts in [(True, 1), (False, dws_client.READ_ATTEMPTS)]:
                 run.reset_mock()
                 with self.assertRaises(dws_client.DwsNetworkError) as caught:
                     dws_client.run(["fixture"], allow_write=writing)

@@ -57,7 +57,8 @@ class MapClientCacheTests(unittest.TestCase):
         now = [1000.0]
         calls = [0]
 
-        def fake_read_rows(_table_id, page_size=100):
+        def fake_read_rows(_table_id, page_size=100, field_ids=None):
+            self.assertEqual(field_ids, pmc.MAP_READ_FIELDS)
             calls[0] += 1
             return rows_v1 if calls[0] == 1 else rows_v2
 
@@ -298,13 +299,13 @@ class ResolveGoodsRefreshTests(unittest.TestCase):
         pmc._sales_cache = self._orig_sales
 
     def test_resolve_goods_refresh_fetches_table_only_once_for_many_videos_and_kuanhaos(self):
-        # 25 个视频、10 个不同款号：先预热旧缓存，再传 refresh=True，断言只拉 1 次表且拿到新数据
+        # 25 个视频、10 个不同款号：先预热超出 15s 新鲜窗口但仍在 300s TTL 内的旧缓存，再传 refresh=True，断言只拉 1 次表且拿到新数据
         pmc._cache = {
             "entries": {"KF100001": {"款号": "KF100001", "光合商品ID": "OLD", "抖音商品ID": "OLD"}},
             "dups": {},
             "conflicts": {},
             "count": 1,
-            "fetched_at": time.time(),
+            "fetched_at": time.time() - 30,
         }
         items = [
             mi.VideoItem(self.tmp / f"KF1000{i % 10:02d} ({i}).mp4", f"KF1000{i % 10:02d} ({i}).mp4",

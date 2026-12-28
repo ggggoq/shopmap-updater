@@ -39,11 +39,12 @@ class DwsReadRetryAndDiagTests(unittest.TestCase):
             side_effect=[
                 subprocess.CompletedProcess([], 1, "", hsf_err),
                 subprocess.CompletedProcess([], 1, "", hsf_err),
+                subprocess.CompletedProcess([], 1, "", hsf_err),
                 subprocess.CompletedProcess([], 0, ok_resp, ""),
             ],
         ) as mock_run, patch.object(dws.time, "sleep", side_effect=sleeps.append):
             payload = dws.run(["aitable", "record", "query", "--base-id", "b", "--table-id", "t"])
-        self.assertEqual(mock_run.call_count, 3)
+        self.assertEqual(mock_run.call_count, 4)
         self.assertEqual(sleeps, list(dws.READ_TRANSIENT_RETRY_DELAYS))
         self.assertEqual(payload["data"]["records"][0]["recordId"], "r1")
 
@@ -101,9 +102,9 @@ class DwsReadRetryAndDiagTests(unittest.TestCase):
         ) as mock_run, patch.object(dws.time, "sleep"):
             with self.assertRaises(dws.DwsError) as ctx:
                 dws.run(["aitable", "record", "query"])
-        self.assertEqual(mock_run.call_count, 3)
+        self.assertEqual(mock_run.call_count, 4)
         exc = ctx.exception
-        self.assertIn("尝试 3/3", exc.request_diagnostic)
+        self.assertIn("尝试 4/4", exc.request_diagnostic)
         self.assertIn("只读", exc.request_diagnostic)
 
         hint = diag.report_hint("扫描失败", exc)
@@ -117,7 +118,7 @@ class DwsReadRetryAndDiagTests(unittest.TestCase):
             "HTTP 503",
             "子码 BASE_RESOLUTION_UNAVAILABLE",
             "分类 基础服务暂不可用",
-            "尝试 3/3",
+            "尝试 4/4",
         ):
             self.assertIn(expected, report_text)
         for secret in ("店铺秘密名", "SKU999999", "secret_abc", "secret.example.com", "partial non-json"):
@@ -178,7 +179,7 @@ class DwsReadRetryAndDiagTests(unittest.TestCase):
                         dws.run(["aitable", "record", "query"])
                 mock_run.assert_called_once()
                 sleep_mock.assert_not_called()
-                self.assertIn("尝试 1/3", ctx.exception.request_diagnostic)
+                self.assertIn("尝试 1/4", ctx.exception.request_diagnostic)
 
     def test_parse_json_payload_handles_noise_braces_before_error_json(self):
         raw = '[aitable retry 1/3] debug {not-json}\n{"error": {"category": "internal", "code": 1, "message": "[MCP_TOOL_ERROR] Hsf error"}}'

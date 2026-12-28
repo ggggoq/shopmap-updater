@@ -24,6 +24,12 @@ CACHE_PATH = work_dir() / "product_map_cache.json"
 CACHE_TTL_SEC = 300
 _cache: dict | None = None
 
+# 读「商品对应表」只需业务实际用到的 6 列，省去多余大列传输载荷（写表仍写全列）。
+MAP_READ_FIELDS = [
+    MAP_FIELD[k]
+    for k in ("款号", "光合商品ID", "抖音商品ID", "商品标题", "小黄车标题", "多ID区分依据")
+]
+
 # 表格「失败原因」列里出现这句话 = 该去补/改「商品对应表」了
 FIX_HINT = "【请更新商品对照表】"
 
@@ -58,6 +64,19 @@ def _is_fresh(data: dict | None) -> bool:
         return False
     try:
         return (time.time() - float(data.get("fetched_at", 0))) <= CACHE_TTL_SEC
+    except (TypeError, ValueError):
+        return False
+
+
+def _within_age(data: dict | None, max_age_sec: float) -> bool:
+    if not isinstance(data, dict) or max_age_sec <= 0:
+        return False
+    try:
+        fetched = float(data.get("fetched_at", 0))
+        if fetched <= 0:
+            return False
+        age = time.time() - fetched
+        return -5.0 <= age <= max_age_sec
     except (TypeError, ValueError):
         return False
 
@@ -103,8 +122,8 @@ def _row_sales(item: dict) -> int:
     return -1
 
 
-def _fetch_from_table() -> dict:
-    rows = dws.read_table_rows(MAP_TABLE_ID, page_size=100)
+def build_map_data(rows: list[dict], *, fetched_at: float | None = None) -> dict:
+    """将对应表原始行构造成内存/磁盘缓存结构（100% 保持归一化与同款多 ID 销量消歧）。"""
     entries: dict[str, dict] = {}
     dups: dict[str, list] = {}
     for row in rows:
@@ -139,9 +158,36 @@ def _fetch_from_table() -> dict:
             best["多ID数"] = len(group) + 1
             picked[key] = best
     entries.update(picked)
-    return {"entries": entries, "dups": dups, "conflicts":
-            {k: g for k, g in dups.items() if k not in picked},
-            "count": len(rows), "fetched_at": time.time()}
+    ts = time.time() if fetched_at is None else float(fetched_at)
+    return {
+        "entries": entries,
+        "dups": dups,
+        "conflicts": {k: g for k, g in dups.items() if k not in picked},
+        "count": len(rows),
+        "fetched_at": ts,
+    }
+
+
+def _write_cache(data: dict) -> None:
+    try:
+        CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        CACHE_PATH.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def prime_cache_from_rows(rows: list[dict]) -> dict:
+    """用已读回的对应表原始行同时预热内存与本地磁盘缓存。"""
+    global _cache
+    data = build_map_data(rows)
+    _write_cache(data)
+    _cache = data
+    return data
+
+
+def _fetch_from_table() -> dict:
+    rows = dws.read_table_rows(MAP_TABLE_ID, page_size=100, field_ids=MAP_READ_FIELDS)
+    return build_map_data(rows)
 
 
 def _read_cache() -> dict | None:
@@ -156,7 +202,7 @@ def _read_cache() -> dict | None:
         return None
 
 
-def load_map(refresh: bool = False) -> dict:
+def load_map(refresh: bool = False, *, min_age_sec: float = 0.0) -> dict:
     global _cache
     if not refresh:
         if _is_fresh(_cache):
@@ -166,12 +212,16 @@ def load_map(refresh: bool = False) -> dict:
         if cached is not None:
             _cache = cached
             return cached
+    elif min_age_sec > 0:
+        if _within_age(_cache, min_age_sec):
+            return _cache  # type: ignore[return-value]
+        cached = _read_cache()
+        if _within_age(cached, min_age_sec):
+            _cache = cached
+            return cached  # type: ignore[return-value]
+    # 强刷失败时直接抛异常，绝不静默降级过期旧缓存。
     data = _fetch_from_table()
-    try:
-        CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        CACHE_PATH.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-    except Exception:
-        pass
+    _write_cache(data)
     _cache = data
     return data
 
@@ -264,8 +314,8 @@ def stats() -> str:
 
 
 def read_rows_raw() -> list[dict]:
-    """读对应表的原始行（带 recordId 与全部单元格）。"""
-    return dws.read_table_rows(MAP_TABLE_ID, page_size=100)
+    """读对应表的原始行（带 recordId 与业务所需 6 列单元格）。"""
+    return dws.read_table_rows(MAP_TABLE_ID, page_size=100, field_ids=MAP_READ_FIELDS)
 
 
 def write_map_rows(rows: list[dict], *, allow_write: bool = True) -> dict:
