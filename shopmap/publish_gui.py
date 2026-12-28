@@ -756,7 +756,7 @@ class PublishPanel:
                 note = res.get("error") or ("演练完成（未提交）" if res.get("dry_run")
                                             else f"作品id={res.get('work_id') or '-'}")
                 detail_log = res.get("log") or ""
-                if not ok and not detail_log:
+                if not ok and not detail_log and not res.get("precheck_blocked"):
                     detail_log = diag.report_hint(f"{PLAT_LABEL[key]}发布失败", RuntimeError(note))
                 self.q.put(("result", (kh, PLAT_LABEL[key], res.get("display_status") or ("成功" if ok else "失败"),
                                        note, detail_log)))

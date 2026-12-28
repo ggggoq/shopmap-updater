@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
+from . import lifecycle
 from . import settings
 from .settings import NO_WINDOW
 
@@ -151,12 +152,66 @@ def _parse_ffmpeg_output(path: Path, size_bytes: int, text: str) -> VideoInfo | 
     return None
 
 
-def probe_video(path: str | Path, *, timeout: float = 8.0) -> VideoInfo | None:
+def _resolve_cancel(cancel_check=None):
+    """构造跨线程可用的取消检查函数（同时响应线程局部 lifecycle.stopping 与显式回调）。"""
+    stop_event = getattr(lifecycle._local, "stop", None)
+
+    def _is_cancelled() -> bool:
+        if stop_event is not None and stop_event.is_set():
+            return True
+        try:
+            if lifecycle.stopping():
+                return True
+        except Exception:
+            pass
+        if cancel_check is not None:
+            try:
+                return bool(cancel_check())
+            except Exception:
+                return False
+        return False
+
+    return _is_cancelled
+
+
+def format_short_duration(dur: float) -> str:
+    """格式化 < 5.0s 的视频时长，防止进位显示成 5.0 秒造成文案自相矛盾。"""
+    if dur >= 4.995:
+        return "4.99"
+    if dur >= 4.95:
+        return f"{dur:.2f}"
+    return f"{dur:.1f}"
+
+
+def format_long_duration_min(dur: float) -> str:
+    """格式化 > 900.0s 的视频时长（分钟），防止舍入显示成 15.0 分钟。"""
+    mins = dur / 60.0
+    if mins < 15.005:
+        return "15.01"
+    if mins < 15.05:
+        return f"{mins:.2f}"
+    return f"{mins:.1f}"
+
+
+def format_oversize_gb(size_bytes: int) -> str:
+    """格式化 > 1.5 GB 的体积，防止舍入显示成 1.50 GB。"""
+    size_gb = size_bytes / (1024 ** 3)
+    if size_gb < 1.5005:
+        return "1.501"
+    if size_gb < 1.505:
+        return f"{size_gb:.3f}"
+    return f"{size_gb:.2f}"
+
+
+def probe_video(path: str | Path, *, timeout: float = 8.0, cancel_check=None) -> VideoInfo | None:
     """只读探测单个视频文件的时长、分辨率、体积与画面轨状态。
 
-    按 `(str(p), stat.st_mtime_ns, stat.st_size)` 做线程安全内存缓存。
+    按 `(os.path.normcase(os.path.abspath(str(p))), stat.st_mtime_ns, stat.st_size)` 做线程安全内存缓存。
     任意外部故障（文件不存在 / ffmpeg 缺失 / 超时 / 无法解析）均安全降级返回 `None`。
     """
+    is_cancelled = _resolve_cancel(cancel_check)
+    if is_cancelled():
+        return None
     try:
         p = Path(path)
         st = p.stat()
@@ -165,11 +220,14 @@ def probe_video(path: str | Path, *, timeout: float = 8.0) -> VideoInfo | None:
     except OSError:
         return None
 
-    cache_key = (str(p), st.st_mtime_ns, st.st_size)
+    cache_key = (os.path.normcase(os.path.abspath(str(p))), st.st_mtime_ns, st.st_size)
     with _CACHE_LOCK:
         cached = _PROBE_CACHE.get(cache_key)
     if cached is not None:
         return cached
+
+    if is_cancelled():
+        return None
 
     try:
         ff = Path(settings.ffmpeg_exe())
@@ -217,29 +275,35 @@ def check_tmall_video(path: str | Path, *, info: VideoInfo | None = None,
 
     if info.duration_s is not None:
         if info.duration_s < TMALL_MIN_DURATION_S:
-            issues.append(f"视频时长仅 {info.duration_s:.1f} 秒，低于淘宝光合最低 5 秒要求")
+            issues.append(f"视频时长仅 {format_short_duration(info.duration_s)} 秒，低于淘宝光合最低 5 秒要求")
         elif info.duration_s > TMALL_MAX_DURATION_S:
-            issues.append(f"视频时长 {info.duration_s / 60:.1f} 分钟，超过淘宝光合最长 15 分钟限制")
+            issues.append(f"视频时长 {format_long_duration_min(info.duration_s)} 分钟，超过淘宝光合最长 15 分钟限制")
 
     if info.width is not None and info.height is not None:
         if min(info.width, info.height) < TMALL_MIN_SHORT_SIDE:
             issues.append(f"视频分辨率 {info.width}×{info.height} 低于淘宝光合最低 720p 要求")
 
     if info.size_bytes > TMALL_MAX_SIZE_BYTES:
-        size_gb = info.size_bytes / (1024 ** 3)
-        issues.append(f"视频体积 {size_gb:.2f} GB，超过淘宝光合 1.5 GB 上限")
+        issues.append(f"视频体积 {format_oversize_gb(info.size_bytes)} GB，超过淘宝光合 1.5 GB 上限")
 
     return issues
 
 
-def _quick_fingerprint(path: Path, size: int) -> str | None:
+def _quick_fingerprint(path: Path, size: int, *, cancel_check=None) -> str | None:
     """读取文件头 64KB + 尾 64KB 计算快速指纹，避免无重复文件做全量读盘。"""
+    is_cancelled = _resolve_cancel(cancel_check)
+    if is_cancelled():
+        return None
     try:
         h = hashlib.sha256()
         with path.open("rb") as fh:
+            if is_cancelled():
+                return None
             head = fh.read(_QUICK_HASH_CHUNK)
             h.update(head)
             if size > _QUICK_HASH_CHUNK:
+                if is_cancelled():
+                    return None
                 tail_pos = max(_QUICK_HASH_CHUNK, size - _QUICK_HASH_CHUNK)
                 fh.seek(tail_pos)
                 h.update(fh.read(_QUICK_HASH_CHUNK))
@@ -248,11 +312,16 @@ def _quick_fingerprint(path: Path, size: int) -> str | None:
         return None
 
 
-def _full_sha256(path: Path) -> str | None:
+def _full_sha256(path: Path, *, cancel_check=None) -> str | None:
+    is_cancelled = _resolve_cancel(cancel_check)
+    if is_cancelled():
+        return None
     try:
         h = hashlib.sha256()
         with path.open("rb") as fh:
             while True:
+                if is_cancelled():
+                    return None
                 chunk = fh.read(_FULL_HASH_CHUNK)
                 if not chunk:
                     break
@@ -262,15 +331,18 @@ def _full_sha256(path: Path) -> str | None:
         return None
 
 
-def find_duplicate_videos(paths: Iterable[str | Path]) -> list[list[Path]]:
+def find_duplicate_videos(paths: Iterable[str | Path], *, cancel_check=None) -> list[list[Path]]:
     """找出内容完全相同的重复视频分组。
 
     算法：按文件字节大小分组（跳过不存在或 0 字节文件）→ 同大小组仅做头尾 64KB 快速指纹
     → 仅对快速指纹仍碰撞的候选做全量 SHA-256 精确核验。
     """
+    is_cancelled = _resolve_cancel(cancel_check)
     by_size: dict[int, list[Path]] = {}
     seen_norm: set[str] = set()
     for raw in paths:
+        if is_cancelled():
+            return []
         try:
             p = Path(raw)
             norm = os.path.normcase(os.path.abspath(str(p)))
@@ -286,19 +358,27 @@ def find_duplicate_videos(paths: Iterable[str | Path]) -> list[list[Path]]:
 
     dup_groups: list[list[Path]] = []
     for size, same_size in by_size.items():
+        if is_cancelled():
+            return []
         if len(same_size) < 2:
             continue
         by_quick: dict[str, list[Path]] = {}
         for p in same_size:
-            fp = _quick_fingerprint(p, size)
+            if is_cancelled():
+                return []
+            fp = _quick_fingerprint(p, size, cancel_check=is_cancelled)
             if fp is not None:
                 by_quick.setdefault(fp, []).append(p)
         for quick_group in by_quick.values():
+            if is_cancelled():
+                return []
             if len(quick_group) < 2:
                 continue
             by_full: dict[str, list[Path]] = {}
             for p in quick_group:
-                digest = _full_sha256(p)
+                if is_cancelled():
+                    return []
+                digest = _full_sha256(p, cancel_check=is_cancelled)
                 if digest is not None:
                     by_full.setdefault(digest, []).append(p)
             for full_group in by_full.values():
@@ -309,23 +389,39 @@ def find_duplicate_videos(paths: Iterable[str | Path]) -> list[list[Path]]:
 
 
 def audit_videos(paths: Iterable[str | Path], *, max_workers: int = 4,
-                 timeout: float = 8.0) -> dict:
+                 timeout: float = 8.0, cancel_check=None) -> dict:
     """并发只读体检一批视频：返回元数据、淘宝光合规格告警与重复视频分组。"""
+    is_cancelled = _resolve_cancel(cancel_check)
     path_list = [Path(p) for p in paths]
     infos: dict[str, VideoInfo | None] = {}
-    if path_list:
+    if path_list and not is_cancelled():
         workers = max(1, min(int(max_workers), len(path_list)))
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [pool.submit(probe_video, p, timeout=timeout) for p in path_list]
-            for p, fut in zip(path_list, futures):
+        pool = ThreadPoolExecutor(max_workers=workers)
+        futures: list[tuple[Path, object]] = []
+        try:
+            for p in path_list:
+                if is_cancelled():
+                    break
+                futures.append((p, pool.submit(probe_video, p, timeout=timeout, cancel_check=is_cancelled)))
+            for p, fut in futures:
+                if is_cancelled():
+                    fut.cancel()
+                    continue
                 try:
                     infos[str(p)] = fut.result()
                 except Exception:
                     infos[str(p)] = None
+        finally:
+            if is_cancelled():
+                for _, fut in futures:
+                    fut.cancel()
+            pool.shutdown(wait=not is_cancelled(), cancel_futures=True)
 
     tmall_issues: dict[str, list[str]] = {}
     media_warnings: list[dict] = []
     for p in path_list:
+        if is_cancelled():
+            break
         key = str(p)
         info = infos.get(key)
         issues = check_tmall_video(p, info=info, timeout=timeout) if info is not None else []
@@ -341,7 +437,7 @@ def audit_videos(paths: Iterable[str | Path], *, max_workers: int = 4,
                 "size_bytes": info.size_bytes if info is not None else 0,
             })
 
-    duplicate_groups = find_duplicate_videos(path_list)
+    duplicate_groups = [] if is_cancelled() else find_duplicate_videos(path_list, cancel_check=is_cancelled)
     return {
         "infos": infos,
         "tmall_issues": tmall_issues,

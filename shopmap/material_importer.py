@@ -192,7 +192,7 @@ def annotate(items: list[VideoItem], goods: dict) -> None:
 
 
 def audit_scan_items(items: list[VideoItem], *, max_workers: int = 4,
-                     timeout: float = 8.0) -> dict:
+                     timeout: float = 8.0, cancel_check=None) -> dict:
     """对扫描到的视频做并发只读体检（淘宝光合硬规格 + 同批重复视频），回填至 VideoItem 并返回结构化汇总。
 
     全程严格只读，任意文件不可达/ffmpeg缺失/超时均安全降级不抛异常。
@@ -201,6 +201,7 @@ def audit_scan_items(items: list[VideoItem], *, max_workers: int = 4,
         [it.path for it in items],
         max_workers=max_workers,
         timeout=timeout,
+        cancel_check=cancel_check,
     )
     infos = report.get("infos") or {}
     tmall_issues = report.get("tmall_issues") or {}
@@ -208,12 +209,19 @@ def audit_scan_items(items: list[VideoItem], *, max_workers: int = 4,
 
     dup_peers: dict[str, list[str]] = {}
     for grp in dup_groups:
-        names = [p.name for p in grp]
+        name_counts: dict[str, int] = {}
+        for p in grp:
+            name_counts[p.name] = name_counts.get(p.name, 0) + 1
         for p in grp:
             key = path_key(p)
-            others = [n for n in names if n != p.name]
-            if not others:
-                others = [str(other) for other in grp if path_key(other) != key]
+            others: list[str] = []
+            for other in grp:
+                if path_key(other) == key:
+                    continue
+                if name_counts.get(other.name, 0) > 1:
+                    others.append(str(other))
+                else:
+                    others.append(other.name)
             dup_peers[key] = others
 
     for it in items:

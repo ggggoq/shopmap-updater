@@ -305,8 +305,16 @@ def log_lines(exc: BaseException) -> list[str]:
     return ["❌ " + ln for ln in describe(exc).splitlines() if ln.strip()]
 
 
+def _is_expected_business_error(exc: BaseException) -> bool:
+    """预期业务校验提示（如排期视频不足/规格不合规的 BatchError）：仅弹窗说明，不往桌面写错误日志 txt。"""
+    return any(cls.__name__ == "BatchError" for cls in type(exc).__mro__)
+
+
 def body(obj, title: str = "") -> str:
     """弹窗正文：异常走三段式翻译，普通文本原样返回。"""
     if isinstance(obj, BaseException):
-        return explain(obj, title)[1] + "\n\n" + report_hint(title or "操作失败", obj)
+        text = explain(obj, title)[1]
+        if _is_expected_business_error(obj):
+            return text
+        return text + "\n\n" + report_hint(title or "操作失败", obj)
     return str(obj)

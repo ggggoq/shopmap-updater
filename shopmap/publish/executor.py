@@ -315,15 +315,24 @@ def _tmall_failure(result, account):
         text = Path(result["log"]).read_text(encoding="utf-8", errors="replace")
     except (OSError, TypeError, KeyError):
         text = ""
-    text = re.sub(r"\x1b\[[0-9;]*m", "", text)
+    text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text)
     upload_errors = re.findall(r"UPLOAD_FAILED[:：]\s*([^\r\n]+)", text)
+    has_upload_failed = bool(upload_errors)
     if upload_errors:
         cause = upload_errors[-1].strip()
     else:
         errors = re.findall(r"^(?:[\w.]*Error|Exception)[:：]\s*([^\r\n]+)", text, re.M)
         cause = errors[-1].strip() if errors else ""
+    net_re = r"net::ERR_(?:CONNECTION|TIMED_OUT|NAME_NOT_RESOLVED)|Page\.goto: Timeout"
+    cause_is_net = bool(re.search(net_re, cause, re.I))
+    cause_is_cookie = "cookie is missing or expired" in cause.lower() or "cookie文件已失效" in cause
     pause = False
-    if re.search(r"net::ERR_(?:CONNECTION|TIMED_OUT|NAME_NOT_RESOLVED)|Page\.goto: Timeout", text, re.I):
+    if has_upload_failed and cause and not cause_is_net and not cause_is_cookie:
+        if "在本店商品库中搜索不到" in cause:
+            reason = f"{MAP_FIX_HINT} {cause[:240]}"
+        else:
+            reason = cause[:240]
+    elif re.search(net_re, text, re.I):
         reason = "无法连接光合页面，请先在这台电脑的浏览器打开光合创作者中心，检查网络。"
         pause = True
     elif "cookie is missing or expired" in text.lower() or "cookie文件已失效" in text:
@@ -549,8 +558,13 @@ def execute_platform(row: dict, platform: str, *, mode: str, commit: bool,
 
     # 淘宝光合前置硬规格体检：本地文件存在且明确违规时直接拦截，不再启动浏览器空跑。
     if platform == "tmall":
-        video_path = Path(plan["视频"])
-        if video_path.is_file():
+        raw_video = str(plan.get("视频") or "").strip()
+        video_path = Path(raw_video) if raw_video else None
+        try:
+            is_reg = bool(raw_video) and video_path is not None and video_path.is_file()
+        except OSError:
+            is_reg = False
+        if is_reg and video_path is not None:
             issues = media_probe.check_tmall_video(video_path)
             if issues:
                 reason = f"{'；'.join(issues)}，未启动上传"
@@ -559,7 +573,8 @@ def execute_platform(row: dict, platform: str, *, mode: str, commit: bool,
                 runlog.record("发布执行", f"[{rid}][{pf['label']}] 发布前拦截：{reason}", level="WARN")
                 print(f"[{rid}][{pf['label']}] 发布前拦截：{reason}")
                 return {**plan, "ok": False, "error": reason,
-                        "display_status": "失败", "pause_account": False}
+                        "display_status": "失败", "pause_account": False,
+                        "precheck_blocked": True}
 
     started = datetime.now(TZ8)
     marker = f"{_SUBMIT_MARK}{started:%Y-%m-%d %H:%M} [{verification_identity(row)}]"

@@ -16,6 +16,7 @@ from . import activity
 from . import diag
 from . import map_client as pmc
 from . import material_importer as mi
+from . import media_probe
 from . import runlog
 from . import theme as T
 from . import thumbs
@@ -73,7 +74,7 @@ def _media_issue_short_badge(it) -> tuple[str, str] | None:
         dur = getattr(it, "duration_s", None)
         if "最低 5 秒" in joined:
             if isinstance(dur, (int, float)):
-                return f"时长{dur:.1f}s(<5s)", "err"
+                return f"时长{media_probe.format_short_duration(dur)}s(<5s)", "err"
             return "时长<5秒", "err"
         if "最长 15 分钟" in joined:
             return "时长>15分", "err"
@@ -105,11 +106,28 @@ def _item_full_tip(it) -> str:
     return "\n".join(parts)
 
 
+def _norm_abs_key(path) -> str:
+    raw = str(path or "").strip()
+    if not raw:
+        return ""
+    try:
+        return os.path.normcase(os.path.abspath(raw))
+    except OSError:
+        return mi.path_key(raw)
+
+
 def _extract_media_audit(items: list[mi.VideoItem]) -> tuple[list[dict], list[list[Path]]]:
     """从已标注的 VideoItem 列表中汇总结构化 media_warnings 与 duplicate_groups。"""
     media_warnings: list[dict] = []
+    by_path: dict[str, mi.VideoItem] = {}
     by_name: dict[str, list[mi.VideoItem]] = {}
     for it in items:
+        pk_abs = _norm_abs_key(it.path)
+        if pk_abs:
+            by_path[pk_abs] = it
+        pk_raw = mi.path_key(it.path)
+        if pk_raw:
+            by_path.setdefault(pk_raw, it)
         by_name.setdefault(it.name, []).append(it)
         issues = list(getattr(it, "media_issues", None) or ())
         if issues:
@@ -126,20 +144,46 @@ def _extract_media_audit(items: list[mi.VideoItem]) -> tuple[list[dict], list[li
         dups = list(getattr(it, "duplicate_with", None) or ())
         if not dups:
             continue
-        k = mi.path_key(it.path)
+        k = _norm_abs_key(it.path)
         if k in visited:
             continue
         group_paths: list[Path] = [it.path]
         visited.add(k)
-        for peer_name in dups:
-            for peer in by_name.get(peer_name, ()):
-                pk = mi.path_key(peer.path)
+        for peer_ref in dups:
+            matched: list[mi.VideoItem] = []
+            ref_abs = _norm_abs_key(peer_ref)
+            ref_raw = mi.path_key(peer_ref)
+            if ref_abs in by_path:
+                matched = [by_path[ref_abs]]
+            elif ref_raw in by_path:
+                matched = [by_path[ref_raw]]
+            elif peer_ref in by_name:
+                matched = list(by_name[peer_ref])
+            else:
+                ref_name = Path(str(peer_ref)).name
+                if ref_name in by_name:
+                    matched = [p for p in by_name[ref_name] if _norm_abs_key(p.path) != k]
+            for peer in matched:
+                pk = _norm_abs_key(peer.path)
                 if pk not in visited:
                     visited.add(pk)
                     group_paths.append(peer.path)
         if len(group_paths) >= 2:
             duplicate_groups.append(group_paths)
     return media_warnings, duplicate_groups
+
+
+def _dup_group_label(grp: list[Path]) -> str:
+    name_counts: dict[str, int] = {}
+    for p in grp:
+        name_counts[p.name] = name_counts.get(p.name, 0) + 1
+    labels: list[str] = []
+    for p in grp:
+        if name_counts.get(p.name, 0) > 1 and p.parent.name:
+            labels.append(f"{p.parent.name}/{p.name}")
+        else:
+            labels.append(p.name)
+    return " 与 ".join(labels) + " 内容完全相同"
 
 
 def _summarize_media_warnings(items: list[mi.VideoItem], max_items: int = 12) -> list[str]:
@@ -153,7 +197,7 @@ def _summarize_media_warnings(items: list[mi.VideoItem], max_items: int = 12) ->
             shown += f" 等共 {len(parts)} 个"
         lines.append(f"视频体检预警 - 光合规格不合规（{len(media_warnings)} 个视频）：{shown}")
     if dup_groups:
-        pair_strs = [" 与 ".join(p.name for p in grp) + " 内容完全相同" for grp in dup_groups]
+        pair_strs = [_dup_group_label(grp) for grp in dup_groups]
         shown = "；".join(pair_strs[:max_items])
         if len(pair_strs) > max_items:
             shown += f" 等共 {len(pair_strs)} 组"
@@ -166,9 +210,11 @@ def _scan_status_badge(it) -> tuple[str, str]:
     hit = bool(getattr(it, "hit", False))
     note = (getattr(it, "note", "") or "").strip()
     kh = (getattr(it, "kuanhao", "") or "").strip()
+    media_badge = _media_issue_short_badge(it)
     if hit:
+        if media_badge is not None and media_badge[1] == "err":
+            return media_badge
         if not note:
-            media_badge = _media_issue_short_badge(it)
             if media_badge is not None:
                 return media_badge
             return "就绪", "ok"
@@ -187,6 +233,8 @@ def _scan_status_badge(it) -> tuple[str, str]:
         return "不在对照表", "err"
     if "有歧义" in note or "条记录" in note or "冲突" in note:
         return "对照表冲突", "err"
+    if media_badge is not None and media_badge[1] == "err":
+        return media_badge
     return _short_reason_text(note, "缺商品主数据"), "err"
 
 
@@ -648,6 +696,8 @@ class ImportStep:
         self.q: "queue.Queue[tuple]" = queue.Queue()
         self.running = False
         self._scanning = False
+        self._scan_token = 0
+        self._scanning_path = ""
         self._row_widgets: dict[str, tk.Canvas] = {}
         self._selected_row: "_ScanRow | None" = None
 
@@ -894,7 +944,9 @@ class ImportStep:
         if not self.items:
             self.hint.set("没有待发布视频" if self.scan_folder else "还没有扫描", "plain")
         else:
-            self.hint.set(f"{len(self.items)} 个视频 · 已勾选 {n}", "plain")
+            media_bad = sum(1 for it in self.items if getattr(it, "media_issues", None))
+            extra = f"（{media_bad} 个体检不合规未自动勾）" if media_bad else ""
+            self.hint.set(f"{len(self.items)} 个视频 · 已勾选 {n}{extra}", "plain")
         if self.day_list.exists(str(self.day)):
             text = f"{len(self.items)} / {n}" if self.scan_folder else "待扫描"
             self.day_list.item(str(self.day), values=(f"第 {self.day+1} 天",
@@ -903,7 +955,16 @@ class ImportStep:
     def _path_changed(self, *_):
         path = self.folder_var.get().strip()
         self.day_paths[self.day] = path
-        if self.scan_folder and Path(path) != Path(self.scan_folder):
+        if self._scanning and (not path or not getattr(self, "_scanning_path", "")
+                               or Path(path) != Path(self._scanning_path)):
+            self._scan_token = getattr(self, "_scan_token", 0) + 1
+            self._scanning = False
+            self.running = False
+            btn = getattr(self, "btn_scan", None)
+            if btn is not None:
+                btn.set_text("扫描文件夹")
+                btn.state(["!disabled"])
+        if self.scan_folder and (not path or Path(path) != Path(self.scan_folder)):
             self.items, self.checked, self.scan_folder = [], {}, None
             self.tree.clear()
             self.scans.pop(self.day, None)
@@ -1046,11 +1107,24 @@ class ImportStep:
         self._refresh_hint()
 
     def _set_all(self, v: bool) -> None:
+        by_iid = {getattr(it, "_iid", ""): it for it in self.items}
+        skipped_bad = 0
         for iid in self.tree.get_children():
+            if v:
+                it = by_iid.get(iid)
+                issues = list(getattr(it, "media_issues", None) or ()) if it is not None else []
+                if any("损坏" in m or "缺少视频画面轨" in m for m in issues):
+                    self.checked[iid] = False
+                    skipped_bad += 1
+                    continue
             self.checked[iid] = bool(v)
         for w in self._row_widgets.values():
             w.redraw()
         self._refresh_hint()
+        if skipped_bad:
+            toast = getattr(getattr(self, "app", None), "toast", None)
+            if callable(toast):
+                toast(f"已跳过 {skipped_bad} 个损坏视频（不可自动全选）")
 
     def _scan_unpublished(self, folder, index):
         items = mi.scan_folder(Path(folder).absolute())
@@ -1077,36 +1151,61 @@ class ImportStep:
         if not folder or not Path(folder).is_dir():
             ui.warn(self, "文件夹不可达", folder)
             return
-        if self._scanning:
-            return
+        token = getattr(self, "_scan_token", 0) + 1
+        self._scan_token = token
         self._scanning = True
         self._scanning_path = folder
         self.running = True          # --gui-run 的 pump 靠这个判断扫描结束
         self.btn_scan.set_text("扫描中…")
-        self.btn_scan.state(["disabled"])
+        self.btn_scan.state(["!disabled"])
         self.app.status(f"扫描 {Path(folder).name} …")
         self.log.line(f"扫描文件夹：{folder}")
         runlog.record("素材导入", f"扫描文件夹：{folder}")
 
+        def _is_stale() -> bool:
+            return getattr(self, "_scan_token", 0) != token
+
         def work():
             try:
-                items = self._scan_unpublished(folder, pb.existing_index(published_only=True))
+                index = pb.existing_index(published_only=True)
+                if _is_stale():
+                    return
+                items = self._scan_unpublished(folder, index)
+                if _is_stale():
+                    return
                 self.q.put(("log", f"扫到 {len(items)} 个视频，正在查「商品对应表」…"))
                 goods = mi.resolve_goods(
                     items,
-                    progress=lambda i, n, kh: self.q.put(("scan_prog", (i, n, kh))),
+                    progress=lambda i, n, kh: None if _is_stale() else self.q.put(("scan_prog", (i, n, kh))),
                     refresh=True,
                 )
+                if _is_stale():
+                    return
                 mi.annotate(items, goods)
-                mi.audit_scan_items(items)
-                self.q.put(("scanned", (items, None)))
+                if _is_stale():
+                    return
+                mi.audit_scan_items(items, cancel_check=_is_stale)
+                if _is_stale():
+                    return
+                self.q.put(("scanned", (items, None, token, folder)))
             except Exception as exc:  # noqa: BLE001
-                self.q.put(("scanned", (None, exc)))
+                if not _is_stale():
+                    self.q.put(("scanned", (None, exc, token, folder)))
 
         self.app.workers.start(work, name="扫描素材")
 
     def _apply_scan(self, payload) -> None:
-        items, err = payload
+        if len(payload) >= 4:
+            items, err, token, scan_path = payload[:4]
+        elif len(payload) == 3:
+            items, err, token = payload
+            scan_path = getattr(self, "_scanning_path", "")
+        else:
+            items, err = payload
+            token = getattr(self, "_scan_token", 0)
+            scan_path = getattr(self, "_scanning_path", "")
+        if token != getattr(self, "_scan_token", 0):
+            return
         self._scanning = False
         self.running = False
         self.btn_scan.set_text("扫描文件夹")
@@ -1120,11 +1219,12 @@ class ImportStep:
             self.app.status_done("扫描失败")
             ui.error(self, "扫描失败", diag.body(err, "扫描失败"))
             return
-        if Path(self.folder_var.get()) != Path(self._scanning_path):
+        target_folder = scan_path or getattr(self, "_scanning_path", "")
+        if target_folder and Path(self.folder_var.get()) != Path(target_folder):
             runlog.record("素材导入", "扫描结果已忽略：文件夹已更换，请重新扫描")
             self.app.status_done("文件夹已更换，请重新扫描")
             return
-        self.scan_folder = self._scanning_path
+        self.scan_folder = target_folder
         self.items = items
         self.media_warnings, self.duplicate_groups = _extract_media_audit(items)
         self.checked = {}
@@ -1133,18 +1233,24 @@ class ImportStep:
             iid = f"v{i}"
             it._iid = iid  # type: ignore[attr-defined]
             e = it.goods
-            st_txt = "就绪" if it.hit else (it.note or "缺商品主数据")
-            self.tree.add(iid, ("[x]" if it.hit else "[ ]", it.name, it.kuanhao or "-",
+            has_media_issue = bool(getattr(it, "media_issues", None))
+            default_checked = bool(it.hit) and not has_media_issue
+            st_txt = "就绪" if (it.hit and not has_media_issue) else (
+                "；".join(it.media_issues) if has_media_issue else (it.note or "缺商品主数据")
+            )
+            self.tree.add(iid, ("[x]" if default_checked else "[ ]", it.name, it.kuanhao or "-",
                                 e.get("光合商品ID") or "-", e.get("抖音商品ID") or "-",
                                 st_txt))
-            self.checked[iid] = bool(it.hit)
+            self.checked[iid] = default_checked
         self._render_rows()
         hit = sum(1 for i in items if i.hit)
         partial = sum(1 for i in items if i.hit and (i.note or "").strip())
         miss = len(items) - hit
+        media_bad = sum(1 for i in items if getattr(i, "media_issues", None))
         kh_count = len({i.kuanhao for i in items if i.kuanhao})
         ready_desc = f"{hit} 个就绪（{partial} 个缺单平台ID）" if partial else f"{hit} 个就绪"
-        summary = f"扫描到 {len(items)} 个视频，{kh_count} 个款号；其中 {ready_desc}，{miss} 个缺商品主数据"
+        media_desc = f"，{media_bad} 个视频体检不合规（默认未勾选）" if media_bad else ""
+        summary = f"扫描到 {len(items)} 个视频，{kh_count} 个款号；其中 {ready_desc}，{miss} 个缺商品主数据{media_desc}"
         self.log.line(summary)
         runlog.record("素材导入", summary)
         for line in _summarize_scan_issues(items):
@@ -1711,16 +1817,18 @@ class _ScanRow(tk.Canvas):
                                y_min=0, y_max=cy, x_max=x[1] + _w[1]),
         )
 
-        meta = ("主图已上传" if self.it.hit else "未上传主图") + "    " + _mb(self.it.size)
+        base_meta = ("主图已上传" if self.it.hit else "未上传主图") + "    " + _mb(self.it.size)
         media_issues = list(getattr(self.it, "media_issues", None) or ())
         dup_with = list(getattr(self.it, "duplicate_with", None) or ())
         meta_fill = T.T4
         if media_issues:
-            meta = f"{meta}    ⚠ {'；'.join(media_issues)}"
+            meta = f"⚠ {'；'.join(media_issues)}    {base_meta}"
             meta_fill = T.RED
         elif dup_with:
-            meta = f"{meta}    ⚠ 重复：{'、'.join(dup_with)}"
+            meta = f"⚠ 重复：{'、'.join(dup_with)}    {base_meta}"
             meta_fill = T.WARN
+        else:
+            meta = base_meta
         meta_shown = meta
         while T.text_w(meta_shown, T.f(11)) > maxw and len(meta_shown) > 6:
             meta_shown = meta_shown[:-2]
@@ -1874,9 +1982,9 @@ class _ScanRow(tk.Canvas):
 
     def status_full_text(self) -> str:
         txt, _kind = _scan_status_badge(self.it)
-        note = (getattr(self.it, "note", "") or "").strip()
-        if note:
-            return f"{txt}：{note}"
+        full_tip = _item_full_tip(self.it).strip()
+        if full_tip:
+            return f"{txt}：{full_tip}"
         return txt
 
     def row_summary_text(self) -> str:
@@ -2287,6 +2395,7 @@ class SchedStep:
             ui.warn(self.import_step, "条数不对", f"每日条数须在 1–{ps.MAX_PER_DAY} 之间")
             return
         self._inputs = (sources, self.n_var.get(), self.date_var.get())
+        self._manual_folders = {folder for folder, selected in sources if selected is not None}
         self._pv_payload = None
         self._plan_written = False
         self._plan = []
@@ -2366,7 +2475,17 @@ class SchedStep:
             goods = mi.resolve_goods(
                 items, progress=lambda i, n, kh: q.put(("scan_prog", (i, n, kh))))
             mi.annotate(items, goods)
-            res = pb.build_days(groups, per_day, base, index, cleaned_folders=cleaned)
+            mi.audit_scan_items(items)
+            for line in _summarize_media_warnings(items):
+                q.put(("log", line))
+            require_tmall = bool(getattr(self.app, "plat", {}).get("tmall", True))
+            manual_folders = set(getattr(self, "_manual_folders", ()))
+            res = pb.build_days(
+                groups, per_day, base, index,
+                cleaned_folders=cleaned,
+                require_tmall=require_tmall,
+                manual_folders=manual_folders,
+            )
             # 只读回本批要排的这些行
             kuanhaos = [p.get("款号", "") for p in res["plan"]]
             videos_by_kh = {}
@@ -2536,15 +2655,18 @@ class SchedPreview(T.Modal):
                 names = []
         self._kw_names = list(names)
 
+        app_tmall_on = bool(getattr(self.app, "plat", {}).get("tmall", True))
         for p in self.plan:
             rid = p.get("recordId", "")
             pref = saved.get(rid) or {}
+            tm_ok = bool(p.get("光合可发", True)) and app_tmall_on
             dy_ok = bool(p.get("抖音可发"))
-            p.setdefault("_tmall", bool(pref.get("tmall", True)))
-            p.setdefault("_douyin", bool(pref.get("douyin", dy_ok)) and dy_ok)
+            p["_tm_ok"] = tm_ok
             p["_dy_ok"] = dy_ok
+            p["_tmall"] = bool(pref.get("tmall", tm_ok)) and tm_ok
+            p["_douyin"] = bool(pref.get("douyin", dy_ok)) and dy_ok
             p.setdefault("_kw", (p.get("关键词") or "").strip())
-            p.setdefault("_ai_t", False)
+            p["_ai_t"] = bool(p.get("_ai_t")) and tm_ok
             p["_ai_d"] = bool(p.get("_ai_d")) and dy_ok
 
         self._kw_menu = tk.Menu(self, tearoff=0)
@@ -2764,7 +2886,10 @@ class SchedPreview(T.Modal):
 
         plats = tk.Frame(row, bg=bg)
         plats.grid(row=0, column=3, sticky="nw", pady=10)
-        cv_t = self._mk_pcb(plats, p, "tmall", "光合", True)
+        tm_ok = bool(p.get("_tm_ok", True))
+        tm_reason = (p.get("光合原因") or "").strip()
+        lbl_tm = "光合" if tm_ok else (f"光合（{tm_reason[:8]}）" if tm_reason else "光合（不可发）")
+        cv_t = self._mk_pcb(plats, p, "tmall", lbl_tm, tm_ok)
         cv_t.pack(anchor="w")
         lbl_dy = "抖音" if p["_dy_ok"] else "抖音（无商品ID）"
         cv_d = self._mk_pcb(plats, p, "douyin", lbl_dy, bool(p["_dy_ok"]))
@@ -2773,7 +2898,7 @@ class SchedPreview(T.Modal):
         # 两列 AI 标注：光合 / 抖音 各一列，跟平台可用性联动
         ai_t = tk.Frame(row, bg=bg)
         ai_t.grid(row=0, column=4, sticky="nw", pady=10)
-        cv_at = self._mk_aib(ai_t, p, "tmall", "标注含AI生成", True)
+        cv_at = self._mk_aib(ai_t, p, "tmall", "标注含AI生成", tm_ok)
         cv_at.pack(anchor="w")
         ai_d = tk.Frame(row, bg=bg)
         ai_d.grid(row=0, column=5, sticky="nw", pady=10)
@@ -2793,7 +2918,7 @@ class SchedPreview(T.Modal):
 
         tk.Frame(row, bg=T.LINE2, height=1).grid(row=1, column=0, columnspan=8, sticky="ew")
         self._rowrefs.append({"p": p, "index": idx, "frame": row, "tm": cv_t, "dy": cv_d, "kw": cb,
-                              "lbl_t": "光合", "lbl_d": lbl_dy, "dy_ok": bool(p["_dy_ok"]),
+                              "lbl_t": lbl_tm, "lbl_d": lbl_dy, "tm_ok": tm_ok, "dy_ok": bool(p["_dy_ok"]),
                               "ai_t": cv_at, "ai_d": cv_ad})
         return row
 
@@ -2824,6 +2949,8 @@ class SchedPreview(T.Modal):
             cv.create_text(20, 11, text=label, anchor="w", fill="#B9BDC9", font=fnt)
 
     def _toggle_plat(self, p, key):
+        if key == "tmall" and not p.get("_tm_ok", True):
+            return
         if key == "douyin" and not p["_dy_ok"]:
             return
         p["_" + key] = not p["_" + key]
@@ -2832,14 +2959,14 @@ class SchedPreview(T.Modal):
     def _repaint_row(self, p):
         for ref in self._rowrefs:
             if ref["p"] is p:
-                self._paint_pcb(ref["tm"], p, "tmall", ref["lbl_t"], True)
+                self._paint_pcb(ref["tm"], p, "tmall", ref["lbl_t"], bool(ref.get("tm_ok", True)))
                 self._paint_pcb(ref["dy"], p, "douyin", ref["lbl_d"], ref["dy_ok"])
                 return
 
     def _repaint_all(self):
         for ref in self._rowrefs:
             p = ref["p"]
-            self._paint_pcb(ref["tm"], p, "tmall", ref["lbl_t"], True)
+            self._paint_pcb(ref["tm"], p, "tmall", ref["lbl_t"], bool(ref.get("tm_ok", True)))
             self._paint_pcb(ref["dy"], p, "douyin", ref["lbl_d"], ref["dy_ok"])
 
     def _mk_aib(self, parent, p, key, label, enabled) -> tk.Canvas:
@@ -2867,10 +2994,13 @@ class SchedPreview(T.Modal):
                            fill="#B45309" if on else T.T2, font=T.f(11.5))
         else:
             T.round_rect(cv, 0, 4, 14, 18, 4, fill="#F1F2F7", outline="#E3E5EE")
-            cv.create_text(20, 11, text="抖音不可发", anchor="w", fill="#B9BDC9",
-                           font=T.f(11.5))
+            cv.create_text(20, 11, text="光合不可发" if key == "tmall" else "抖音不可发",
+                           anchor="w", fill="#B9BDC9", font=T.f(11.5))
 
     def _toggle_ai(self, p, key):
+        if key == "tmall" and not p.get("_tm_ok", True):
+            self.app.toast("这一行光合发不了，不用标光合那列")
+            return
         if key == "douyin" and not p["_dy_ok"]:
             self.app.toast("这一行抖音发不了，不用标抖音那列")
             return
@@ -2882,18 +3012,18 @@ class SchedPreview(T.Modal):
     def _repaint_ai(self, p):
         for ref in self._rowrefs:
             if ref["p"] is p:
-                self._paint_aib(ref["ai_t"], p, "tmall", "标注含AI生成", True)
+                self._paint_aib(ref["ai_t"], p, "tmall", "标注含AI生成", bool(p.get("_tm_ok", True)))
                 self._paint_aib(ref["ai_d"], p, "douyin", "标注含AI生成",
                                 bool(p["_dy_ok"]))
                 return
 
     def _set_ai(self, val: bool):
         for p in self.visible:
-            p["_ai_t"] = bool(val)
+            p["_ai_t"] = bool(val) and bool(p.get("_tm_ok", True))
             p["_ai_d"] = bool(val) and bool(p["_dy_ok"])
         for ref in self._rowrefs:
             p = ref["p"]
-            self._paint_aib(ref["ai_t"], p, "tmall", "标注含AI生成", True)
+            self._paint_aib(ref["ai_t"], p, "tmall", "标注含AI生成", bool(p.get("_tm_ok", True)))
             self._paint_aib(ref["ai_d"], p, "douyin", "标注含AI生成", bool(p["_dy_ok"]))
         self._update_stat()
 
@@ -2909,7 +3039,7 @@ class SchedPreview(T.Modal):
     # ---------- 批量 ----------
     def _set_plats(self, key: str, val: bool):
         for p in self.visible:
-            if key in ("", "tmall"):
+            if key in ("", "tmall") and p.get("_tm_ok", True):
                 p["_tmall"] = val
             if key in ("", "douyin") and p["_dy_ok"]:
                 p["_douyin"] = val
@@ -2917,7 +3047,7 @@ class SchedPreview(T.Modal):
 
     def _only_tmall(self):
         for p in self.visible:
-            p["_tmall"] = True
+            p["_tmall"] = bool(p.get("_tm_ok", True))
             p["_douyin"] = False
         self._repaint_all()
 
@@ -2987,7 +3117,12 @@ class SchedPreview(T.Modal):
                 if box.current():
                     on = box.current() == 1
                     for p in self.plan:
-                        p[key] = on and (key not in ("_douyin", "_ai_d") or p["_dy_ok"])
+                        if key in ("_tmall", "_ai_t"):
+                            p[key] = on and bool(p.get("_tm_ok", True))
+                        elif key in ("_douyin", "_ai_d"):
+                            p[key] = on and bool(p["_dy_ok"])
+                        else:
+                            p[key] = on
             if kw.current():
                 self._assign_keywords(self.plan, self._kw_names if kw.current()==1 else [kw.get()], empty.get())
             self._repaint_all()
@@ -3035,15 +3170,18 @@ class SchedPreview(T.Modal):
             rid = p.get("recordId", "")
             if not rid:
                 continue
-            prefs[rid] = {"tmall": bool(p["_tmall"]), "douyin": bool(p["_douyin"])}
+            tm_on = bool(p["_tmall"]) and bool(p.get("_tm_ok", True))
+            dy_on = bool(p["_douyin"]) and bool(p["_dy_ok"])
+            prefs[rid] = {"tmall": tm_on, "douyin": dy_on}
             cur = (p.get("关键词") or "").strip()
             if p["_kw"] != cur:
                 kws.append((rid, p["_kw"]))
-            p["douyin"] = bool(p["_douyin"])
-            p["tmall"] = bool(p["_tmall"])
+            p["douyin"] = dy_on
+            p["tmall"] = tm_on
             p["关键词"] = p["_kw"]
         ai_pairs = [(p.get("recordId", ""),
-                     {"tmall": bool(p.get("_ai_t")), "douyin": bool(p.get("_ai_d"))})
+                     {"tmall": bool(p.get("_ai_t")) and bool(p.get("_tm_ok", True)),
+                      "douyin": bool(p.get("_ai_d")) and bool(p["_dy_ok"])})
                      for p in plan if p.get("recordId", "")]
         payload = self.step._pv_payload
         items = payload[3] if payload and len(payload) > 3 else self.step.import_step.items

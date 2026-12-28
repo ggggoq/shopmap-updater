@@ -13,9 +13,34 @@ from datetime import timedelta
 from pathlib import Path
 
 from ..settings import MAIN_FIELD, MAIN_TABLE_ID, PLATFORM_FIELD
+from .. import media_probe
 from ..material_importer import is_invalid_ai_text, path_key as _norm
 from . import rowstore as dws
 from . import schedule as sched
+
+
+def _tmall_media_issues_for_path(raw_path: str | Path | None) -> list[str]:
+    """仅当本地文件真实存在且为常规文件时做淘宝光合硬规格核验；虚拟测试路径或 SMB 异常安全放行。"""
+    raw = str(raw_path or "").strip()
+    if not raw:
+        return []
+    try:
+        p = Path(raw)
+        is_reg = p.is_file()
+    except OSError:
+        return []
+    if not is_reg:
+        return []
+    return list(media_probe.check_tmall_video(p))
+
+
+def _tmall_media_issues_for_item(item) -> list[str]:
+    """优先复用扫描已体检的 item.media_issues，否则仅对真实常规文件安全只读探测。"""
+    existing = list(getattr(item, "media_issues", None) or ())
+    if existing:
+        return existing
+    raw = getattr(item, "path", None) or getattr(item, "abs_path", "")
+    return _tmall_media_issues_for_path(raw)
 
 
 class BatchError(Exception):
@@ -111,6 +136,13 @@ def build(folder: str | Path, per_day: int, base_date: str | None = None,
     for r in picked:
         pl = plan_for(r, "tmall", ignore_status=True)
         if pl.get("action") == "run":
+            media_issues = _tmall_media_issues_for_path(
+                pl.get("视频") or dws.row_value(r, "视频路径")
+            )
+            if media_issues:
+                skipped.append(((dws.row_value(r, "排序") or "").strip(),
+                                "；".join(media_issues)))
+                continue
             publishable.append(r)
         else:
             skipped.append(((dws.row_value(r, "排序") or "").strip(),
@@ -233,8 +265,15 @@ def _is_tmall_in_flight(row: dict) -> bool:
     )
 
 
+def _is_corrupt_media_issue(issues: list[str]) -> bool:
+    """判断视频体检问题是否属于硬损坏/缺少视频画面轨（任意平台均不可发布）。"""
+    return any("损坏" in m or "缺少视频画面轨" in m for m in issues)
+
+
 def build_from_scan(videos, per_day: int, base_date: str | None = None,
-                    existing: dict | None = None) -> dict:
+                    existing: dict | None = None, *,
+                    require_tmall: bool = True,
+                    allow_douyin_fallback: bool = False) -> dict:
     """按**文件夹扫描结果**生成排期——不要求先导入主表。
 
     与 build() 的区别：行的来源是文件夹本身，而不是主表里"已经导入的行"。
@@ -253,7 +292,9 @@ def build_from_scan(videos, per_day: int, base_date: str | None = None,
                 "message": f"文件夹内视频为{n}条，正好{per_day}条"}
 
     idx = existing if existing is not None else existing_index()
-    publishable, skipped = [], []
+    tmall_ready: list[tuple] = []
+    douyin_fallback: list[tuple] = []
+    skipped = []
     for it in videos:
         ex = idx.get(_norm(it.abs_path)) or {}
         if ex.get("ambiguous"):
@@ -264,34 +305,62 @@ def build_from_scan(videos, per_day: int, base_date: str | None = None,
         if ex.get("workid"):
             skipped.append((it.kuanhao or it.name, "已发过（表里有作品id）"))
             continue
-        if _is_tmall_in_flight(ex.get("row") or {}):
+        if require_tmall and _is_tmall_in_flight(ex.get("row") or {}):
             skipped.append((it.kuanhao or it.name, "已提交光合待核对（不重复排期）"))
             continue
-        g = it.goods or {}
-        if not g.get("光合商品ID"):
-            skipped.append((it.kuanhao or it.name, "缺光合商品ID"))
+        media_issues = _tmall_media_issues_for_item(it)
+        if _is_corrupt_media_issue(media_issues):
+            skipped.append((it.kuanhao or it.name, "；".join(media_issues)))
             continue
-        publishable.append(it)
+        g = it.goods or {}
+        has_tb = bool(g.get("光合商品ID"))
+        has_dy = bool(g.get("抖音商品ID"))
+        if not require_tmall:
+            if not has_dy:
+                skipped.append((it.kuanhao or it.name, "缺抖音商品ID"))
+                continue
+            tmall_ready.append((it, False, media_issues, "只发抖音模式"))
+            continue
+        if has_tb and not media_issues:
+            tmall_ready.append((it, True, [], ""))
+            continue
+        why = "缺光合商品ID" if not has_tb else "；".join(media_issues)
+        if allow_douyin_fallback and has_dy:
+            douyin_fallback.append((it, False, media_issues, why))
+        else:
+            skipped.append((it.kuanhao or it.name, why))
+
+    publishable: list[tuple] = list(tmall_ready)
+    if require_tmall and allow_douyin_fallback and douyin_fallback:
+        if len(publishable) < per_day:
+            need = per_day - len(publishable)
+            publishable.extend(douyin_fallback[:need])
+            for it, _ok, _mi, why in douyin_fallback[need:]:
+                skipped.append((it.kuanhao or it.name, why))
+        else:
+            for it, _ok, _mi, why in douyin_fallback:
+                skipped.append((it.kuanhao or it.name, why))
 
     if len(publishable) < per_day:
         detail = "；".join(f"{k}:{w}" for k, w in skipped[:3])
+        plat_desc = "能发抖音" if not require_tmall else ("可排期" if allow_douyin_fallback else "能发光合")
         raise BatchError(
-            f"这个文件夹里有 {len(publishable)} 个视频能发光合，不够 {per_day} 条"
+            f"这个文件夹里有 {len(publishable)} 个视频{plat_desc}，不够 {per_day} 条"
             + (f"（跳过：{detail}）" if detail else ""))
 
     day = sched.review_date(base_date)
     items, meta = [], []
-    for seq, it in enumerate(publishable[:per_day], 1):
+    for seq, (it, tm_ok, _mi, tm_reason) in enumerate(publishable[:per_day], 1):
         ex = idx.get(_norm(it.abs_path)) or {}
         rid = ex.get("rid") or ("pending:" + it.abs_path)
         g = it.goods or {}
         label = f"{it.kuanhao} {(g.get('商品标题') or it.name)[:18]}"
         items.append((rid, str(seq), label))
-        meta.append((it, ex))
+        meta.append((it, ex, tm_ok, tm_reason))
 
     plan = sched.plan(items, day, per_day)
     from .. import activity, ailabel
-    for p, (it, ex) in zip(plan, meta):
+    for p, (it, ex, tm_ok, tm_reason) in zip(plan, meta):
         g = it.goods or {}
         p["款号"] = (it.kuanhao or "").upper()
         p["视频"] = it.abs_path
@@ -304,14 +373,24 @@ def build_from_scan(videos, per_day: int, base_date: str | None = None,
         texts = [dws.row_value(old, field) for field in ("标题", "正文", "话题")] if old else []
         p["待补主图"] = bool(old) and not has_pic
         p["待补文案"] = bool(old) and (not any(texts) or any(is_invalid_ai_text(t) for t in texts))
-        dy_ok = bool(g.get("抖音商品ID")) and bool(g.get("小黄车标题"))
+        p["光合可发"] = bool(tm_ok)
+        p["光合原因"] = "" if tm_ok else (tm_reason or "不可发光合")
+        if tm_ok:
+            dy_ok = bool(g.get("抖音商品ID")) and bool(g.get("小黄车标题"))
+        else:
+            dy_ok = bool(g.get("抖音商品ID"))
         p["抖音可发"] = dy_ok
         p["抖音原因"] = "" if dy_ok else ("缺小黄车标题" if g.get("抖音商品ID") else "缺抖音商品")
         p["抖音原因全"] = p["抖音原因"]
-        p["平台"] = "光合 + 抖音" if dy_ok else "光合"
+        if tm_ok and dy_ok:
+            p["平台"] = "光合 + 抖音"
+        elif tm_ok:
+            p["平台"] = "光合"
+        else:
+            p["平台"] = "抖音"
         labels = ailabel.current(ex.get("row") or {})
-        p["_ai_t"] = ailabel.checked(labels.get("tmall"))
-        p["_ai_d"] = dy_ok and ailabel.checked(labels.get("douyin"))
+        p["_ai_t"] = bool(tm_ok) and ailabel.checked(labels.get("tmall"))
+        p["_ai_d"] = bool(dy_ok) and ailabel.checked(labels.get("douyin"))
         try:
             p["关键词"] = activity.current(ex["row"]) if ex.get("row") else ""
         except Exception:  # noqa: BLE001 — 读不到就留空，别挡住排期
@@ -323,20 +402,32 @@ def build_from_scan(videos, per_day: int, base_date: str | None = None,
             "from_scan": True}
 
 
-def build_days(groups, per_day: int, base_date: str, existing=None, *, cleaned_folders=()) -> dict:
+def build_days(groups, per_day: int, base_date: str, existing=None, *,
+               cleaned_folders=(), require_tmall: bool = True,
+               manual_folders=()) -> dict:
     """同一次读表快照，按文件夹分别挑行；不让前一天跨夜的时间与后一天重合。"""
     if not 1 <= len(groups) <= 31 or not 1 <= per_day <= sched.MAX_PER_DAY:
         raise BatchError(f"请选择 1–31 天，每天 1–{sched.MAX_PER_DAY} 条")
     first = sched.review_date(base_date)
     index = existing_index() if existing is None else existing
     stride = (per_day * sched.SLOT_STEP_MIN + 1439) // 1440
-    plan, days = [], []
+    plan, days, all_skipped = [], [], []
     seen = set()
+    manual_set = set(manual_folders or ())
     for number, (folder, items) in enumerate(groups, 1):
         day = first + timedelta(days=(number - 1) * stride)
         target = min(len(items), per_day) if folder in cleaned_folders else per_day
         try:
-            rows = build_from_scan(items, target, day.isoformat(), index)["plan"] if target else []
+            day_res = (
+                build_from_scan(
+                    items, target, day.isoformat(), index,
+                    require_tmall=require_tmall,
+                    allow_douyin_fallback=(folder in manual_set),
+                )
+                if target else {"plan": [], "skipped": []}
+            )
+            rows = day_res["plan"]
+            all_skipped.extend(day_res.get("skipped") or [])
         except BatchError as exc:
             raise BatchError(f"第 {number} 天 · {folder}：{exc}") from exc
         label = f"第 {number} 天 · {day:%m-%d}"
@@ -347,7 +438,7 @@ def build_days(groups, per_day: int, base_date: str, existing=None, *, cleaned_f
             seen.add(row["recordId"])
             row["day"] = number
             plan.append(row)
-    return {"base_date": first.isoformat(), "per_day": per_day, "days": days, "plan": plan}
+    return {"base_date": first.isoformat(), "per_day": per_day, "days": days, "plan": plan, "skipped": all_skipped}
 
 
 def write_reviewed_plan(plan, keyword_pairs, ai_pairs):
