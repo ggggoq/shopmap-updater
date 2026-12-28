@@ -37,7 +37,7 @@ HIDDEN = [
     "shopmap.gui", "shopmap.importer_gui", "shopmap.datepicker",
     "shopmap.updater", "shopmap.map_client", "shopmap.catalog",
     "shopmap.shop_login", "shopmap.dws_client", "shopmap.settings",
-    "shopmap.material_importer",
+    "shopmap.material_importer", "shopmap.media_probe",
     # 发布执行（③ 页签）
     "shopmap.publish_gui",
     "shopmap.publish.executor", "shopmap.publish.platforms",
@@ -109,7 +109,8 @@ def preflight() -> int:
         print("❌ shopmap 包有语法错误，先修再打包")
         return 2
     for mod in ("shopmap.app", "shopmap.launcher", "shopmap.publish_gui",
-                "shopmap.publish.executor", "shopmap.publish.platforms"):
+                "shopmap.publish.executor", "shopmap.publish.platforms",
+                "shopmap.media_probe"):
         try:
             importlib.import_module(mod)
         except Exception as exc:  # noqa: BLE001

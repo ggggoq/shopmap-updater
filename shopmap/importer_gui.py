@@ -65,6 +65,102 @@ def _short_reason_text(note: str, default: str, max_chars: int = 10) -> str:
     return s
 
 
+def _media_issue_short_badge(it) -> tuple[str, str] | None:
+    """把视频体检告警翻译为短状态胶囊；无告警返回 None。"""
+    issues = list(getattr(it, "media_issues", None) or ())
+    if issues:
+        joined = "；".join(issues)
+        dur = getattr(it, "duration_s", None)
+        if "最低 5 秒" in joined:
+            if isinstance(dur, (int, float)):
+                return f"时长{dur:.1f}s(<5s)", "err"
+            return "时长<5秒", "err"
+        if "最长 15 分钟" in joined:
+            return "时长>15分", "err"
+        if "最低 720p" in joined:
+            return "分辨率<720p", "err"
+        if "1.5 GB" in joined:
+            return "体积>1.5GB", "err"
+        if "损坏或缺少视频画面轨" in joined:
+            return "视频损坏", "err"
+        return "视频不合规", "err"
+    dups = list(getattr(it, "duplicate_with", None) or ())
+    if dups:
+        return "重复视频", "warn"
+    return None
+
+
+def _item_full_tip(it) -> str:
+    """汇总单条视频的完整悬停说明（对照表提示 + 视频体检告警 + 重复视频提示）。"""
+    parts: list[str] = []
+    note = (getattr(it, "note", "") or "").strip()
+    if note:
+        parts.append(note)
+    issues = list(getattr(it, "media_issues", None) or ())
+    if issues:
+        parts.append("【光合视频体检预警】" + "；".join(issues))
+    dups = list(getattr(it, "duplicate_with", None) or ())
+    if dups:
+        parts.append("【重复视频预警】与以下文件内容完全相同：" + "、".join(dups))
+    return "\n".join(parts)
+
+
+def _extract_media_audit(items: list[mi.VideoItem]) -> tuple[list[dict], list[list[Path]]]:
+    """从已标注的 VideoItem 列表中汇总结构化 media_warnings 与 duplicate_groups。"""
+    media_warnings: list[dict] = []
+    by_name: dict[str, list[mi.VideoItem]] = {}
+    for it in items:
+        by_name.setdefault(it.name, []).append(it)
+        issues = list(getattr(it, "media_issues", None) or ())
+        if issues:
+            media_warnings.append({
+                "path": it.abs_path,
+                "name": it.name,
+                "issues": issues,
+                "duration_s": getattr(it, "duration_s", None),
+            })
+
+    duplicate_groups: list[list[Path]] = []
+    visited: set[str] = set()
+    for it in items:
+        dups = list(getattr(it, "duplicate_with", None) or ())
+        if not dups:
+            continue
+        k = mi.path_key(it.path)
+        if k in visited:
+            continue
+        group_paths: list[Path] = [it.path]
+        visited.add(k)
+        for peer_name in dups:
+            for peer in by_name.get(peer_name, ()):
+                pk = mi.path_key(peer.path)
+                if pk not in visited:
+                    visited.add(pk)
+                    group_paths.append(peer.path)
+        if len(group_paths) >= 2:
+            duplicate_groups.append(group_paths)
+    return media_warnings, duplicate_groups
+
+
+def _summarize_media_warnings(items: list[mi.VideoItem], max_items: int = 12) -> list[str]:
+    """生成清晰中文视频体检预警摘要行（含精确文件名、秒数/规格问题与重复文件对）。"""
+    media_warnings, dup_groups = _extract_media_audit(items)
+    lines: list[str] = []
+    if media_warnings:
+        parts = [f"{w['name']}（{'；'.join(w['issues'])}）" for w in media_warnings]
+        shown = "；".join(parts[:max_items])
+        if len(parts) > max_items:
+            shown += f" 等共 {len(parts)} 个"
+        lines.append(f"视频体检预警 - 光合规格不合规（{len(media_warnings)} 个视频）：{shown}")
+    if dup_groups:
+        pair_strs = [" 与 ".join(p.name for p in grp) + " 内容完全相同" for grp in dup_groups]
+        shown = "；".join(pair_strs[:max_items])
+        if len(pair_strs) > max_items:
+            shown += f" 等共 {len(pair_strs)} 组"
+        lines.append(f"视频体检预警 - 重复视频（{len(dup_groups)} 组）：{shown}")
+    return lines
+
+
 def _scan_status_badge(it) -> tuple[str, str]:
     """返回第 3 步状态胶囊的 (可读短标签, 样式级别: 'ok' | 'warn' | 'err')。"""
     hit = bool(getattr(it, "hit", False))
@@ -72,6 +168,9 @@ def _scan_status_badge(it) -> tuple[str, str]:
     kh = (getattr(it, "kuanhao", "") or "").strip()
     if hit:
         if not note:
+            media_badge = _media_issue_short_badge(it)
+            if media_badge is not None:
+                return media_badge
             return "就绪", "ok"
         miss_tb = "光合商品ID" in note
         miss_dy = "抖音商品ID" in note
@@ -129,6 +228,7 @@ def _summarize_scan_issues(items: list[mi.VideoItem], max_per_group: int = 15) -
 
     _emit("扫描未命中明细", miss_groups)
     _emit("扫描提示明细", warn_groups)
+    lines.extend(_summarize_media_warnings(items))
     return lines
 
 
@@ -542,6 +642,8 @@ class ImportStep:
         self.app = app
         self.items: list[mi.VideoItem] = []
         self.checked: dict[str, bool] = {}
+        self.media_warnings: list[dict] = []
+        self.duplicate_groups: list[list[Path]] = []
         self.tree = TreeShim()
         self.q: "queue.Queue[tuple]" = queue.Queue()
         self.running = False
@@ -632,6 +734,23 @@ class ImportStep:
         self.hint = T.Chip(bar, "还没有扫描", kind="plain",
                            copy_handler=self._copy_from_chrome)
         self.hint.pack(side="right")
+
+        # 视频体检预警条（仅命中光合规格不合规或重复视频时显示，中文标红）
+        self._media_banner = tk.Frame(
+            body, bg=T.RED_SOFT, highlightthickness=1,
+            highlightbackground=T.RED, bd=0,
+        )
+        self._media_banner_lbl = tk.Label(
+            self._media_banner, text="", bg=T.RED_SOFT, fg=T.RED,
+            justify="left", anchor="w", wraplength=860,
+            font=T.f(11.5, "bold"), padx=10, pady=6,
+        )
+        self._media_banner_lbl.pack(fill="x", expand=True)
+        _bind_label_copy(
+            self._media_banner_lbl,
+            lambda: self._media_banner_lbl.cget("text"),
+            self._copy_text, "视频体检预警",
+        )
 
         # 表头 + 行
         self.head = T.ListHead(body, [(t, w) for t, w in self.COLS], h=32,
@@ -850,8 +969,33 @@ class ImportStep:
             w.destroy()
         self._row_widgets = {}
 
+    def _refresh_media_banner(self) -> None:
+        self.media_warnings, self.duplicate_groups = _extract_media_audit(self.items)
+        banner = getattr(self, "_media_banner", None)
+        lbl = getattr(self, "_media_banner_lbl", None)
+        head = getattr(self, "head", None)
+        if banner is None or lbl is None:
+            return
+        lines = _summarize_media_warnings(self.items, max_items=6)
+        if not lines:
+            try:
+                banner.pack_forget()
+            except tk.TclError:
+                pass
+            return
+        try:
+            lbl.configure(text="⚠ " + "\n⚠ ".join(lines))
+            if not banner.winfo_manager():
+                if head is not None and head.winfo_manager():
+                    banner.pack(before=head, fill="x", padx=16, pady=(6, 0))
+                else:
+                    banner.pack(fill="x", padx=16, pady=(6, 0))
+        except tk.TclError:
+            pass
+
     def _render_rows(self) -> None:
         self._clear_rows()
+        self._refresh_media_banner()
         if not self.items:
             lbl1 = tk.Label(self.rows.inner,
                             text="没有待发布视频" if self.scan_folder else "还没有扫描",
@@ -954,6 +1098,7 @@ class ImportStep:
                     refresh=True,
                 )
                 mi.annotate(items, goods)
+                mi.audit_scan_items(items)
                 self.q.put(("scanned", (items, None)))
             except Exception as exc:  # noqa: BLE001
                 self.q.put(("scanned", (None, exc)))
@@ -981,6 +1126,7 @@ class ImportStep:
             return
         self.scan_folder = self._scanning_path
         self.items = items
+        self.media_warnings, self.duplicate_groups = _extract_media_audit(items)
         self.checked = {}
         self.tree.clear()
         for i, it in enumerate(items):
@@ -1438,7 +1584,7 @@ class _ScanRow(tk.Canvas):
         if self._dragging:
             self._hide_tip()
             return
-        note = (getattr(self.it, "note", "") or "").strip()
+        note = _item_full_tip(self.it)
         tip = self._tip()
         if tip is None:
             return
@@ -1566,11 +1712,25 @@ class _ScanRow(tk.Canvas):
         )
 
         meta = ("主图已上传" if self.it.hit else "未上传主图") + "    " + _mb(self.it.size)
-        meta_id = self.create_text(x[1], cy + 9, text=meta, anchor="w",
-                                   fill=T.T4, font=T.f(11))
+        media_issues = list(getattr(self.it, "media_issues", None) or ())
+        dup_with = list(getattr(self.it, "duplicate_with", None) or ())
+        meta_fill = T.T4
+        if media_issues:
+            meta = f"{meta}    ⚠ {'；'.join(media_issues)}"
+            meta_fill = T.RED
+        elif dup_with:
+            meta = f"{meta}    ⚠ 重复：{'、'.join(dup_with)}"
+            meta_fill = T.WARN
+        meta_shown = meta
+        while T.text_w(meta_shown, T.f(11)) > maxw and len(meta_shown) > 6:
+            meta_shown = meta_shown[:-2]
+        if meta_shown != meta:
+            meta_shown = meta_shown + "…"
+        meta_id = self.create_text(x[1], cy + 9, text=meta_shown, anchor="w",
+                                   fill=meta_fill, font=T.f(11))
         self._register_field(
             meta_id, key="meta", label="主图与大小",
-            display=meta, copy_value=meta,
+            display=meta_shown, copy_value=meta,
             box=self._text_box(meta_id, (x[1], cy + 1, x[1] + _w[1], H - 2),
                                y_min=cy, y_max=H, x_max=x[1] + _w[1]),
         )

@@ -29,6 +29,8 @@ from pathlib import Path
 from ..map_client import FIX_HINT as MAP_FIX_HINT
 from ..dws_client import DwsNetworkError
 from .. import dws_client
+from .. import media_probe
+from .. import runlog
 from ..map_client import goods_id_for as map_goods_id
 from ..settings import DISABLED_PLATFORMS, DISABLED_REASON, log_dir
 from . import rowstore as dws
@@ -314,8 +316,12 @@ def _tmall_failure(result, account):
     except (OSError, TypeError, KeyError):
         text = ""
     text = re.sub(r"\x1b\[[0-9;]*m", "", text)
-    errors = re.findall(r"(?:UPLOAD_FAILED:\s*|^(?:[\w.]*Error|Exception):\s*)([^\r\n]+)", text, re.M)
-    cause = errors[-1].strip() if errors else ""
+    upload_errors = re.findall(r"UPLOAD_FAILED[:：]\s*([^\r\n]+)", text)
+    if upload_errors:
+        cause = upload_errors[-1].strip()
+    else:
+        errors = re.findall(r"^(?:[\w.]*Error|Exception)[:：]\s*([^\r\n]+)", text, re.M)
+        cause = errors[-1].strip() if errors else ""
     pause = False
     if re.search(r"net::ERR_(?:CONNECTION|TIMED_OUT|NAME_NOT_RESOLVED)|Page\.goto: Timeout", text, re.I):
         reason = "无法连接光合页面，请先在这台电脑的浏览器打开光合创作者中心，检查网络。"
@@ -540,6 +546,20 @@ def execute_platform(row: dict, platform: str, *, mode: str, commit: bool,
     if manual:
         print(f"[{rid}][{pf['label']}] 手动发布模式：脚本只填表并弹窗，"
               f"最后的「发布」必须由真人在浏览器里点（平台禁止工具代点发布）")
+
+    # 淘宝光合前置硬规格体检：本地文件存在且明确违规时直接拦截，不再启动浏览器空跑。
+    if platform == "tmall":
+        video_path = Path(plan["视频"])
+        if video_path.is_file():
+            issues = media_probe.check_tmall_video(video_path)
+            if issues:
+                reason = f"{'；'.join(issues)}，未启动上传"
+                if commit:
+                    write_platform(row, platform, "失败", note=reason)
+                runlog.record("发布执行", f"[{rid}][{pf['label']}] 发布前拦截：{reason}", level="WARN")
+                print(f"[{rid}][{pf['label']}] 发布前拦截：{reason}")
+                return {**plan, "ok": False, "error": reason,
+                        "display_status": "失败", "pause_account": False}
 
     started = datetime.now(TZ8)
     marker = f"{_SUBMIT_MARK}{started:%Y-%m-%d %H:%M} [{verification_identity(row)}]"

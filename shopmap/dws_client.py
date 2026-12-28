@@ -31,7 +31,7 @@ _DWS_LOCK = threading.Lock()
 WRITE_CHUNK = 20
 READBACK_DELAYS = (0, 0.5, 1.2, 2.5)
 UPDATE_CONFIRM_DELAYS = (0, 1.0, 2.5, 5.0)
-PRE_EXEC_RETRY_DELAYS = (1.0, 2.0, 4.0)
+PRE_EXEC_RETRY_DELAYS = (1.5, 3.5, 7.0)
 _PRE_EXEC_RETRY_REASONS = frozenset({
     "等待钉钉服务响应超时",
     "未能建立网络连接",

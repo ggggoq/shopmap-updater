@@ -36,6 +36,7 @@ from pathlib import Path
 
 from . import dws_client as dws
 from . import map_client as pmc
+from . import media_probe
 from . import owned_process
 from . import runlog
 from .settings import (
@@ -85,6 +86,9 @@ class VideoItem:
     goods: dict = field(default_factory=dict)
     hit: bool = False
     note: str = ""
+    media_issues: list[str] = field(default_factory=list)
+    duplicate_with: list[str] = field(default_factory=list)
+    duration_s: float | None = None
 
     @property
     def abs_path(self) -> str:
@@ -185,6 +189,44 @@ def annotate(items: list[VideoItem], goods: dict) -> None:
                        " 在表里缺 " + "、".join(miss) + "，该平台暂时发不了")
         else:
             it.note = ""
+
+
+def audit_scan_items(items: list[VideoItem], *, max_workers: int = 4,
+                     timeout: float = 8.0) -> dict:
+    """对扫描到的视频做并发只读体检（淘宝光合硬规格 + 同批重复视频），回填至 VideoItem 并返回结构化汇总。
+
+    全程严格只读，任意文件不可达/ffmpeg缺失/超时均安全降级不抛异常。
+    """
+    report = media_probe.audit_videos(
+        [it.path for it in items],
+        max_workers=max_workers,
+        timeout=timeout,
+    )
+    infos = report.get("infos") or {}
+    tmall_issues = report.get("tmall_issues") or {}
+    dup_groups = report.get("duplicate_groups") or []
+
+    dup_peers: dict[str, list[str]] = {}
+    for grp in dup_groups:
+        names = [p.name for p in grp]
+        for p in grp:
+            key = path_key(p)
+            others = [n for n in names if n != p.name]
+            if not others:
+                others = [str(other) for other in grp if path_key(other) != key]
+            dup_peers[key] = others
+
+    for it in items:
+        key = str(it.path)
+        info = infos.get(key)
+        it.duration_s = info.duration_s if info is not None else None
+        it.media_issues = list(tmall_issues.get(key) or [])
+        it.duplicate_with = list(dup_peers.get(path_key(it.path)) or [])
+
+    return {
+        "media_warnings": list(report.get("media_warnings") or []),
+        "duplicate_groups": list(dup_groups),
+    }
 
 
 def path_key(path) -> str:
