@@ -15,7 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from functools import lru_cache
+import threading
 from pathlib import Path
 
 # Windows：子进程一律不给它开控制台窗口。
@@ -163,10 +163,17 @@ MANUAL_PREFIX = "人工指定"
 
 
 # ---------- dws 命令行 ----------
-@lru_cache(maxsize=8)
+_BUNDLED_DWS_LOCK = threading.Lock()
+_BUNDLED_DWS_CACHE: dict[tuple[str, int], bool] = {}
+
+
 def _bundled_dws_capable(path: str, modified_ns: int) -> bool:
-    """确认随包原生 bin\\dws.exe 可执行且具备所需能力（支持附件/AI 快捷命令）。"""
-    del modified_ns
+    """确认随包原生 bin\\dws.exe 可执行且具备所需能力（仅成功时落缓存，超时/失败不毒化）。"""
+    key = (path, modified_ns)
+    with _BUNDLED_DWS_LOCK:
+        cached = _BUNDLED_DWS_CACHE.get(key)
+    if cached is not None:
+        return cached
     env = dict(os.environ)
     for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
         env.pop(k, None)
@@ -176,15 +183,30 @@ def _bundled_dws_capable(path: str, modified_ns: int) -> bool:
             [path, "aitable", "--help"],
             stdin=subprocess.DEVNULL,
             capture_output=True,
-            timeout=10,
+            timeout=15,
             env=env,
             creationflags=NO_WINDOW,
         )
-        return res.returncode == 0 and all(
-            flag in (res.stdout or b"") for flag in (b"+attachment-put", b"+field-run-ai")
-        )
+        if res.returncode == 0:
+            capable = all(
+                flag in (res.stdout or b"") for flag in (b"+attachment-put", b"+field-run-ai")
+            )
+            with _BUNDLED_DWS_LOCK:
+                if len(_BUNDLED_DWS_CACHE) >= 8:
+                    _BUNDLED_DWS_CACHE.pop(next(iter(_BUNDLED_DWS_CACHE)))
+                _BUNDLED_DWS_CACHE[key] = capable
+            return capable
     except (OSError, subprocess.TimeoutExpired):
-        return False
+        pass
+    return False
+
+
+def _clear_bundled_dws_cache() -> None:
+    with _BUNDLED_DWS_LOCK:
+        _BUNDLED_DWS_CACHE.clear()
+
+
+_bundled_dws_capable.cache_clear = _clear_bundled_dws_cache  # type: ignore[attr-defined]
 
 
 def dws_binary() -> str | None:

@@ -209,9 +209,11 @@ class MapStep:
         self.app.workers.start(work, name="读取对照表统计")
 
     def _apply_counts(self, n_src, n_map, n_cat) -> None:
+        if not T._alive(getattr(self, "card", None)):
+            return
         for (name_lbl, _sub), n, word in zip(self._cells, (n_src, n_map, n_cat),
                                             ("淘宝源表", "现有对应表", "抖店商品")):
-            if n is None:
+            if n is None or not T._alive(name_lbl):
                 continue
             name_lbl.configure(text=f"{word} {n} {'行' if word != '抖店商品' else '个'}")
 
@@ -266,6 +268,8 @@ class MapStep:
 
     # ---------- 轮询 ----------
     def _poll(self) -> None:
+        if not T._alive(getattr(self, "card", None)):
+            return
         try:
             while True:
                 item = self.q.get_nowait()
@@ -306,10 +310,11 @@ class MapStep:
                     ui.error(self, "更新失败", diag.body(payload, "更新失败"))
         except queue.Empty:
             pass
-        try:
-            self.app.after(120, self._poll)
-        except Exception:
-            pass
+        if T._alive(getattr(self, "card", None)):
+            try:
+                self.app.after(120, self._poll)
+            except Exception:
+                pass
 
 
 def env_check_snapshot() -> dict:

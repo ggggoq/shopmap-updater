@@ -13,7 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from shopmap import diag, dws_client as dws, gui, map_client as pmc, material_importer as mi, theme, updater
+from shopmap import diag, dws_client as dws, gui, map_client as pmc, material_importer as mi, settings, theme, updater
 from shopmap.publish import recheck
 from shopmap.settings import MAIN_FIELD, MAP_FIELD, MAP_TABLE_ID
 
@@ -317,6 +317,187 @@ class DwsAllAndRetryTests(unittest.TestCase):
         self.assertEqual(w_sleeps, [])
         self.assertIn("尝试 1/1", w_ctx.exception.request_diagnostic)
 
+    def test_m1a_probe_timeout_does_not_poison_cache_and_recovers_on_retry(self):
+        settings._bundled_dws_capable.cache_clear()
+        mtime = self.fake_exe.stat().st_mtime_ns
+
+        # 1) _probe_query_flags + _probe_cli_flags 首次超时不落缓存，第 2 次立即恢复 --all + --timeout 90 + --proxy direct
+        help_calls = [0]
+        ok_payload = json.dumps({
+            "data": {"complete": True, "hasMore": False, "fetchedCount": 1, "records": [{"recordId": "r1", "cells": {}}]}
+        })
+        query_cmds: list[list[str]] = []
+
+        def fake_query_subproc(cmd, *args, **kwargs):
+            if "--help" in cmd:
+                help_calls[0] += 1
+                if help_calls[0] == 1:
+                    raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout", 15))
+                return subprocess.CompletedProcess(cmd, 0, _ALL_HELP_BYTES, b"")
+            query_cmds.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, ok_payload, "")
+
+        with patch.object(dws, "dws_binary", return_value=str(self.fake_exe)), \
+             patch.object(dws.subprocess, "run", side_effect=fake_query_subproc):
+            # 首次超时：返回降级空集，但不落缓存
+            self.assertEqual(dws._probe_query_flags(str(self.fake_exe), mtime), frozenset())
+            # 紧接着不 clear 缓存直接读表：自动重试探针并立刻恢复 --all / --timeout 90 / --proxy direct
+            rows = dws.read_table_rows("tbl_recover", page_size=100, timeout=180)
+
+        self.assertEqual([r["recordId"] for r in rows], ["r1"])
+        self.assertEqual(help_calls[0], 2)
+        self.assertEqual(len(query_cmds), 1)
+        self.assertIn("--all", query_cmds[0])
+        self.assertEqual(query_cmds[0][query_cmds[0].index("--timeout") + 1], "90")
+        self.assertEqual(query_cmds[0][query_cmds[0].index("--proxy") + 1], "direct")
+
+        # 2) 非 query 子命令 _probe_cli_flags 首次超时不落缓存，第 2 次恢复 (True, True)
+        with patch.object(dws.subprocess, "run", side_effect=[
+            subprocess.TimeoutExpired(["dws"], 15),
+            subprocess.CompletedProcess([], 0, _ALL_HELP_BYTES, b""),
+        ]) as m_flags:
+            self.assertEqual(dws._probe_cli_flags(str(self.fake_exe), ("aitable", "record", "create"), mtime), (False, False))
+            self.assertEqual(dws._probe_cli_flags(str(self.fake_exe), ("aitable", "record", "create"), mtime), (True, True))
+            # 第 3 次命中成功缓存，不再起子进程
+            self.assertEqual(dws._probe_cli_flags(str(self.fake_exe), ("aitable", "record", "create"), mtime), (True, True))
+        self.assertEqual(m_flags.call_count, 2)
+
+        # 3) _probe_cli_version 首次超时不落缓存，第 2 次恢复版本号
+        with patch.object(dws.subprocess, "run", side_effect=[
+            subprocess.TimeoutExpired(["dws"], 8),
+            subprocess.CompletedProcess([], 0, "dws version v1.0.71\n", ""),
+        ]) as m_ver:
+            self.assertEqual(dws._probe_cli_version(str(self.fake_exe), mtime), "")
+            self.assertEqual(dws._probe_cli_version(str(self.fake_exe), mtime), "v1.0.71")
+            self.assertEqual(dws._probe_cli_version(str(self.fake_exe), mtime), "v1.0.71")
+        self.assertEqual(m_ver.call_count, 2)
+
+        # 4) settings._bundled_dws_capable 首次超时不落缓存，第 2 次恢复 True
+        capable_help = b"Commands:\n  +attachment-put\n  +field-run-ai\n"
+        with patch.object(settings.subprocess, "run", side_effect=[
+            subprocess.TimeoutExpired(["dws"], 15),
+            subprocess.CompletedProcess([], 0, capable_help, b""),
+        ]) as m_cap:
+            self.assertFalse(settings._bundled_dws_capable(str(self.fake_exe), mtime))
+            self.assertTrue(settings._bundled_dws_capable(str(self.fake_exe), mtime))
+            self.assertTrue(settings._bundled_dws_capable(str(self.fake_exe), mtime))
+        self.assertEqual(m_cap.call_count, 2)
+        settings._bundled_dws_capable.cache_clear()
+
+    def test_m1b_cold_read_table_rows_all_runs_query_help_only_once(self):
+        ok_payload = json.dumps({
+            "data": {"complete": True, "hasMore": False, "fetchedCount": 1, "records": [{"recordId": "r1", "cells": {}}]}
+        })
+        seen_cmds, fake_subproc = self._mock_cli_subprocess([
+            subprocess.CompletedProcess([], 0, ok_payload, ""),
+        ])
+        with patch.object(dws, "dws_binary", return_value=str(self.fake_exe)), \
+             patch.object(dws.subprocess, "run", side_effect=fake_subproc):
+            rows = dws.read_table_rows("tbl_map", page_size=100, field_ids=["f1"], timeout=180)
+        self.assertEqual([r["recordId"] for r in rows], ["r1"])
+        help_cmds = [c for c in seen_cmds if "--help" in c]
+        self.assertEqual(len(help_cmds), 1, f"冷启动 aitable record query --help 应仅跑 1 次，实际: {help_cmds}")
+        self.assertEqual(help_cmds[0][1:], ["aitable", "record", "query", "--help"])
+        query_cmds = [c for c in seen_cmds if "--help" not in c and "--version" not in c]
+        self.assertEqual(len(query_cmds), 1)
+        self.assertIn("--all", query_cmds[0])
+        self.assertEqual(query_cmds[0][query_cmds[0].index("--timeout") + 1], "90")
+        self.assertEqual(query_cmds[0][query_cmds[0].index("--proxy") + 1], "direct")
+
+    def test_m1c_probe_timeouts_relaxed_for_av_cold_scan(self):
+        settings._bundled_dws_capable.cache_clear()
+        mtime = self.fake_exe.stat().st_mtime_ns
+        timeouts: dict[str, int] = {}
+
+        def cap_subproc(cmd, *args, **kwargs):
+            if "--version" in cmd:
+                timeouts["version"] = kwargs.get("timeout", 0)
+                return subprocess.CompletedProcess(cmd, 0, "dws version v1.0.71\n", "")
+            if cmd[1:] == ["aitable", "--help"]:
+                timeouts["bundled_help"] = kwargs.get("timeout", 0)
+                return subprocess.CompletedProcess(cmd, 0, b"+attachment-put +field-run-ai", b"")
+            key = "query_help" if cmd[1:4] == ["aitable", "record", "query"] else "other_help"
+            timeouts[key] = kwargs.get("timeout", 0)
+            return subprocess.CompletedProcess(cmd, 0, _ALL_HELP_BYTES, b"")
+
+        with patch.object(subprocess, "run", side_effect=cap_subproc):
+            dws._probe_query_flags(str(self.fake_exe), mtime)
+            dws._probe_cli_flags(str(self.fake_exe), ("aitable", "record", "create"), mtime)
+            dws._probe_cli_version(str(self.fake_exe), mtime)
+            settings._bundled_dws_capable(str(self.fake_exe), mtime)
+
+        self.assertGreaterEqual(timeouts["query_help"], 15)
+        self.assertGreaterEqual(timeouts["other_help"], 15)
+        self.assertGreaterEqual(timeouts["bundled_help"], 15)
+        self.assertGreaterEqual(timeouts["version"], 8)
+        settings._bundled_dws_capable.cache_clear()
+
+    def test_m2_same_cursor_zero_progress_consumes_internal_retries_and_succeeds(self):
+        partial_p3 = json.dumps({
+            "error": {
+                "category": "network",
+                "code": 1,
+                "message": "dial tcp: i/o timeout",
+                "details": {
+                    "incomplete_result": {
+                        "complete": False,
+                        "hasMore": True,
+                        "cursor": "cur_p3",
+                        "fetchedCount": 2,
+                        "records": [{"recordId": "r1", "cells": {}}, {"recordId": "r2", "cells": {}}],
+                    }
+                },
+            }
+        })
+        same_cursor_zero_progress = json.dumps({
+            "error": {
+                "category": "network",
+                "code": 1,
+                "message": "dial tcp: i/o timeout",
+                "details": {
+                    "incomplete_result": {
+                        "complete": False,
+                        "hasMore": True,
+                        "cursor": "cur_p3",
+                        "fetchedCount": 0,
+                        "records": None,
+                    }
+                },
+            }
+        })
+        final_ok = json.dumps({
+            "data": {
+                "complete": True,
+                "hasMore": False,
+                "fetchedCount": 3,
+                "records": [
+                    {"recordId": "r2", "cells": {}},
+                    {"recordId": "r3", "cells": {}},
+                    {"recordId": "r4", "cells": {}},
+                ],
+            }
+        })
+        sleeps: list[float] = []
+        seen_cmds, fake_subproc = self._mock_cli_subprocess([
+            subprocess.CompletedProcess([], 1, "", partial_p3),
+            subprocess.CompletedProcess([], 1, "", same_cursor_zero_progress),
+            subprocess.CompletedProcess([], 1, "", same_cursor_zero_progress),
+            subprocess.CompletedProcess([], 0, final_ok, ""),
+        ])
+        with patch.object(dws, "dws_binary", return_value=str(self.fake_exe)), \
+             patch.object(dws.subprocess, "run", side_effect=fake_subproc), \
+             patch.object(dws.time, "sleep", side_effect=sleeps.append):
+            rows = dws.read_table_rows("tbl_m2")
+
+        self.assertEqual([r["recordId"] for r in rows], ["r1", "r2", "r3", "r4"])
+        query_cmds = [c for c in seen_cmds if "--help" not in c and "--version" not in c]
+        self.assertEqual(len(query_cmds), 4)
+        self.assertNotIn("--cursor", query_cmds[0])
+        for c in query_cmds[1:]:
+            self.assertEqual(c[c.index("--cursor") + 1], "cur_p3")
+        # 第 1 次 1.5s 来自 _read_table_rows_all 切换至 cur_p3；后两次 1.5s/3.5s 来自 run() 内部重试预算
+        self.assertEqual(sleeps, [1.5, 1.5, 3.5])
+
 
 class DiagNetworkPayloadTests(unittest.TestCase):
     def setUp(self):
@@ -360,6 +541,40 @@ class DiagNetworkPayloadTests(unittest.TestCase):
         self.assertIn("HTTP 504", body)
         for secret in ("mcp-secret.example.com", "tok_abc123", "MY_SECRET", "店铺机密名", "SKU88888"):
             self.assertNotIn(secret, body)
+
+    def test_l1_l2_sanitization_strips_url_subcodes_and_update_main_rows_readback_error(self):
+        # L1: URL 内的 AK_LIVE_887766 及独立凭据前缀（AK_/SK_/SIGN/KEY/APP_）绝不提取为子码
+        url_err_text = "Post https://gw.example/api?ak=AK_LIVE_887766&sign=SIGN_PROD_999 failed"
+        self.assertEqual(dws._extract_safe_subcode(url_err_text), "")
+        self.assertEqual(
+            dws._extract_safe_subcode("err AK_LIVE_887766 SK_SECRET_11 APP_ID_22 SIGN_HEX_33 MY_KEY_44"),
+            "",
+        )
+        exc_with_url = dws.DwsError(
+            f"dws 退出码 1：{url_err_text} (code: UPSTREAM_GATEWAY_BUSY)",
+            {"error": {"code": "GATEWAY_TIMEOUT", "http_status": 504, "message": url_err_text}},
+        )
+        summary = dws.safe_error_summary(exc_with_url)
+        self.assertIn("错误码 GATEWAY_TIMEOUT", summary)
+        self.assertNotIn("AK_LIVE_887766", summary)
+        self.assertNotIn("SIGN_PROD_999", summary)
+        self.assertNotIn("gw.example", summary)
+
+        # L2: update_main_rows 读回失败拼串使用脱敏摘要，绝不泄露原始含参 URL
+        raw_read_err = dws.DwsError(
+            "dws 退出码 1：Post https://gw.example/api?ak=AK_LIVE_887766&token=SECRET_999 timeout",
+            {"error": {"code": "GATEWAY_TIMEOUT", "http_status": 504, "message": url_err_text}},
+        )
+        rows = [{"recordId": "r1", "cells": {MAIN_FIELD["标题"]: "新标题"}}]
+        with patch.object(dws, "write_rows", side_effect=dws.DwsNetworkError("更新钉钉记录：超时")), \
+             patch.object(dws, "read_records", side_effect=raw_read_err):
+            with self.assertRaises(dws.DwsNetworkError) as ctx:
+                dws.update_main_rows(rows)
+        err_msg = str(ctx.exception)
+        self.assertIn("按行号读回也失败", err_msg)
+        self.assertIn("错误码 GATEWAY_TIMEOUT", err_msg)
+        for leak in ("https://", "gw.example", "AK_LIVE_887766", "SECRET_999", "SIGN_PROD_999"):
+            self.assertNotIn(leak, err_msg)
 
 
 class MapClientNarrowAndFreshWindowTests(unittest.TestCase):
@@ -541,6 +756,7 @@ class UpdaterGuiAndRecheckLockStormTests(unittest.TestCase):
 
     def test_gui_done_refreshes_counts_directly_without_spawning_load_counts(self):
         step = gui.MapStep.__new__(gui.MapStep)
+        step.card = MagicMock()
         step.q = queue.Queue()
         step.running = True
         step.btn_run = MagicMock()
@@ -651,6 +867,57 @@ class ThemeDestroyRaceTests(unittest.TestCase):
             except tk.TclError:
                 pass
         self.assertEqual(cb_errors, [], f"销毁期回调触发了未捕获异常: {cb_errors!r}")
+
+    def test_l3_mapstep_poll_and_apply_counts_after_orphan_card_destroy_silent_no_tcl_error(self):
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f"无可用 Tk 环境：{exc}")
+        root.withdraw()
+        cb_errors: list[tuple] = []
+        root.report_callback_exception = lambda exc_type, exc, tb: cb_errors.append((exc_type, exc))
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory(dir="E:/Temp/opencode")))
+        try:
+            with patch.object(gui, "STATE_FILE", tmp / "updater_state.json"), \
+                 patch.object(diag, "log_dir", return_value=tmp), \
+                 patch.object(diag, "_desktop_folder", return_value=tmp):
+                stage = tk.Frame(root)
+                stage.pack()
+                fake_app = SimpleNamespace(
+                    stage=stage,
+                    after=MagicMock(return_value="after_id_1"),
+                    status=MagicMock(),
+                    status_done=MagicMock(),
+                    after_step=MagicMock(),
+                    workers=MagicMock(),
+                    mark_skip=MagicMock(),
+                    toast=MagicMock(),
+                    foot=MagicMock(),
+                )
+                tab_map = gui.MapStep(fake_app)
+                root.update_idletasks()
+                fake_app.after.reset_mock()
+
+                # App 与 stage 仍存活，但单独销毁 tab_map.card
+                tab_map.card.destroy()
+                root.update_idletasks()
+
+                tab_map.q.put(("log", "孤立卡片销毁后的日志"))
+                tab_map.q.put(("adds", (3, False)))
+                tab_map.q.put(("done", {"after": 100, "src_count": 50}))
+                tab_map._poll()
+                tab_map._apply_counts(10, 20, 30)
+                root.update_idletasks()
+
+                # 卡片销毁后 _poll 应直接返回且不再续订 after 回调
+                fake_app.after.assert_not_called()
+        finally:
+            try:
+                root.destroy()
+            except tk.TclError:
+                pass
+        self.assertEqual(cb_errors, [], f"孤立卡片销毁后 _poll 触发了异常: {cb_errors!r}")
+        self.assertEqual(list(tmp.glob("*.txt")), [])
 
 
 if __name__ == "__main__":

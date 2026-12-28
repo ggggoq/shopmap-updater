@@ -6,13 +6,15 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
-from shopmap import __version__, diag, dws_client as dws, importer_gui
+from shopmap import __version__, diag, dws_client as dws, importer_gui, runlog
 
 
 class ErrorReportsTest(TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.object(diag, "log_dir", return_value=self.root))
+        self.enterContext(patch.object(runlog, "log_dir", return_value=self.root))
+        self.enterContext(patch.object(runlog, "_SESSION_FILE", None))
         self.desktop = self.root / "重定向的桌面"
         self.desktop.mkdir()
         self.enterContext(patch.object(diag, "_desktop_folder", return_value=self.desktop))
@@ -23,13 +25,14 @@ class ErrorReportsTest(TestCase):
         def fail(*args):
             dws.run(["aitable", "record", "update"], allow_write=True)
         step = SimpleNamespace(q=queue.Queue(), img_var=Mock(), ai_var=Mock(),
-                               app=SimpleNamespace(sched_step=SimpleNamespace(
-                                   _pv_payload=[{"days": [1, 2]}])))
+                               app=SimpleNamespace(
+                                   sched_step=SimpleNamespace(_pv_payload=[{"days": [1, 2]}]),
+                                   workers=SimpleNamespace(start=lambda target, *a, **kw: target(*a)),
+                               ))
         plan = [{"recordId": "r1"}, {"recordId": "r2"}]
         with patch.object(importer_gui.pb, "write_reviewed_plan", side_effect=fail), \
              patch.object(dws, "dws_binary", return_value="dws.exe"), \
-             patch.object(dws.subprocess, "run", return_value=request) as run, \
-             patch.object(importer_gui.threading, "Thread", side_effect=lambda target, **kw: SimpleNamespace(start=target)):
+             patch.object(dws.subprocess, "run", return_value=request) as run:
             importer_gui.ImportStep._write_plan(step, plan, {}, [], ai_pairs=[], scanned_items=[])
         _, (_, exc) = list(step.q.queue)[-1]
         popup = diag.body(exc, "写入失败")

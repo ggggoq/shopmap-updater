@@ -136,7 +136,8 @@ _TRANSIENT_DWS_PATTERNS = (
 )
 
 _SAFE_SUBCODE_DENY = (
-    "TOKEN", "SECRET", "PASS", "COOKIE", "BEARER", "CREDENTIAL", "API_KEY", "AUTH_KEY",
+    "TOKEN", "SECRET", "PASS", "COOKIE", "BEARER", "CREDENTIAL",
+    "API_KEY", "AUTH_KEY", "KEY", "SIGN", "AK_", "SK_", "APP_",
 )
 
 _SAFE_CATEGORY_LABELS = (
@@ -220,52 +221,94 @@ def _subcommand_key(args: list[str]) -> tuple[str, ...]:
     return tuple(out)
 
 
-@lru_cache(maxsize=32)
+_PROBE_CACHE_LOCK = threading.Lock()
+_CLI_FLAGS_CACHE: dict[tuple[str, tuple[str, ...], int], tuple[bool, bool]] = {}
+_QUERY_FLAGS_CACHE: dict[tuple[str, int], frozenset[str]] = {}
+_CLI_VERSION_CACHE: dict[tuple[str, int], str] = {}
+
+
 def _probe_cli_flags(executable: str, subcmd: tuple[str, ...], modified_ns: int) -> tuple[bool, bool]:
-    """探测真实 dws 二进制在指定子命令下是否支持 --timeout 和 --proxy。"""
-    del modified_ns
+    """探测真实 dws 二进制在指定子命令下是否支持 --timeout 和 --proxy（仅成功时落缓存）。"""
+    if subcmd == ("aitable", "record", "query"):
+        qflags = _probe_query_flags(executable, modified_ns)
+        return ("--timeout" in qflags, "--proxy" in qflags)
+    key = (executable, subcmd, modified_ns)
+    with _PROBE_CACHE_LOCK:
+        cached = _CLI_FLAGS_CACHE.get(key)
+    if cached is not None:
+        return cached
     try:
         help_text = subprocess.run(
             [executable, *subcmd, "--help"],
             stdin=subprocess.DEVNULL,
             capture_output=True,
-            timeout=5,
+            timeout=15,
             env=clean_env(),
             creationflags=NO_WINDOW,
         )
         if help_text.returncode == 0:
             out = help_text.stdout or b""
-            has_timeout = bool(re.search(rb"(?m)^\s*--timeout\s+", out))
-            has_proxy = bool(re.search(rb"(?m)^\s*--proxy\s+", out))
-            return has_timeout, has_proxy
+            res = (
+                bool(re.search(rb"(?m)^\s*--timeout\s+", out)),
+                bool(re.search(rb"(?m)^\s*--proxy\s+", out)),
+            )
+            with _PROBE_CACHE_LOCK:
+                if len(_CLI_FLAGS_CACHE) >= 32:
+                    _CLI_FLAGS_CACHE.pop(next(iter(_CLI_FLAGS_CACHE)))
+                _CLI_FLAGS_CACHE[key] = res
+            return res
     except (OSError, subprocess.TimeoutExpired):
         pass
     return False, False
 
 
-@lru_cache(maxsize=16)
+def _clear_cli_flags_cache() -> None:
+    with _PROBE_CACHE_LOCK:
+        _CLI_FLAGS_CACHE.clear()
+        _QUERY_FLAGS_CACHE.clear()
+
+
+_probe_cli_flags.cache_clear = _clear_cli_flags_cache  # type: ignore[attr-defined]
+
+
 def _probe_query_flags(executable: str, modified_ns: int) -> frozenset[str]:
-    """探测真实 dws 在 aitable record query 下对 --timeout/--proxy/--all/--page-limit/--limit 的支持。"""
-    del modified_ns
+    """探测真实 dws 在 aitable record query 下对 --timeout/--proxy/--all/--page-limit/--limit 的支持（仅成功时落缓存）。"""
+    key = (executable, modified_ns)
+    with _PROBE_CACHE_LOCK:
+        cached = _QUERY_FLAGS_CACHE.get(key)
+    if cached is not None:
+        return cached
     try:
         help_text = subprocess.run(
             [executable, "aitable", "record", "query", "--help"],
             stdin=subprocess.DEVNULL,
             capture_output=True,
-            timeout=5,
+            timeout=15,
             env=clean_env(),
             creationflags=NO_WINDOW,
         )
         if help_text.returncode == 0:
             out = help_text.stdout or b""
-            found = {
+            found = frozenset(
                 f"--{m.group(1).decode('ascii')}"
                 for m in re.finditer(rb"(?m)^\s*--(timeout|proxy|all|page-limit|limit)(?:\s|$)", out)
-            }
-            return frozenset(found)
+            )
+            with _PROBE_CACHE_LOCK:
+                if len(_QUERY_FLAGS_CACHE) >= 16:
+                    _QUERY_FLAGS_CACHE.pop(next(iter(_QUERY_FLAGS_CACHE)))
+                _QUERY_FLAGS_CACHE[key] = found
+            return found
     except (OSError, subprocess.TimeoutExpired):
         pass
     return frozenset()
+
+
+def _clear_query_flags_cache() -> None:
+    with _PROBE_CACHE_LOCK:
+        _QUERY_FLAGS_CACHE.clear()
+
+
+_probe_query_flags.cache_clear = _clear_query_flags_cache  # type: ignore[attr-defined]
 
 
 def _query_supports_all(executable: str | None) -> bool:
@@ -283,10 +326,13 @@ def _query_supports_all(executable: str | None) -> bool:
     return {"--all", "--page-limit", "--limit"}.issubset(flags)
 
 
-@lru_cache(maxsize=8)
 def _probe_cli_version(executable: str, modified_ns: int) -> str:
-    """轻量探测真实 dws 版本号（仅提取标准语义化版本号，用于故障诊断）。"""
-    del modified_ns
+    """轻量探测真实 dws 版本号（仅提取标准语义化版本号，仅成功时落缓存）。"""
+    key = (executable, modified_ns)
+    with _PROBE_CACHE_LOCK:
+        cached = _CLI_VERSION_CACHE.get(key)
+    if cached is not None:
+        return cached
     try:
         res = subprocess.run(
             [executable, "--version"],
@@ -295,19 +341,33 @@ def _probe_cli_version(executable: str, modified_ns: int) -> str:
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=3,
+            timeout=8,
             env=clean_env(),
             creationflags=NO_WINDOW,
         )
         if res.returncode == 0:
+            ver = ""
             first_line = (res.stdout or res.stderr or "").splitlines()[0:1]
             if first_line:
                 m = re.search(r"\b(v?\d+\.\d+\.\d+(?:[.-][A-Za-z0-9]+)?)\b", first_line[0])
                 if m:
-                    return m.group(1)
+                    ver = m.group(1)
+            with _PROBE_CACHE_LOCK:
+                if len(_CLI_VERSION_CACHE) >= 8:
+                    _CLI_VERSION_CACHE.pop(next(iter(_CLI_VERSION_CACHE)))
+                _CLI_VERSION_CACHE[key] = ver
+            return ver
     except (OSError, subprocess.TimeoutExpired):
         pass
     return ""
+
+
+def _clear_cli_version_cache() -> None:
+    with _PROBE_CACHE_LOCK:
+        _CLI_VERSION_CACHE.clear()
+
+
+_probe_cli_version.cache_clear = _clear_cli_version_cache  # type: ignore[attr-defined]
 
 
 def _cli_diag_tag(executable: str | None) -> str:
@@ -422,10 +482,11 @@ def _extract_safe_subcode(text: str, outer_code: str = "") -> str:
     """仅从文本中提取显式声明的全大写标准错误子码，绝不回显自由文本或凭据词。"""
     if not text:
         return ""
+    cleaned = re.sub(r"https?://\S+", " ", text)
     candidates: list[str] = []
-    for m in re.finditer(r"\(\s*code\s*[:=]\s*([A-Z][A-Z0-9_]{2,63})\s*\)", text):
+    for m in re.finditer(r"\(\s*code\s*[:=]\s*([A-Z][A-Z0-9_]{2,63})\s*\)", cleaned):
         candidates.append(m.group(1))
-    for m in re.finditer(r"\b([A-Z]{2,}(?:_[A-Z0-9]{2,}){1,6})\b", text):
+    for m in re.finditer(r"\b([A-Z]{2,}(?:_[A-Z0-9]{2,}){1,6})\b", cleaned):
         candidates.append(m.group(1))
     for cand in candidates:
         if cand in ("MCP_TOOL_ERROR", outer_code):
@@ -606,6 +667,11 @@ def run(args: list[str], timeout: int = 180, allow_write: bool = False) -> Any:
             "找不到钉钉命令行（dws.exe）。请先安装「千问办公」客户端，"
             "安装后重新打开本程序。")
     is_all_query = (not allow_write) and ("--all" in args)
+    req_cursor = ""
+    if "--cursor" in args:
+        idx = args.index("--cursor")
+        if idx + 1 < len(args):
+            req_cursor = str(args[idx + 1] or "")
     default_http_timeout = min(timeout, 60 if allow_write else (90 if is_all_query else 30))
     extra = cli_network_args(exe, args, http_timeout=default_http_timeout)
     cmd = [exe, *args, *extra, "--format", "json"]
@@ -665,14 +731,14 @@ def run(args: list[str], timeout: int = 180, allow_write: bool = False) -> Any:
         if proc.returncode == 0 and not failed:
             break
         msg = payload_error_message(payload) or stderr_txt or stdout_txt
-        # --all 分页若已返回结构化断点游标，或显式报游标失效，交回 read_table_rows 做续传/重置。
+        # --all 分页若已返回结构化断点游标（且相对当前请求游标确有推进），或显式报游标失效，交回 read_table_rows 做续传/重置。
         defer_to_all_resume = False
         if is_all_query:
             if "--cursor" in args and _is_cursor_invalid_payload(payload, msg):
                 defer_to_all_resume = True
             elif not _is_deterministic_non_retryable(payload, msg):
                 _, resume_cursor = _extract_all_partial(payload)
-                if resume_cursor:
+                if resume_cursor and resume_cursor != req_cursor:
                     defer_to_all_resume = True
 
         reason = next((reason for pattern, reason in _CONNECTION_ERRORS if re.search(pattern, msg, re.I)), None)
@@ -972,8 +1038,13 @@ def update_main_rows(rows: list[dict]) -> None:
                 try:
                     found = read_records(group_ids, fields, table_id=MAIN_TABLE_ID)
                 except DwsError as read_error:
+                    read_summary = (
+                        safe_error_summary(read_error)
+                        if isinstance(read_error, DwsError)
+                        else re.sub(r"https?://\S+", "[URL已省略]", str(read_error))[:120]
+                    )
                     raise DwsNetworkError(f"{progress}。写入未收到确认，按行号读回也失败："
-                                          f"{read_error}。没有重新提交。") from read_error
+                                          f"{read_summary}。没有重新提交。") from read_error
                 cells_by_id = {}
                 for record in found:
                     rid = record.get("recordId")
