@@ -876,10 +876,17 @@ def _cli_schedule(argv: list[str]) -> int:
 
 
 def _is_app_busy_for_recheck(app) -> bool:
-    """只要任一前台步骤/后台工作线程活跃，后台光合复查就让路，避免与扫描/导入/更新抢 dws 锁。"""
+    """只要任一前台步骤/后台工作线程/自动监控活跃，后台光合复查就让路，避免与扫描/导入/更新抢 dws 锁。"""
     workers = getattr(app, "workers", None)
     if workers is not None and any(name != "光合自动复查" for name in workers.active()):
         return True
+    is_monitor_busy = getattr(app, "is_monitor_busy", None)
+    if callable(is_monitor_busy):
+        try:
+            if is_monitor_busy():
+                return True
+        except Exception:
+            pass
     return bool(
         getattr(getattr(app, "env_step", None), "_busy", False)
         or getattr(getattr(app, "tab_map", None), "running", False)

@@ -6,12 +6,23 @@ import json
 import os
 import queue
 import weakref
+from dataclasses import replace as _dc_replace
 from datetime import timedelta
 import tkinter as tk
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tkinter import filedialog, ttk
 from .lifecycle import WorkStopped, checkpoint
+from .retry_monitor import (
+    MonitorHandle,
+    MonitorHub,
+    MonitorSnapshot,
+    MonitorStopped,
+    get_hub,
+    make_subtask_status_forwarder,
+)
+
+_MONITOR_BUSY_MSG = "当前有自动监控任务正在运行，请等待完成或先点击顶部「停止监控」后再操作。"
 
 from . import activity
 from . import diag
@@ -31,6 +42,8 @@ from .settings import work_dir
 
 STATE = work_dir() / "importer_state.json"
 DEFAULT_FOLDER = r"\\192.168.2.19\团队文件-历史图片空间\8-抖音剪辑视频\直播切片\11.27剪辑"
+_ORIG_WRITE_REVIEWED_PLAN = pb.write_reviewed_plan
+_ORIG_WRITE_REVIEWED_PLAN_WITH_RETRY = pb.write_reviewed_plan_with_retry
 
 
 def _load_state() -> dict:
@@ -688,8 +701,15 @@ class ImportStep:
             ("抖音商品ID", 150), ("状态", 176)]
     ROW_H = 50
 
-    def __init__(self, app) -> None:
+    def __init__(self, app, *, monitor_hub: MonitorHub | None = None) -> None:
         self.app = app
+        self.monitor_hub: MonitorHub = (
+            monitor_hub
+            if monitor_hub is not None
+            else (getattr(app, "monitor_hub", None) or get_hub())
+        )
+        self._retry_backoff_delays: tuple[float, ...] | None = None
+        self._create_cooldown_sec: float | None = None
         self.items: list[mi.VideoItem] = []
         self.checked: dict[str, bool] = {}
         self.media_warnings: list[dict] = []
@@ -1302,17 +1322,111 @@ class ImportStep:
         if not picked:
             ui.warn(self, "没选", "请至少勾选一个视频")
             return
-        self.running = True
-        self.btn_next.state(["disabled"])
-        with_image = bool(self.img_var.get())
-        with_ai = bool(self.ai_var.get())
-        self.app.workers.start(self._worker, (picked, with_image, with_ai), name="导入素材")
+        hub = ImportStep._get_monitor_hub(self)
+        handle = hub.acquire_exclusive("import", "素材导入写表", total_count=len(picked))
+        if handle is None:
+            if hasattr(self, "q") and self.q is not None:
+                self.q.put(("log", f"⚠ {_MONITOR_BUSY_MSG}"))
+            ui.warn(self, "已有任务正在监控运行", _MONITOR_BUSY_MSG)
+            return
 
-    def _worker(self, items, with_image: bool, with_ai: bool) -> None:
+        started = False
+        try:
+            self.running = True
+            self.btn_next.state(["disabled"])
+            with_image = bool(self.img_var.get())
+            with_ai = bool(self.ai_var.get())
+            thread = self.app.workers.start(
+                self._worker, (picked, with_image, with_ai, handle), name="导入素材",
+            )
+            if thread is not None:
+                started = True
+        except Exception as exc:  # noqa: BLE001
+            if hasattr(self, "q") and self.q is not None:
+                self.q.put(("log", f"❌ 启动素材导入失败：{type(exc).__name__}: {exc}"))
+            ui.error(self, "导入失败", diag.body(exc, "启动素材导入失败"))
+        finally:
+            if not started:
+                hub.finish(
+                    handle.task_id,
+                    MonitorSnapshot(
+                        task_id=handle.task_id,
+                        kind="import",
+                        title="素材导入写表",
+                        phase="stopped",
+                        round_no=1,
+                        reason="素材导入任务未启动",
+                        active=False,
+                        can_retry_now=False,
+                        can_stop=False,
+                    ),
+                )
+                self.running = False
+                try:
+                    self.btn_next.state(["!disabled"])
+                except Exception:
+                    pass
+                status_done = getattr(self.app, "status_done", None)
+                if callable(status_done):
+                    try:
+                        status_done("素材导入未启动")
+                    except Exception:
+                        pass
+
+    def _get_monitor_hub(self) -> MonitorHub:
+        hub = getattr(self, "monitor_hub", None)
+        if hub is not None:
+            return hub
+        app = getattr(self, "app", None)
+        return getattr(app, "monitor_hub", None) or get_hub()
+
+    def _retry_kwargs(self, *, include_cooldown: bool = False) -> dict:
+        kw: dict = {}
+        delays = getattr(self, "_retry_backoff_delays", None)
+        if delays:
+            kw["backoff_delays"] = tuple(delays)
+        if include_cooldown:
+            cool = getattr(self, "_create_cooldown_sec", None)
+            if cool is not None:
+                kw["create_cooldown_sec"] = float(cool)
+        return kw
+
+    def _worker(self, items, with_image: bool, with_ai: bool,
+                handle: MonitorHandle | None = None) -> None:
+        hub = ImportStep._get_monitor_hub(self)
+        workers = getattr(getattr(self, "app", None), "workers", None)
+        global_stop = getattr(workers, "stop", None)
+        if handle is None:
+            handle = hub.acquire_exclusive("import", "素材导入写表", total_count=len(items))
+            if handle is None:
+                self.q.put(("log", f"⚠ {_MONITOR_BUSY_MSG}"))
+                self.q.put(("import_stopped", _MONITOR_BUSY_MSG))
+                return
+        elif hub.get_handle(handle.task_id) is None:
+            hub.register(handle)
+        last_round = 1
+        final_phase = "done"
+        final_reason = "素材导入完成"
+        sent_terminal = False
+        sub_forward = make_subtask_status_forwarder(hub, handle, title_prefix="素材导入")
+
+        def _forward_status(snap: MonitorSnapshot) -> None:
+            nonlocal last_round
+            last_round = max(last_round, snap.round_no)
+            sub_forward(snap)
+
         try:
             runlog.start_batch("素材批量导入", {"视频数": len(items), "补主图": with_image, "提交AI": with_ai})
             self.q.put(("log", f"开始导入 {len(items)} 行…"))
-            res = mi.import_items(items, dry_run=False)
+            res = mi.import_items_with_retry(
+                items,
+                dry_run=False,
+                cancel_event=handle.cancel_event,
+                global_stop=global_stop,
+                retry_now_event=handle.retry_now_event,
+                on_status=_forward_status,
+                **ImportStep._retry_kwargs(self, include_cooldown=True),
+            )
             self.q.put(("log", f"新建 {res['created']} 行，更新 {len(res['updates'])} 行"))
             need = {rid: it.kuanhao for rid, it in res["updates"]}
             videos = {rid: it.abs_path for rid, it in res["updates"]}
@@ -1321,23 +1435,65 @@ class ImportStep:
                     need[rid] = it.kuanhao
                     videos[rid] = it.abs_path
             ids = list(dict.fromkeys(list(res["new_ids"]) + [rid for rid, _ in res["updates"]]))
-            self._media(need, ids, with_image, with_ai, videos=videos)
+            self._media(need, ids, with_image, with_ai, videos=videos,
+                        handle=handle, on_status=_forward_status)
+            final_phase = "done"
+            final_reason = "素材导入完成"
+            sent_terminal = True
             self.q.put(("done", None))
+        except MonitorStopped:
+            final_phase = "stopped"
+            final_reason = "已停止素材导入监控"
+            self.q.put(("log", "⚠ 已停止素材导入监控重试"))
+            sent_terminal = True
+            self.q.put(("import_stopped", "已停止素材导入监控重试"))
         except WorkStopped:
-            if not self.app.workers.stop.is_set():
+            final_phase = "stopped"
+            final_reason = "素材导入已中断"
+            if not (global_stop is not None and global_stop.is_set()):
                 msg = "后台任务已中断，部分操作结果待核对（请勿盲目重复提交）"
                 self.q.put(("log", f"⚠ {msg}"))
+                sent_terminal = True
                 self.q.put(("error", RuntimeError(msg)))
             raise
         except Exception as exc:  # noqa: BLE001
+            final_phase = "failed"
+            final_reason = str(exc)
             self.q.put(("log", f"❌ {type(exc).__name__}: {exc}"))
+            sent_terminal = True
             self.q.put(("error", exc))
+        finally:
+            hub.finish(
+                handle.task_id,
+                MonitorSnapshot(
+                    task_id=handle.task_id,
+                    kind="import",
+                    title="素材导入写表",
+                    phase=final_phase,
+                    round_no=last_round,
+                    done_count=len(items) if final_phase == "done" else 0,
+                    total_count=len(items),
+                    reason=final_reason,
+                    active=False,
+                    can_retry_now=False,
+                    can_stop=False,
+                ),
+            )
+            if not sent_terminal:
+                self.running = False
 
     def _media(self, need: dict, ids: list, with_image: bool, with_ai: bool,
-               *, videos: dict[str, str] | None = None) -> dict:
+               *, videos: dict[str, str] | None = None,
+               handle: MonitorHandle | None = None,
+               on_status=None) -> dict:
         """补商品主图（缺抖店主图时自动从视频抽帧兜底）+ 提交表格 AI 任务，返回结果汇总。"""
         checkpoint()
+        workers = getattr(getattr(self, "app", None), "workers", None)
+        global_stop = getattr(workers, "stop", None)
+        if handle is not None and handle.is_stopped(global_stop):
+            raise MonitorStopped()
         videos = videos or {}
+        retry_kw = ImportStep._retry_kwargs(self, include_cooldown=False)
         summary = {
             "pic_total": len(need) if with_image else 0,
             "pic_ok": 0,
@@ -1368,7 +1524,9 @@ class ImportStep:
                 no_pic = 0
 
                 def _resolve_task(kh: str, video_path: str):
-                    if self.app.workers.stop.is_set():
+                    if global_stop is not None and global_stop.is_set():
+                        return None, ""
+                    if handle is not None and handle.cancel_event.is_set():
                         return None, ""
                     return mi.resolve_pic(
                         kh,
@@ -1387,31 +1545,71 @@ class ImportStep:
                     else:
                         key_for[rid] = (ukh, vpath)
 
-                with ThreadPoolExecutor(max_workers=4) as pool:
-                    futures: dict[tuple[str, str], object] = {}
+                pool = ThreadPoolExecutor(max_workers=4)
+                futures: dict[tuple[str, str], object] = {}
+                pool_stopped = False
+                try:
                     for rid in need:
+                        checkpoint()
+                        if handle is not None and handle.is_stopped(global_stop):
+                            pool_stopped = True
+                            raise MonitorStopped()
                         k = key_for[rid]
                         if k not in futures:
                             futures[k] = pool.submit(_resolve_task, k[0], k[1])
                     for i, (rid, kh) in enumerate(need.items(), 1):
                         checkpoint()
+                        if handle is not None and handle.is_stopped(global_stop):
+                            pool_stopped = True
+                            raise MonitorStopped()
                         p, source = futures[key_for[rid]].result()
                         checkpoint()
+                        if handle is not None and handle.is_stopped(global_stop):
+                            pool_stopped = True
+                            raise MonitorStopped()
                         if p is None:
                             no_pic += 1
                             if no_pic <= 8:
                                 vtip = f"（视频：{Path(videos[rid]).name}）" if videos.get(rid) else ""
                                 self.q.put(("log", f"  ! 款号 {kh or '-'} 无法获取主图且视频提取图片失败{vtip}，已跳过上传"))
-                        elif mi.attach_pic(rid, p):
-                            ok += 1
-                            uploaded_ok.add(rid)
-                            if source == "视频截帧":
-                                from_video += 1
                         else:
-                            failed += 1
-                            self.q.put(("log", f"  ! 主图上传未确认 recordId={rid} 款号={kh or '-'} 来源={source}"))
+                            if handle is not None:
+                                attached = mi.attach_pic_with_retry(
+                                    rid, p,
+                                    cancel_event=handle.cancel_event,
+                                    global_stop=global_stop,
+                                    retry_now_event=handle.retry_now_event,
+                                    on_status=on_status,
+                                    **retry_kw,
+                                )
+                            else:
+                                attached = mi.attach_pic(rid, p)
+                            if attached:
+                                ok += 1
+                                uploaded_ok.add(rid)
+                                if source == "视频截帧":
+                                    from_video += 1
+                            else:
+                                failed += 1
+                                self.q.put(("log", f"  ! 主图上传未确认 recordId={rid} 款号={kh or '-'} 来源={source}"))
                         self.q.put(("progress", (5 + int(85 * i / len(need)),
                                                 f"上传主图 {i}/{len(need)}")))
+                except (MonitorStopped, WorkStopped):
+                    pool_stopped = True
+                    for fut in futures.values():
+                        try:
+                            fut.cancel()
+                        except Exception:
+                            pass
+                    raise
+                finally:
+                    if pool_stopped:
+                        for fut in futures.values():
+                            try:
+                                fut.cancel()
+                            except Exception:
+                                pass
+                    pool.shutdown(wait=not pool_stopped, cancel_futures=pool_stopped)
                 summary["pic_ok"] = ok
                 summary["pic_from_video"] = from_video
                 summary["pic_failed"] = failed
@@ -1421,6 +1619,8 @@ class ImportStep:
                                    + (f"（{failed} 行未确认，请核对钉钉主表）" if failed else "")
                                    + (f"（{no_pic} 行无法获取或提取图片）" if no_pic else "")))
         checkpoint()
+        if handle is not None and handle.is_stopped(global_stop):
+            raise MonitorStopped()
         if with_ai and ids:
             # 门禁：原本需要补主图却没确认上传成功的行，绝不提交给钉钉 AI，
             # 防止图片列为空导致标题/正文/话题全部生成「请你提供有效的图片」。
@@ -1446,11 +1646,23 @@ class ImportStep:
                     self.q.put(("log", f"提交 AI 文案任务（{len(ai_ids)} 行，每批 10 行；受理后钉钉后台异步生成）…"))
                     for start in range(0, len(ai_ids), 10):
                         checkpoint()
+                        if handle is not None and handle.is_stopped(global_stop):
+                            raise MonitorStopped()
                         end = min(start + 10, len(ai_ids))
                         summary["ai_batches"] += 1
                         self.q.put(("progress", (90 + int(8 * start / max(1, len(ai_ids))),
                                                  f"提交 AI 文案任务 {start + 1}–{end}/{len(ai_ids)}…")))
-                        ok = mi.run_ai(ai_ids[start:end])
+                        if handle is not None:
+                            ok = mi.run_ai_with_retry(
+                                ai_ids[start:end],
+                                cancel_event=handle.cancel_event,
+                                global_stop=global_stop,
+                                retry_now_event=handle.retry_now_event,
+                                on_status=on_status,
+                                **retry_kw,
+                            )
+                        else:
+                            ok = mi.run_ai(ai_ids[start:end])
                         if ok:
                             summary["ai_submitted"] += 1
                         else:
@@ -1468,6 +1680,26 @@ class ImportStep:
         计划里还是 "pending:<视频路径>" 的行先导入、换出真实 recordId，
         再把平台勾选和关键词跟着重映射，保证不会写到别的行上。
         """
+        hub = ImportStep._get_monitor_hub(self)
+        handle = hub.acquire_exclusive("write_plan", "排期写入钉钉", total_count=len(plan))
+        if handle is None:
+            if hasattr(self, "q") and self.q is not None:
+                self.q.put(("log", f"⚠ {_MONITOR_BUSY_MSG}"))
+            ui.warn(self, "已有任务正在监控运行", _MONITOR_BUSY_MSG)
+            step = getattr(getattr(self, "app", None), "sched_step", None)
+            if step is not None:
+                set_busy = getattr(step, "_set_busy", None)
+                if callable(set_busy):
+                    try:
+                        set_busy("")
+                    except Exception:
+                        step._busy = False
+                        step.writing = False
+                else:
+                    step._busy = False
+                    step.writing = False
+            return
+
         started = False
         worker_entered = False
         try:
@@ -1480,14 +1712,27 @@ class ImportStep:
                 nonlocal worker_entered
                 worker_entered = True
                 stage = "匹配视频路径与记录行号"
-                runlog.start_batch("写入素材与排期", {
-                    "计划条数": len(plan),
-                    "起始日期": metadata.get("base_date"),
-                    "天数": len(metadata.get("days") or []),
-                    "补主图": with_image,
-                    "提交AI": with_ai,
-                })
+                workers = getattr(getattr(self, "app", None), "workers", None)
+                global_stop = getattr(workers, "stop", None)
+                last_round = 1
+                final_phase = "done"
+                final_reason = "排期已写入钉钉表格"
+                sent_terminal = False
+                sub_forward = make_subtask_status_forwarder(hub, handle, title_prefix="排期写入")
+
+                def _forward_status(snap: MonitorSnapshot) -> None:
+                    nonlocal last_round
+                    last_round = max(last_round, snap.round_no)
+                    sub_forward(snap)
+
                 try:
+                    runlog.start_batch("写入素材与排期", {
+                        "计划条数": len(plan),
+                        "起始日期": metadata.get("base_date"),
+                        "天数": len(metadata.get("days") or []),
+                        "补主图": with_image,
+                        "提交AI": with_ai,
+                    })
                     prefs_use = prefs
                     kw_use = kw_pairs
                     ai_use = list(ai_pairs or [])
@@ -1504,7 +1749,15 @@ class ImportStep:
                             raise pb.BatchError(
                                 f"有 {len(want) - len(items)} 个视频在扫描结果里找不到，"
                                 "请重新点【生成排期并预览】")
-                        res = mi.import_items(items, dry_run=False)
+                        res = mi.import_items_with_retry(
+                            items,
+                            dry_run=False,
+                            cancel_event=handle.cancel_event,
+                            global_stop=global_stop,
+                            retry_now_event=handle.retry_now_event,
+                            on_status=_forward_status,
+                            **ImportStep._retry_kwargs(self, include_cooldown=True),
+                        )
                         self.q.put(("log", f"新建 {res['created']} 行，更新 {len(res['updates'])} 行"))
                         rid_of = res["rid_by_path"]
                         remap: dict[str, str] = {}
@@ -1533,14 +1786,31 @@ class ImportStep:
                     if need_image or need_ai:
                         stage = "上传主图及提交 AI 任务"
                         media_summary = self._media(need_image, need_ai, with_image, with_ai,
-                                                    videos=videos_by_rid)
+                                                    videos=videos_by_rid,
+                                                    handle=handle,
+                                                    on_status=_forward_status)
 
                     stage = "写入排期、关键词和 AI 标注并读回核对"
                     checkpoint()
+                    if handle.is_stopped(global_stop):
+                        raise MonitorStopped()
                     self.q.put(("progress", (90, "正在写入定时发布并读回核对…")))
-                    res = pb.write_reviewed_plan(plan, kw_use, ai_use)
+                    if (pb.write_reviewed_plan_with_retry is _ORIG_WRITE_REVIEWED_PLAN_WITH_RETRY
+                            and pb.write_reviewed_plan is not _ORIG_WRITE_REVIEWED_PLAN):
+                        res = pb.write_reviewed_plan(plan, kw_use, ai_use)
+                    else:
+                        res = pb.write_reviewed_plan_with_retry(
+                            plan,
+                            kw_use,
+                            ai_use,
+                            cancel_event=handle.cancel_event,
+                            global_stop=global_stop,
+                            retry_now_event=handle.retry_now_event,
+                            on_status=_forward_status,
+                            **ImportStep._retry_kwargs(self, include_cooldown=False),
+                        )
                     self.q.put(("log", f"✅ {res['written']} 行的定时、活动关键词和 AI 标注已逐行读回核对"))
-                    media_warns = self._media_warnings(media_summary)
+                    media_warns = ImportStep._media_warnings(media_summary)
                     if media_warns:
                         self.q.put(("log", f"⚠ 排期已写入，但媒体步骤未全部确认：{'、'.join(media_warns)}，请先核对钉钉主表"))
                     stage = "保存本机批次及平台选择"
@@ -1552,20 +1822,57 @@ class ImportStep:
                     batchlog.save(list(prefs_use), meta={
                         "count": len(plan), "base_date": metadata["base_date"], "days": metadata["days"],
                         "day_by_id": {row["recordId"]: row["day"] for row in plan}})
+                    final_phase = "done"
+                    final_reason = f"排期已写入（{res.get('written', 0)} 条）"
+                    sent_terminal = True
                     self.q.put(("written", (plan, prefs_use, res.get("written", 0), media_summary)))
+                except MonitorStopped:
+                    final_phase = "stopped"
+                    final_reason = f"已停止排期写入监控（阶段：{stage}）"
+                    self.q.put(("log", f"⚠ {final_reason}"))
+                    sent_terminal = True
+                    self.q.put(("schedule_stopped", (stage, "已停止自动监控重试")))
                 except WorkStopped:
-                    if not self.app.workers.stop.is_set():
+                    final_phase = "stopped"
+                    final_reason = f"后台任务已中断（阶段：{stage}）"
+                    if not (global_stop is not None and global_stop.is_set()):
                         msg = "后台任务已中断，部分操作结果待核对（请勿盲目重复提交）"
                         self.q.put(("log", f"⚠ {msg}（阶段：{stage}）"))
+                        sent_terminal = True
                         self.q.put(("schedule_interrupted", (stage, msg)))
                     raise
                 except Exception as exc:  # noqa: BLE001
+                    final_phase = "failed"
+                    final_reason = str(exc)
                     exc.batch_diagnostic = f"排期阶段：{stage}；计划 {len(plan)} 条；任务 {len(metadata.get('days') or [])} 天"
                     self.q.put(("log", "❌ 写入失败"))
                     self.q.put(("log", diag.report_hint("写入表格", exc)))
                     for line in diag.log_lines(exc):
                         self.q.put(("log", line))
+                    sent_terminal = True
                     self.q.put(("schedule_error", ("写入失败", exc)))
+                finally:
+                    hub.finish(
+                        handle.task_id,
+                        MonitorSnapshot(
+                            task_id=handle.task_id,
+                            kind="write_plan",
+                            title="排期写入钉钉",
+                            phase=final_phase,
+                            round_no=last_round,
+                            done_count=len(plan) if final_phase == "done" else 0,
+                            total_count=len(plan),
+                            reason=final_reason,
+                            active=False,
+                            can_retry_now=False,
+                            can_stop=False,
+                        ),
+                    )
+                    if not sent_terminal:
+                        step_f = getattr(getattr(self, "app", None), "sched_step", None)
+                        if step_f is not None:
+                            step_f._busy = False
+                            step_f.writing = False
 
             thread = self.app.workers.start(worker, name="写入素材与排期")
             if thread is not None or worker_entered:
@@ -1577,6 +1884,20 @@ class ImportStep:
                 self.q.put(("log", f"❌ 启动写入线程失败：{type(exc).__name__}: {exc}"))
         finally:
             if not started:
+                hub.finish(
+                    handle.task_id,
+                    MonitorSnapshot(
+                        task_id=handle.task_id,
+                        kind="write_plan",
+                        title="排期写入钉钉",
+                        phase="stopped",
+                        round_no=1,
+                        reason="写入任务未启动",
+                        active=False,
+                        can_retry_now=False,
+                        can_stop=False,
+                    ),
+                )
                 step = getattr(self.app, "sched_step", None)
                 if step is not None:
                     set_busy = getattr(step, "_set_busy", None)
@@ -1647,6 +1968,10 @@ class ImportStep:
                     self.running = False
                     self.btn_next.state(["!disabled"])
                     self.app.status_done("操作完成")
+                elif kind == "import_stopped":
+                    self.running = False
+                    self.btn_next.state(["!disabled"])
+                    self.app.status_done(str(payload) or "已停止监控")
                 elif kind == "catalog_done":
                     self.running = False
                     self.btn_next.state(["!disabled"])
@@ -1686,6 +2011,12 @@ class ImportStep:
                     else:
                         self.app.toast(f"排期已写入（{n} 条）")
                         self.app.status_done("排期已写入钉钉表格")
+                elif kind == "schedule_stopped":
+                    stage, msg = payload
+                    step = self.app.sched_step
+                    step._set_busy("")
+                    step.summary.configure(text=f"已停止监控（{stage}）：{msg}")
+                    self.app.status_done("已停止排期写入监控")
                 elif kind == "schedule_interrupted":
                     stage, msg = payload
                     step = self.app.sched_step

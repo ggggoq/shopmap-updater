@@ -24,6 +24,7 @@ import re
 import threading
 import traceback
 import subprocess
+import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -37,7 +38,7 @@ from ..map_client import goods_id_for as map_goods_id
 from ..settings import DISABLED_PLATFORMS, DISABLED_REASON, log_dir
 from . import rowstore as dws
 from .guanghe_lookup import lookup_by_title
-from .mpau_runner import run_publish
+from .mpau_runner import has_pre_submit_failure_evidence, run_publish
 from .platforms import (AI_FLAG_NEED, AI_FLAG_NO, PLATFORM_ORDER, PLATFORMS,
                         PlatformError, build_args as build_platform_args,
                         declaration_for, declaration_label, lookup as platform_lookup)
@@ -171,10 +172,11 @@ def plan_for(row: dict, platform: str, *, ignore_status: bool = False) -> dict:
         plan["reason"] = (f"该行已有{pf['label']}作品id={_cell(row, pf['workid'])}，判定已发布过，"
                           f"拒绝重复发布；确要重发请先清空该列并把状态改回待发布")
         return plan
-    if platform == "tmall" and (
-            status == "需人工处理" and _cell(row, pf["fail"]).startswith(_VERIFY_HINT)
-            or status == "发布中" and _cell(row, pf["fail"]).startswith(_SUBMIT_MARK)):
-        plan["reason"] = "上一轮光合正在提交或待核对，请核对原记录，不重复发布。"
+    if _has_pending_marker(row, platform):
+        if platform == "douyin":
+            plan["reason"] = "上一轮抖音正在提交或待核对，请到抖店视频管理核对原记录，不重复发布。"
+        else:
+            plan["reason"] = "上一轮光合正在提交或待核对，请核对原记录，不重复发布。"
         return plan
     if not video:
         plan["reason"] = "视频绝对路径为空"
@@ -265,6 +267,8 @@ def _doudian_publish_time(row: dict) -> str:
 _DOUYIN_GOODS_MARKERS = ("筛选后没有商品卡片", "没找到商品勾选控件", "商品编号可能不存在")
 _VERIFY_HINT = "光合提交结果待核对："
 _SUBMIT_MARK = "光合提交起点 "
+_DOUYIN_VERIFY_HINT = "抖音提交结果待核对："
+_DOUYIN_SUBMIT_MARK = "抖音提交起点 "
 
 
 def verification_identity(row):
@@ -278,27 +282,43 @@ def pending_note(marker, reason, *, auto_recheck: bool = True):
     return f"{_VERIFY_HINT}{marker}；最近核对 {_now_str()}：{reason}；{tail}"
 
 
+def douyin_pending_note(marker: str, reason: str) -> str:
+    return (
+        f"{_DOUYIN_VERIFY_HINT}{marker}；最近核对 {_now_str()}：{reason}；"
+        "请到抖店「短视频运营→视频管理」人工核对，切勿重发。"
+    )
+
+
 def _has_pending_marker(row: dict, platform: str) -> bool:
-    if platform != "tmall":
+    if platform not in ("tmall", "douyin"):
         return False
     pf = PLATFORMS[platform]
     status = _cell(row, pf["status"])
     fail = _cell(row, pf["fail"])
+    if platform == "tmall":
+        return bool(
+            (status == "需人工处理" and fail.startswith(_VERIFY_HINT))
+            or (status == "发布中" and fail.startswith(_SUBMIT_MARK))
+        )
     return bool(
-        (status == "需人工处理" and fail.startswith(_VERIFY_HINT))
-        or (status == "发布中" and fail.startswith(_SUBMIT_MARK))
+        (status == "需人工处理" and fail.startswith(_DOUYIN_VERIFY_HINT))
+        or (status == "发布中" and fail.startswith(_DOUYIN_SUBMIT_MARK))
     )
 
 
 def _extract_marker(row: dict, platform: str, fallback: str = "") -> str:
     pf = PLATFORMS[platform]
     fail = _cell(row, pf["fail"])
-    m = re.search(re.escape(_SUBMIT_MARK) + r"\d{4}-\d{2}-\d{2} \d{2}:\d{2} \[[0-9a-f]{16}\]", fail)
+    mark = _DOUYIN_SUBMIT_MARK if platform == "douyin" else _SUBMIT_MARK
+    m = re.search(
+        re.escape(mark) + r"\d{4}-\d{2}-\d{2} \d{2}:\d{2} \[[0-9a-f]{16}\](?: #[0-9a-f]{8})?",
+        fail,
+    )
     if m:
         return m.group(0)
-    if fail.startswith(_SUBMIT_MARK):
+    if fail.startswith(mark):
         return fail.split("；", 1)[0].strip()
-    return fallback or f"{_SUBMIT_MARK}{_now_str()} [{verification_identity(row)}]"
+    return fallback or f"{mark}{_now_str()} [{verification_identity(row)}] #{uuid.uuid4().hex[:8]}"
 
 
 def _sync_row_cells(row: dict, platform: str, status: str, *, work_id: str = "", note: str = "",
@@ -349,12 +369,26 @@ def _log_fail_detail(log_path, markers) -> dict:
 
 _TMALL_NET_RE = re.compile(
     r"TMALL_NETWORK_ERROR|"
-    r"net::ERR_(?:CONNECTION(?:_[A-Z0-9_]+)?|TIMED_OUT|NAME_NOT_RESOLVED|NETWORK_CHANGED|SOCKET_NOT_CONNECTED)|"
-    r"Page\.goto:\s*Timeout",
+    r"net::ERR_(?:CONNECTION(?:_[A-Z0-9_]+)?|TIMED_OUT|NAME_NOT_RESOLVED|NETWORK_CHANGED|SOCKET_NOT_CONNECTED|PROXY_[A-Z0-9_]+|TUNNEL_[A-Z0-9_]+)|"
+    r"ERR_(?:TIMED_OUT|CONNECTION_[A-Z0-9_]+|NAME_NOT_RESOLVED|PROXY_[A-Z0-9_]+|TUNNEL_[A-Z0-9_]+)|"
+    r"Page\.goto:\s*Timeout|Timeout\s+\d+ms\s+exceeded|无法连接光合页面|"
+    r"(?:打开|访问|加载)[^\r\n]{0,20}(?:超时|失败)",
+    re.I,
+)
+_TMALL_COOKIE_NET_RE = re.compile(
+    r"cookie\s*校验时出错[^\r\n]{0,120}(?:Timeout|超时|ERR_|断开|连接失败|无法连接|timed?\s*out|refused|reset|proxy)",
     re.I,
 )
 _TMALL_LOGIN_RE = re.compile(
-    r"cookie is missing or expired|cookie文件已失效|光合登录已失效",
+    r"cookie is missing or expired|cookie文件已失效|光合登录已失效|登录已失效|跳转登录页|请重新登录|请先登录",
+    re.I,
+)
+_TMALL_HARD_LOGIN_RE = re.compile(
+    r"跳转登录页|请重新登录|请先登录|光合登录已失效|登录已失效",
+    re.I,
+)
+_TMALL_TERMINAL_LINE_RE = re.compile(
+    r"(UPLOAD_FAILED|TMALL_NETWORK_ERROR)[:：][ \t]*([^\r\n]*)",
     re.I,
 )
 
@@ -391,9 +425,13 @@ def _classify_pause_kind(text: str, *, is_network_exc: bool = False) -> str:
     if is_network_exc:
         return "network"
     raw = str(text or "")
+    # 独立明确登录失效（光合登录已失效 / 登录已失效 / 跳转登录页 / 请重新登录 / 登录校验未通过）
+    # 严禁被历史 cookie 校验网络超时压制
+    if _TMALL_HARD_LOGIN_RE.search(raw) or "登录校验未通过" in raw:
+        return "login"
     if _TMALL_NET_RE.search(raw) or "两次连接光合" in raw or "无法连接光合" in raw:
         return "network"
-    if _TMALL_LOGIN_RE.search(raw) or "登录校验未通过" in raw:
+    if _TMALL_LOGIN_RE.search(raw):
         return "login"
     return ""
 
@@ -405,8 +443,19 @@ def _tmall_failure_detail(result, account) -> tuple[str, bool, str, str]:
     except (OSError, TypeError, KeyError):
         text = ""
     text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text)
+    if result.get("exit") == 5 or result.get("blocked_exit5"):
+        reason = (
+            "mpau 退出码 5（疑似被安全软件如 360 主动防御/沙箱拦截子进程，"
+            "请完全退出软件后手动重开，或将安装目录加入安全软件信任区）"
+        )
+        return f"{reason}｜日志：{result.get('log') or '无'}", False, "", ""
+
     upload_errors = re.findall(r"UPLOAD_FAILED[:：]\s*([^\r\n]+)", text)
-    has_upload_failed = bool(upload_errors)
+    terminal_matches = list(_TMALL_TERMINAL_LINE_RE.finditer(text))
+    last_term = terminal_matches[-1] if terminal_matches else None
+    last_term_tag = last_term.group(1).upper() if last_term else ""
+    last_term_body = last_term.group(2).strip() if last_term else ""
+
     if upload_errors:
         cause = upload_errors[-1].strip()
     else:
@@ -414,18 +463,67 @@ def _tmall_failure_detail(result, account) -> tuple[str, bool, str, str]:
         cause = errors[-1].strip() if errors else ""
     cause_is_net = bool(_TMALL_NET_RE.search(cause))
     cause_is_cookie = bool(_TMALL_LOGIN_RE.search(cause))
+    non_empty_lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    tail_text = "\n".join(non_empty_lines[-10:])
+    cookie_check_net_err = bool(
+        "cookie 校验时出错" in text
+        and (_TMALL_COOKIE_NET_RE.search(text) or _TMALL_NET_RE.search(text))
+    )
+    tail_hard_login = bool(_TMALL_HARD_LOGIN_RE.search(tail_text))
+    has_hard_login = bool(_TMALL_HARD_LOGIN_RE.search(text))
     pause = False
     pause_kind = ""
-    if cause_is_net:
+
+    if last_term is not None:
+        # 独立按最后一条明确终态行裁决（TMALL_NETWORK_ERROR / UPLOAD_FAILED），
+        # 严禁被前文历史相反信号反向覆盖：
+        last_term_is_net = (
+            last_term_tag == "TMALL_NETWORK_ERROR"
+            or last_term_body.upper().startswith("TMALL_NETWORK_ERROR")
+            or bool(_TMALL_NET_RE.search(last_term_body))
+        )
+        if last_term_is_net:
+            reason = "无法连接光合页面，请先在这台电脑的浏览器打开光合创作者中心，检查网络。"
+            pause = True
+            pause_kind = "network"
+        elif _TMALL_HARD_LOGIN_RE.search(last_term_body):
+            reason = f"光合账号「{account}」的登录校验未通过。确认网络正常后，请在新电脑为同一账号扫码登录。"
+            pause = True
+            pause_kind = "login"
+        elif _TMALL_LOGIN_RE.search(last_term_body):
+            prefix_before_term = text[:last_term.start()]
+            last_cookie_err_pos = prefix_before_term.rfind("cookie 校验时出错")
+            after_cookie_err = prefix_before_term[last_cookie_err_pos:] if last_cookie_err_pos >= 0 else ""
+            if cookie_check_net_err and last_cookie_err_pos >= 0 and not _TMALL_HARD_LOGIN_RE.search(after_cookie_err):
+                reason = "无法连接光合页面，请先在这台电脑的浏览器打开光合创作者中心，检查网络。"
+                pause = True
+                pause_kind = "network"
+            else:
+                reason = f"光合账号「{account}」的登录校验未通过。确认网络正常后，请在新电脑为同一账号扫码登录。"
+                pause = True
+                pause_kind = "login"
+        else:
+            if "在本店商品库中搜索不到" in last_term_body:
+                reason = f"{MAP_FIX_HINT} {last_term_body[:240]}"
+            else:
+                reason = last_term_body[:240] or cause[:240] or f"mpau 退出码 {result['exit']}，未获得明确原因"
+    elif tail_hard_login and "cookie 校验时出错" not in tail_text:
+        reason = f"光合账号「{account}」的登录校验未通过。确认网络正常后，请在新电脑为同一账号扫码登录。"
+        pause = True
+        pause_kind = "login"
+    elif cause_is_net:
         reason = "无法连接光合页面，请先在这台电脑的浏览器打开光合创作者中心，检查网络。"
         pause = True
         pause_kind = "network"
-    elif has_upload_failed and cause and not cause_is_cookie:
-        if "在本店商品库中搜索不到" in cause:
-            reason = f"{MAP_FIX_HINT} {cause[:240]}"
-        else:
-            reason = cause[:240]
-    elif cause_is_cookie and "cookie 校验时出错" not in text:
+    elif (cause_is_cookie or has_hard_login) and not cookie_check_net_err:
+        reason = f"光合账号「{account}」的登录校验未通过。确认网络正常后，请在新电脑为同一账号扫码登录。"
+        pause = True
+        pause_kind = "login"
+    elif cookie_check_net_err:
+        reason = "无法连接光合页面，请先在这台电脑的浏览器打开光合创作者中心，检查网络。"
+        pause = True
+        pause_kind = "network"
+    elif _TMALL_LOGIN_RE.search(text) and "cookie 校验时出错" not in text:
         reason = f"光合账号「{account}」的登录校验未通过。确认网络正常后，请在新电脑为同一账号扫码登录。"
         pause = True
         pause_kind = "login"
@@ -453,7 +551,8 @@ def _tmall_failure(result, account):
     return note, pause
 
 
-def _execute_douyin_doudian(row: dict, plan: dict, *, dry_run: bool, commit: bool) -> dict:
+def _execute_douyin_doudian(row: dict, plan: dict, *, dry_run: bool, commit: bool,
+                            marker: str = "") -> dict:
     """抖音这一路走抖店后台「挂车短视频」，关联商品＝选择商品 + 小黄车标题。
 
     硬约束：商品ID 必须来自「商品对应表」且校验通过，否则一律拒绝发布；
@@ -464,6 +563,7 @@ def _execute_douyin_doudian(row: dict, plan: dict, *, dry_run: bool, commit: boo
 
     rid = row["recordId"]
     pf = PLATFORMS["douyin"]
+    dy_marker = marker or f"{_DOUYIN_SUBMIT_MARK}{_now_str()} [{verification_identity(row)}]"
 
     # 商品ID 只认「商品对应表」——plan_for 已经校验过，查不到根本走不到这里。
     goods_id = (plan.get("商品ID") or "").strip()
@@ -474,9 +574,6 @@ def _execute_douyin_doudian(row: dict, plan: dict, *, dry_run: bool, commit: boo
     xhc_title = (dws.row_value(row, "抖音小黄车标题") or "").strip() \
         or (entry.get("小黄车标题") or "").strip()
     if not xhc_title:
-        # 抖店选了商品就必填小黄车标题（≤12 字）。表里没有就直接中止，
-        # 并把修复动作说清楚 —— 报错要指向「主表的抖音小黄车标题列」，
-        # 因为「商品对应表」那一列实测 363 行全空、而且①自动更新从不填它。
         raise PlatformError(
             f"{MAP_FIX_HINT} 抖店挂车必须有小黄车标题（≤12字），但主表的「抖音小黄车标题」列"
             f"和商品对应表里款号 {plan.get('款号') or '-'} 都没有填；"
@@ -515,29 +612,99 @@ def _execute_douyin_doudian(row: dict, plan: dict, *, dry_run: bool, commit: boo
     print(f"[{rid}][抖音] 自主声明={plan.get('声明')}")
     print(f"[{rid}][抖音] 抖店挂车：商品={goods_id or '（非挂车）'} 小黄车标题={xhc_title or '-'} "
           f"发布时间={ptime} 视频={vfile.name}")
-    res = doudian_hangche.publish_sync(
-        video=str(vfile),
-        goods_id=goods_id,
-        xhc_title=xhc_title,
-        title=plan["标题"],
-        desc=body,
-        publish=not dry_run,
-        publish_time=ptime,
-        statement=statement,
-        search_words=[],
-    )
+
+    commit_started = False
+    if not dry_run:
+        _sync_row_cells(row, "douyin", "发布中", note=dy_marker)
+        commit_started = True
+
+    try:
+        res = doudian_hangche.publish_sync(
+            video=str(vfile),
+            goods_id=goods_id,
+            xhc_title=xhc_title,
+            title=plan["标题"],
+            desc=body,
+            publish=not dry_run,
+            publish_time=ptime,
+            statement=statement,
+            search_words=[],
+        )
+    except Exception as exc:  # noqa: BLE001
+        if commit_started:
+            err_note = douyin_pending_note(dy_marker, f"抖店发布器异常中断（{type(exc).__name__}: {exc}）"[:320])
+            _sync_row_cells(row, "douyin", "需人工处理", note=err_note)
+            if commit:
+                write_platform(row, "douyin", "需人工处理", note=err_note, submit_attempted=True)
+            print(f"[{rid}][抖音] 提交阶段异常（保留防重标记转待核对）：{exc}")
+            return {
+                **plan, "ok": False, "error": err_note, "display_status": "待核对",
+                "submit_attempted": True, "pause_account": False, "pause_kind": "", "pause_reason": "",
+            }
+        raise
+
     if not res.get("ok"):
+        submit_attempted = bool(res.get("submit_attempted", False))
+        error_kind = str(res.get("error_kind") or "").strip().lower()
+        res_detail = str(res.get("detail") or "").strip()
         reason = f"抖店发布器返回码 {res.get('rc')}，日志 {res.get('log')}"
         detail = _log_fail_detail(res.get("log"), _DOUYIN_GOODS_MARKERS)
         if detail.get("goods_issue"):
-            # 表里那个商品ID 在抖店用不了 → 修复动作是更新商品对应表
             reason = f"{MAP_FIX_HINT} {reason}｜{detail.get('text')}"
         elif detail.get("text"):
             reason = f"{reason}｜{detail.get('text')}"
+        elif res_detail:
+            reason = f"{reason}｜{res_detail}"
+
+        if submit_attempted and not dry_run:
+            note = douyin_pending_note(dy_marker, f"抖店已尝试点击发布后异常：{reason[:320]}")
+            _sync_row_cells(row, "douyin", "需人工处理", note=note)
+            if commit:
+                write_platform(row, "douyin", "需人工处理", note=note, submit_attempted=True)
+            print(f"[{rid}][抖音] 已尝试提交后异常（待核对，不重试）：{note}")
+            return {
+                **plan,
+                "ok": False,
+                "error": note,
+                "log": res.get("log"),
+                "display_status": "待核对",
+                "submit_attempted": True,
+                "pause_account": False,
+                "pause_kind": "",
+                "pause_reason": "",
+            }
+
+        pause_account = False
+        pause_kind = ""
+        pause_reason = ""
+        if error_kind == "login":
+            pause_account = True
+            pause_kind = "login"
+            pause_reason = _short_pause_reason(res_detail or "抖店登录已失效，请重新扫码登录")
+        elif (not submit_attempted) and error_kind == "network":
+            pause_account = True
+            pause_kind = "network"
+            pause_reason = _short_pause_reason(res_detail or "无法连接抖店页面，请检查网络")
+
         if commit:
-            write_platform(row, "douyin", "失败", note=("[dry-run] " if dry_run else "") + reason)
+            write_platform(
+                row, "douyin", "失败",
+                note=("[dry-run] " if dry_run else "") + reason,
+                submit_attempted=False,
+                expected_mark=dy_marker if not dry_run else "",
+            )
         print(f"[{rid}][抖音] 失败：{reason}")
-        return {**plan, "ok": False, "error": reason, "log": res.get("log")}
+        return {
+            **plan,
+            "ok": False,
+            "error": reason,
+            "log": res.get("log"),
+            "display_status": "失败",
+            "submit_attempted": False,
+            "pause_account": pause_account,
+            "pause_kind": pause_kind,
+            "pause_reason": pause_reason,
+        }
 
     if dry_run:
         if commit:
@@ -548,28 +715,52 @@ def _execute_douyin_doudian(row: dict, plan: dict, *, dry_run: bool, commit: boo
         return {**plan, "ok": True, "dry_run": True, "log": res.get("log")}
 
     # 真发后必须独立核实；抖店是店铺账号，未必等于 mpau 的抖音账号
-    hit = platform_lookup("douyin", plan["标题"], account_for(row, "douyin"))
+    try:
+        hit = platform_lookup("douyin", plan["标题"], account_for(row, "douyin"))
+    except Exception as exc:  # noqa: BLE001
+        hit = {"found": False, "reason": f"抖音反查异常（{type(exc).__name__}: {exc}）"}
     if hit.get("found"):
         if commit:
-            write_platform(row, "douyin", "成功", work_id=hit.get("work_id", ""), note="")
+            write_platform(row, "douyin", "成功", work_id=hit.get("work_id", ""), note="", submit_attempted=True)
         print(f"[{rid}][抖音] 反查命中：作品id={hit.get('work_id')} 时间={hit.get('when')}")
         return {**plan, "ok": True, "verify": hit, "work_id": hit.get("work_id", "")}
 
-    note = ("抖店已点发布，但抖音创作者后台没匹配到该作品"
-            "（店铺账号与 mpau 抖音账号可能不是同一个）；"
-            "请到抖店「短视频运营→视频管理」人工核对")
+    note = douyin_pending_note(
+        dy_marker,
+        "抖店已点发布，但抖音创作者后台没匹配到该作品"
+        f"（{hit.get('reason') or '店铺账号与 mpau 抖音账号可能不是同一个'}）",
+    )
+    _sync_row_cells(row, "douyin", "需人工处理", note=note)
     if commit:
-        write_platform(row, "douyin", "需人工处理", note=note)
+        write_platform(row, "douyin", "需人工处理", note=note, submit_attempted=True)
     print(f"[{rid}][抖音] 反查不命中：{hit.get('reason')}（状态置「需人工处理」）")
-    return {**plan, "ok": False, "verify": hit, "error": note}
+    return {
+        **plan,
+        "ok": False,
+        "verify": hit,
+        "error": note,
+        "display_status": "待核对",
+        "submit_attempted": True,
+        "pause_account": False,
+        "pause_kind": "",
+        "pause_reason": "",
+    }
 
 
 class PlatformWriteError(RuntimeError):
-    def __init__(self, message, status, work_id, platform: str = "tmall"):
+    def __init__(self, message, status, work_id, platform: str = "tmall", *,
+                 record_id: str = "", cells: dict | None = None,
+                 submit_attempted: bool | None = None, prewrite_state: str = "",
+                 expected_mark: str = ""):
         super().__init__(message)
         self.status = status
         self.work_id = work_id
         self.platform = platform
+        self.record_id = str(record_id or "")
+        self.cells = dict(cells) if isinstance(cells, dict) else None
+        self.submit_attempted = submit_attempted
+        self.prewrite_state = str(prewrite_state or "")
+        self.expected_mark = str(expected_mark or "")
 
 
 # 保持向后兼容（测试与外部模块仍可引用 TmallWriteError）
@@ -577,26 +768,40 @@ TmallWriteError = PlatformWriteError
 
 
 def write_platform(row: dict, platform: str, status: str, *, work_id: str = "", note: str = "",
-                   link: dict | None = None) -> None:
+                   link: dict | None = None, submit_attempted: bool | None = None,
+                   expected_mark: str = "") -> None:
     pf = PLATFORMS[platform]
     cells = {pf["status"]: status, pf["fail"]: note[:900]}
     if work_id:
         cells[pf["workid"]] = work_id
     if link and pf.get("link"):
         cells[pf["link"]] = link
+    prev_cells = dict(row.get("cells") or {})
+    is_pre_submit_write = bool(
+        (not work_id)
+        and status == "发布中"
+        and (not note.startswith(_VERIFY_HINT))
+        and (not note.startswith(_DOUYIN_VERIFY_HINT))
+    )
     # 防重保护态（已有作品 ID / 提交起点 / 待核对）：无论钉钉网络写回最终成功还是失败，
     # 立即先同步本地内存 row，保证同一进程内再调 plan_for(ignore_status=True) 必命中防重拦截。
     is_guard_state = bool(
         work_id
         or note.startswith(_VERIFY_HINT)
-        or (status == "发布中" and note.startswith(_SUBMIT_MARK))
+        or note.startswith(_DOUYIN_VERIFY_HINT)
+        or (status == "发布中" and (note.startswith(_SUBMIT_MARK) or note.startswith(_DOUYIN_SUBMIT_MARK)))
     )
     if is_guard_state:
         row.setdefault("cells", {}).update(cells)
     try:
         result = dws.write_cells(row["recordId"], cells, allow_write=True)
-        if platform == "tmall" and isinstance(result, dict) and result.get("skipped"):
-            raise RuntimeError(f"钉钉表缺少写回字段：{result['skipped']}")
+        if isinstance(result, dict) and result.get("skipped"):
+            skipped_set = {str(x) for x in (result.get("skipped") or ())}
+            critical_fids = {pf["status"], pf["fail"]}
+            if work_id:
+                critical_fids.add(pf["workid"])
+            if platform == "tmall" or (skipped_set & critical_fids):
+                raise RuntimeError(f"钉钉表缺少写回字段：{result['skipped']}")
     except Exception as exc:
         # 写请求断线不代表服务端没写；仅对已经拿到作品 ID 的终态做只读确认。
         if work_id and isinstance(exc, (DwsNetworkError, subprocess.TimeoutExpired)):
@@ -612,6 +817,34 @@ def write_platform(row: dict, platform: str, status: str, *, work_id: str = "", 
                         return
             except Exception:
                 pass
+        # 发布前预写「发布中」失败：严格三态核查（persisted / confirmed_absent / unknown），
+        # 仅当读回确认该行真实存在且既无 work_id 又无任何保护态时才回滚本地内存。
+        prewrite_state = ""
+        if is_pre_submit_write and is_guard_state:
+            prewrite_state = "unknown"
+            try:
+                check_fields = [pf["status"], pf["fail"], pf["workid"]]
+                for record in dws_client.read_records([row["recordId"]], check_fields):
+                    if record.get("recordId") == row["recordId"]:
+                        actual_status = _cell(record, pf["status"])
+                        actual_fail = _cell(record, pf["fail"])
+                        actual_wid = _cell(record, pf["workid"])
+                        has_any_guard = bool(
+                            actual_wid
+                            or actual_status == "发布中"
+                            or actual_fail.startswith(_SUBMIT_MARK)
+                            or actual_fail.startswith(_DOUYIN_SUBMIT_MARK)
+                            or actual_fail.startswith(_VERIFY_HINT)
+                            or actual_fail.startswith(_DOUYIN_VERIFY_HINT)
+                        )
+                        prewrite_state = "persisted" if has_any_guard else "confirmed_absent"
+                        break
+            except Exception:
+                prewrite_state = "unknown"
+            if prewrite_state == "confirmed_absent":
+                row_cells = row.setdefault("cells", {})
+                row_cells.clear()
+                row_cells.update(prev_cells)
         label = pf["label"]
         if status == "发布中":
             context = f"发布前未能确认钉钉状态，本次未向{label}提交"
@@ -624,7 +857,17 @@ def write_platform(row: dict, platform: str, status: str, *, work_id: str = "", 
                 pass
         else:
             context = note or status
-        raise PlatformWriteError(f"{context}｜钉钉写回未确认：{exc}", status, work_id, platform) from exc
+        raise PlatformWriteError(
+            f"{context}｜钉钉写回未确认：{exc}",
+            status,
+            work_id,
+            platform,
+            record_id=row.get("recordId", ""),
+            cells=cells,
+            submit_attempted=submit_attempted,
+            prewrite_state=prewrite_state,
+            expected_mark=expected_mark,
+        ) from exc
     else:
         if not is_guard_state:
             row.setdefault("cells", {}).update(cells)
@@ -703,25 +946,45 @@ def _execute_platform_impl(row: dict, platform: str, *, mode: str, commit: bool,
                         "precheck_blocked": True}
 
     started = datetime.now(TZ8)
-    marker = f"{_SUBMIT_MARK}{started:%Y-%m-%d %H:%M} [{verification_identity(row)}]"
+    run_uid = uuid.uuid4().hex[:8]
+    marker = f"{_SUBMIT_MARK}{started:%Y-%m-%d %H:%M} [{verification_identity(row)}] #{run_uid}"
+    douyin_marker = f"{_DOUYIN_SUBMIT_MARK}{started:%Y-%m-%d %H:%M} [{verification_identity(row)}] #{run_uid}"
     if commit:
-        note = marker if platform == "tmall" and not dry_run else f"执行中 {_now_str()}"
+        if platform == "tmall" and not dry_run:
+            note = marker
+        elif platform == "douyin" and not dry_run:
+            note = douyin_marker
+        else:
+            note = f"执行中 {_now_str()}"
         write_platform(row, platform, "发布中", note=note)
 
     if platform == "douyin":
         # 抖音走抖店后台「挂车短视频」，不走 mpau 创作者中心（那边没有商品入口）
         try:
-            return _execute_douyin_doudian(row, plan, dry_run=dry_run, commit=commit)
+            return _execute_douyin_doudian(row, plan, dry_run=dry_run, commit=commit, marker=douyin_marker)
         except PlatformWriteError:
             raise
         except PlatformError as exc:
             if commit:
-                write_platform(row, platform, "失败", note=f"发布前校验：{exc}")
+                write_platform(
+                    row, platform, "失败",
+                    note=f"发布前校验：{exc}",
+                    submit_attempted=False,
+                    expected_mark=douyin_marker if not dry_run else "",
+                )
             print(f"[{rid}][{pf['label']}] 发布前校验失败：{exc}")
-            return {**plan, "error": str(exc)}
+            return {**plan, "error": str(exc), "submit_attempted": False}
         except Exception as exc:  # noqa: BLE001
+            if _has_pending_marker(row, "douyin") and not dry_run:
+                err_note = douyin_pending_note(douyin_marker, f"执行异常（{type(exc).__name__}: {exc}）"[:320])
+                _sync_row_cells(row, platform, "需人工处理", note=err_note)
+                if commit:
+                    write_platform(row, platform, "需人工处理", note=err_note, submit_attempted=True)
+                print(f"[{rid}][{pf['label']}] 执行异常（保留抖音防重标记转待核对）：{exc}")
+                traceback.print_exc()
+                return {**plan, "ok": False, "error": err_note, "display_status": "待核对", "submit_attempted": True}
             if commit:
-                write_platform(row, platform, "失败", note=f"{type(exc).__name__}: {exc}"[:500])
+                write_platform(row, platform, "失败", note=f"{type(exc).__name__}: {exc}"[:500], submit_attempted=False)
             print(f"[{rid}][{pf['label']}] 执行异常：{exc}")
             traceback.print_exc()
             return {**plan, "error": f"{type(exc).__name__}: {exc}"}
@@ -793,15 +1056,37 @@ def _execute_platform_impl(row: dict, platform: str, *, mode: str, commit: bool,
             pause_reason = ""
             if platform == "tmall":
                 note, pause, pause_kind, pause_reason = _tmall_failure_detail(result, account_for(row, platform))
-                pending = not dry_run and result.get("submit_attempted", False)
+                is_exit5 = bool(result.get("exit") == 5 or result.get("blocked_exit5"))
+                raw_sub = result.get("submit_attempted")
+                if dry_run or is_exit5:
+                    pending = False
+                elif raw_sub is True or result.get("submit_uncertain"):
+                    pending = True
+                elif raw_sub is False:
+                    pending = False
+                else:
+                    # 兼容未显式透传 submit_attempted 的旧/外置结果：
+                    # 仅当日志含明确提交前失败证据才允许判定未提交；空/截断日志保守转待核对！
+                    try:
+                        log_txt = Path(result["log"]).read_text(encoding="utf-8", errors="replace")
+                    except (OSError, TypeError, KeyError):
+                        log_txt = ""
+                    pending = not has_pre_submit_failure_evidence(log_txt)
                 if pending:
-                    note = pending_note(marker, "上传器已尝试提交；" + note)
+                    note = pending_note(marker, "上传器已尝试提交或日志截断状态未知；" + note)
             if commit:
-                write_platform(row, platform, "需人工处理" if pending else "失败", note=note)
+                write_platform(
+                    row, platform,
+                    "需人工处理" if pending else "失败",
+                    note=note,
+                    submit_attempted=bool(pending),
+                    expected_mark=(marker if (not pending and platform == "tmall" and not dry_run) else ""),
+                )
             print(f"[{rid}][{pf['label']}] 命令失败：{note}")
             return {**plan, "result": result, "ok": False, "error": note, "log": result.get("log"),
                     "display_status": "待核对" if pending else "失败", "pause_account": pause,
-                    "pause_kind": pause_kind, "pause_reason": pause_reason}
+                    "pause_kind": pause_kind, "pause_reason": pause_reason,
+                    "submit_attempted": bool(pending)}
 
         if dry_run and not manual:
             if commit:
@@ -823,10 +1108,14 @@ def _execute_platform_impl(row: dict, platform: str, *, mode: str, commit: bool,
                 when = getattr(w, "published_at", "") or ""
                 wid = w.work_id
                 note = confirmed_tmall(row, w, commit)
-                print(f"[{rid}][光合] 反查命中：作品id={wid} 时间={when}")
-                return {**plan, "result": result, "verify": hit, "ok": True, "work_id": wid,
-                        "display_status": "审核未通过" if note else "成功",
-                        "error": f"作品id={wid}；{note}" if note else ""}
+                audit_rejected = bool(note)
+                print(f"[{rid}][光合] 反查命中：作品id={wid} 时间={when}"
+                      + (f"（审核未通过：{note}）" if audit_rejected else ""))
+                return {**plan, "result": result, "verify": hit,
+                        "ok": not audit_rejected, "work_id": wid,
+                        "audit_rejected": audit_rejected,
+                        "display_status": "审核未通过" if audit_rejected else "成功",
+                        "error": f"作品id={wid}；{note}" if audit_rejected else ""}
 
             note = pending_note(marker, hit.get("reason"))
             if commit:
@@ -872,14 +1161,15 @@ def _execute_platform_impl(row: dict, platform: str, *, mode: str, commit: bool,
 
 
 def execute_row(row: dict, *, mode: str, commit: bool, confirm_public: bool,
-                platforms: list[str] | None = None, ignore_status: bool = True) -> dict:
-    """按平台顺序执行该行里选中的平台，彼此互不阻断。"""
+                platforms: list[str] | None = None, ignore_status: bool = True,
+                cancel_event: threading.Event | None = None) -> dict:
+    """按平台顺序执行该行里选中的平台，彼此互不阻断；支持按平台边界响应 cancel_event。"""
     rid = row["recordId"]
     outs = {}
     with _publishing_scope():
         for key in PLATFORM_ORDER:
             from ..lifecycle import stopping
-            if stopping():
+            if stopping() or (cancel_event is not None and cancel_event.is_set()):
                 break
             if platforms is not None and key not in platforms:
                 continue
@@ -889,12 +1179,74 @@ def execute_row(row: dict, *, mode: str, commit: bool, confirm_public: bool,
                                              ignore_status=ignore_status)
             except PlatformWriteError as exc:
                 print(f"[{rid}][{PLATFORMS[key]['label']}] {exc}")
-                is_net_pause = isinstance(exc.__cause__, (DwsNetworkError, subprocess.TimeoutExpired))
-                outs[key] = {"ok": bool(exc.work_id), "work_id": exc.work_id, "error": str(exc),
-                             "pause_account": is_net_pause,
-                             "pause_kind": "network" if is_net_pause else "",
-                             "pause_reason": _short_pause_reason(str(exc)) if is_net_pause else "",
-                             "display_status": "已发布·待补录" if exc.work_id else "回写未确认"}
+                is_net_pause = (
+                    dws_client.is_retryable_dws_error(exc.__cause__)
+                    or isinstance(exc.__cause__, subprocess.TimeoutExpired)
+                )
+                is_pre_submit_fail = (not exc.work_id) and exc.status == "发布中"
+                fail_text = str((exc.cells or {}).get(PLATFORMS[key]["fail"]) or "")
+                is_verify_note = fail_text.startswith(_VERIFY_HINT) or fail_text.startswith(_DOUYIN_VERIFY_HINT)
+
+                # PROBE-J：预写「发布中」成功 → 提交前明确失败(submit_attempted=False) → 写回「失败」又断网
+                if (
+                    exc.submit_attempted is False
+                    and not exc.work_id
+                    and not is_verify_note
+                    and exc.status == "失败"
+                    and bool(exc.cells)
+                ):
+                    exp_mark = exc.expected_mark or _cell(row, PLATFORMS[key]["fail"])
+                    outs[key] = {
+                        "recordId": rid,
+                        "ok": False,
+                        "work_id": "",
+                        "error": str(exc),
+                        "pause_account": is_net_pause,
+                        "pause_kind": "network" if is_net_pause else "",
+                        "pause_reason": _short_pause_reason(str(exc)) if is_net_pause else "",
+                        "display_status": "预写待清理·网络失败",
+                        "submit_attempted": False,
+                        "cleanup_cells": dict(exc.cells),
+                        "cleanup_expected_mark": exp_mark,
+                    }
+                    continue
+
+                attach_writeback = bool(
+                    exc.cells
+                    and not is_pre_submit_fail
+                    and (bool(exc.work_id) or is_verify_note)
+                )
+                if is_pre_submit_fail:
+                    # 仅当服务端明确确认无保护态（confirmed_absent）才可视为未提交可安全重试；
+                    # unknown/persisted 严禁清空保护态，交由核查兜底。
+                    can_retry_prewrite = exc.prewrite_state == "confirmed_absent"
+                    entry = {
+                        "recordId": rid,
+                        "ok": False,
+                        "work_id": "",
+                        "error": str(exc),
+                        "pause_account": is_net_pause,
+                        "pause_kind": "network" if is_net_pause else "",
+                        "pause_reason": _short_pause_reason(str(exc)) if is_net_pause else "",
+                        "display_status": "回写未确认",
+                        "submit_attempted": not can_retry_prewrite,
+                        "prewrite_state": exc.prewrite_state,
+                    }
+                else:
+                    entry = {
+                        "recordId": rid,
+                        "ok": bool(exc.work_id),
+                        "work_id": exc.work_id,
+                        "error": str(exc),
+                        "pause_account": is_net_pause,
+                        "pause_kind": "network" if is_net_pause else "",
+                        "pause_reason": _short_pause_reason(str(exc)) if is_net_pause else "",
+                        "display_status": "已发布·待补录" if exc.work_id else "回写未确认",
+                        "submit_attempted": True if exc.submit_attempted is None else bool(exc.submit_attempted),
+                    }
+                if attach_writeback and exc.cells:
+                    entry["writeback_cells"] = dict(exc.cells)
+                outs[key] = entry
             except Exception as exc:  # noqa: BLE001
                 print(f"[{rid}][{PLATFORMS[key]['label']}] 执行异常：{exc}")
                 traceback.print_exc()
@@ -903,21 +1255,116 @@ def execute_row(row: dict, *, mode: str, commit: bool, confirm_public: bool,
                     outs[key] = {"ok": True, "work_id": existing_wid, "error": str(exc)}
                 elif _has_pending_marker(row, key):
                     existing_marker = _extract_marker(row, key)
-                    guard_note = pending_note(existing_marker, f"执行器异常（{type(exc).__name__}: {exc}）"[:360])
+                    if key == "douyin":
+                        guard_note = douyin_pending_note(existing_marker, f"执行器异常（{type(exc).__name__}: {exc}）"[:320])
+                    else:
+                        guard_note = pending_note(existing_marker, f"执行器异常（{type(exc).__name__}: {exc}）"[:360])
                     _sync_row_cells(row, key, "需人工处理", note=guard_note)
                     try:
                         if commit:
-                            write_platform(row, key, "需人工处理", note=guard_note)
+                            write_platform(row, key, "需人工处理", note=guard_note, submit_attempted=True)
                     except Exception as exc2:  # noqa: BLE001
                         print(f"  写待核对状态也没成功：{exc2}")
-                    outs[key] = {"ok": False, "error": guard_note, "display_status": "待核对"}
+                    outs[key] = {"ok": False, "error": guard_note, "display_status": "待核对", "submit_attempted": True}
                 else:
                     try:
                         if commit:
-                            write_platform(row, key, "失败", note=f"执行器异常 {type(exc).__name__}: {exc}")
+                            write_platform(row, key, "失败", note=f"执行器异常 {type(exc).__name__}: {exc}", submit_attempted=False)
                     except Exception as exc2:  # noqa: BLE001
                         print(f"  写失败状态也没成功：{exc2}")
                     outs[key] = {"error": str(exc)}
     if not outs:
         print(f"[{rid}] 没勾选任何平台，跳过")
     return outs
+
+
+def classify_publish_outcome(key: str, res: dict, row: dict | None = None) -> str:
+    """将单平台执行结果归类为严格互斥状态之一，供自动监控引擎统一决策。
+
+    返回值：
+    - "done"                      : 已成功且写回钉钉，或合法跳过无需处理
+    - "audit_rejected"            : 平台审核驳回/未通过（已有 work_id 永不重发，且绝不标成功）
+    - "retry_writeback"           : 视频已发布成功（work_id 非空）但写回钉钉失败 → 仅补写钉钉，绝不重发
+    - "retry_cleanup_and_publish" : 预写「发布中」后提交前失败且写回「失败」又断网 → 先清理服务端「发布中」再重发
+    - "readonly_recheck"          : 光合已点提交或预写未知/已落库待核对 → 仅允许只读反查核销，绝不重发
+    - "retry_publish"             : 明确提交前网络失败（无 work_id、未点提交、非待核对）→ 可安全重发
+    - "pause_login"               : 登录态失效 → 立即暂停该账号监控并提示扫码
+    - "terminal_fail"             : 其他业务失败/参数错/退出码 5/抖音已提交异常 → 移出队列不死循环
+    """
+    res = res or {}
+    platform = str(key or "").strip().lower()
+    display = str(res.get("display_status") or "").strip()
+    work_id = str(res.get("work_id") or "").strip()
+    pause_kind = str(res.get("pause_kind") or "").strip().lower()
+    writeback_cells = res.get("writeback_cells")
+    cleanup_cells = res.get("cleanup_cells")
+    error_text = str(res.get("error") or "")
+    raw_result = res.get("result") if isinstance(res.get("result"), dict) else {}
+    submit_attempted = bool(res.get("submit_attempted") or raw_result.get("submit_attempted"))
+    row_has_pending = bool(row and _has_pending_marker(row, platform)) if platform in PLATFORMS else False
+    row_has_workid = bool(row and platform in PLATFORMS and _cell(row, PLATFORMS[platform]["workid"]))
+
+    # 1. 视频已发布成功（work_id 非空）但钉钉写回失败 → 仅补写钉钉，绝不重发
+    if (work_id or row_has_workid) and (display == "已发布·待补录" or bool(writeback_cells)):
+        return "retry_writeback"
+
+    # 2. 平台审核未通过/驳回（终态，已有 work_id 永不重发，且 UI 绝不标绿成「成功」）
+    if res.get("audit_rejected") or display == "审核未通过":
+        return "audit_rejected"
+
+    # 3. PROBE-J：明确 submit_attempted=False 的提交前失败写「失败」断网，携带 cleanup_cells 待清理预写
+    if (
+        bool(cleanup_cells)
+        and res.get("submit_attempted") is False
+        and not work_id
+        and not row_has_workid
+        and _VERIFY_HINT not in error_text
+        and _DOUYIN_VERIFY_HINT not in error_text
+        and "退出码 5" not in error_text
+        and "安全软件" not in error_text
+    ):
+        if pause_kind == "login":
+            return "pause_login"
+        if pause_kind == "network":
+            return "retry_cleanup_and_publish"
+        return "terminal_fail"
+
+    # 4. 待核对 / 已提交或预写未知保护态 → 绝不重发；若登录已失效先暂停登录，光合否则只读反查
+    if display == "待核对" or (row_has_pending and not work_id and not res.get("ok")):
+        if pause_kind == "login":
+            return "pause_login"
+        if platform == "tmall":
+            return "readonly_recheck"
+        return "terminal_fail"
+
+    # 5. 无 work_id 但带待核对补写数据（如光合提交后写回待核对断网）
+    if writeback_cells and not work_id:
+        if platform == "tmall" and (row_has_pending or _VERIFY_HINT in error_text):
+            return "readonly_recheck"
+        return "terminal_fail"
+
+    # 6. 已成功且已写回，或合法跳过
+    if res.get("ok"):
+        return "done"
+    if res.get("action") == "skip" or res.get("skipped_platform"):
+        return "done"
+
+    # 7. 登录失效 → 立即暂停该账号监控并提示扫码
+    if pause_kind == "login":
+        return "pause_login"
+
+    # 8. 明确提交前网络失败 → 允许自动安全重发
+    if (
+        pause_kind == "network"
+        and not submit_attempted
+        and not work_id
+        and not row_has_workid
+        and not row_has_pending
+        and display not in ("待核对", "已发布·待补录")
+        and "退出码 5" not in error_text
+        and "安全软件" not in error_text
+    ):
+        return "retry_publish"
+
+    # 9. 所有其他业务失败/参数错/退出码 5/抖音已提交异常
+    return "terminal_fail"

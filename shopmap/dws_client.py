@@ -117,6 +117,19 @@ _NON_RETRYABLE_HTTP_STATUS = frozenset({400, 401, 403, 404, 405, 422})
 _TRANSIENT_HTTP_STATUS = frozenset({408, 429, 500, 502, 503, 504})
 _WIN_ABNORMAL_EXIT_CODES = frozenset({1073807364, 3221225794})
 
+EXIT_CODE_5_HINT = (
+    "dws 退出码 5（疑似被安全软件如 360 主动防御/沙箱拦截子进程，"
+    "请完全退出软件后手动重开，或将安装目录加入安全软件信任区）"
+)
+_EXIT_CODE_5_DENIED_RE = re.compile(
+    r"access\s+is\s+denied|access\s+denied|permission\s+denied|拒绝访问|访问被拒绝|沙箱|主动防御",
+    re.I,
+)
+_RETRY_EXCLUDE_TEXT_RE = re.compile(
+    r"退出码\s*5|安全软件|主动防御|没有唯一行号|唯一的行号|歧义|未重复提交",
+    re.I,
+)
+
 _NON_RETRYABLE_PATTERNS = (
     r"unauthoriz|\b401\b|not logged in|auth(?:entication)?[\s_-]*fail|"
     r"token[\s_-]*(?:expired|invalid|missing)|credential|未授权|未登录|登录.*失效|需要登录",
@@ -511,11 +524,34 @@ def _extract_safe_subcode(text: str, outer_code: str = "") -> str:
     return ""
 
 
+def _is_exit_code_5_blocked(returncode: int, msg: str = "") -> bool:
+    """Windows 退出码 5（ERROR_ACCESS_DENIED）：无论 stdout/stderr 包含何文本，一律视为安全软件硬拦截。"""
+    del msg
+    return returncode == 5
+
+
+def is_retryable_dws_error(exc: BaseException) -> bool:
+    """仅对可安全监控退避重试的 DwsNetworkError 返回 True；鉴权/权限/退出码 5/歧义/参数错一律 False。"""
+    if not isinstance(exc, DwsNetworkError):
+        return False
+    if getattr(exc, "returncode", None) == 5:
+        return False
+    msg = str(exc or "")
+    if EXIT_CODE_5_HINT in msg or _RETRY_EXCLUDE_TEXT_RE.search(msg):
+        return False
+    payload = getattr(exc, "payload", None)
+    if _is_deterministic_non_retryable(payload, msg):
+        return False
+    return True
+
+
 def is_retryable_read_error(payload: Any, msg: str, returncode: int) -> bool:
     """判断只读 dws 调用失败是否属于可安全重试的瞬态服务端/进程异常。
 
-    写操作严禁调用本函数决定重试；确定性错误（鉴权/权限/参数/表结构）优先拦截不重试。
+    写操作严禁调用本函数决定重试；确定性错误（鉴权/权限/参数/表结构/退出码 5 拦截）优先拦截不重试。
     """
+    if _is_exit_code_5_blocked(returncode, msg):
+        return False
     err = _extract_error_dict(payload)
     code = str(err.get("code") or "").strip()
     category = str(err.get("category") or "").strip().lower()
@@ -736,6 +772,11 @@ def run(args: list[str], timeout: int = 180, allow_write: bool = False) -> Any:
         except subprocess.TimeoutExpired:
             error = _request_error(args, f"钉钉命令在 {timeout} 秒内没有返回", allow_write)
             raise diagnostic(error, attempt, max_attempts, "未返回") from None
+        # 退出码 5 绝对硬终止：在任何文本解析或网络错误匹配之前优先抛非网络 DwsError
+        if proc.returncode == 5:
+            err5 = DwsError(EXIT_CODE_5_HINT, None)
+            err5.returncode = 5
+            raise diagnostic(err5, attempt, max_attempts, 5)
         stdout_txt = (proc.stdout or "").strip()
         stderr_txt = (proc.stderr or "").strip()
         payload = parse_json_payload(stdout_txt)

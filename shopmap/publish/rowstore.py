@@ -89,10 +89,12 @@ def _cmp_key(val) -> str:
     return s
 
 
-def write_cells(record_id: str, cells: dict, *, allow_write: bool) -> dict:
+def write_cells(record_id: str, cells: dict, *, allow_write: bool, allow_replay: bool = True) -> dict:
     """按 fieldId 写回若干单元格。
 
     allow_write=False 时只返回计划、不落库（演练模式）。
+    allow_replay=False 时：首次写入遇 DwsNetworkError 若读回未能确认目标字段全部落地，
+    严禁底层盲目二次重放，直接重抛 DwsNetworkError 交由上层重新核验归属/work_id 后再决策。
     """
     if not allow_write:
         return {"dry": True, "recordId": record_id, "cells": cells}
@@ -143,7 +145,7 @@ def write_cells(record_id: str, cells: dict, *, allow_write: bool) -> dict:
                         "row": row, "skipped": list(dropped)}
             if row is not None:
                 confirmed_stale = True
-        if not confirmed_stale:
+        if (not allow_replay) or (not confirmed_stale):
             raise
         _dws.write_rows([{"recordId": record_id, "cells": cells}], MAIN_TABLE_ID,
                         allow_write=True)

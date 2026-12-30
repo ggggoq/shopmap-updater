@@ -507,6 +507,179 @@ def write_reviewed_plan(plan, keyword_pairs, ai_pairs):
     return {"written": len(payload), "verified": True}
 
 
+def write_reviewed_plan_with_retry(
+    plan,
+    keyword_pairs,
+    ai_pairs,
+    *,
+    cancel_event=None,
+    global_stop=None,
+    retry_now_event=None,
+    on_status=None,
+    backoff_delays=(15, 30, 60, 120),
+) -> dict:
+    """带断网自动监控与差集对账的安全排期写回。
+
+    遇可重试 DwsNetworkError 退避后先调用 poll_records 核对哪些 recordId 已写齐，
+    仅重放尚未对齐的差集行，直至全部对齐或用户停止；不可重试错/校验错立即抛出。
+    """
+    from .. import activity, ailabel, dws_client as api
+    from ..retry_monitor import RetryMonitor
+
+    if not plan:
+        return {"written": 0, "verified": True, "rounds": 0}
+
+    time_field = MAIN_FIELD["定时发布"]
+    keywords, labels = dict(keyword_pairs), dict(ai_pairs)
+    ids = [row["recordId"] for row in plan]
+    if len(set(ids)) != len(ids) or any(not rid or rid.startswith("pending:") for rid in ids):
+        raise BatchError("排期里有重复或未建行的记录，请重新生成预览")
+    if (keywords.keys() | labels.keys()) - set(ids):
+        raise BatchError("批量设置与排期记录不一致，请重新生成预览")
+
+    total = len(plan)
+    monitor = RetryMonitor(
+        "write_plan",
+        "排期计划写回钉钉",
+        total_count=total,
+        backoff_delays=backoff_delays,
+        on_status=on_status,
+        cancel_event=cancel_event,
+        global_stop=global_stop,
+        retry_now_event=retry_now_event,
+    )
+
+    # 获取活动关键词列 ID（若涉及关键词且网络异常可安全退避重试）
+    kw_field = None
+    if keywords:
+        while True:
+            monitor.check_stopped()
+            try:
+                kw_field = activity.field_id()
+                break
+            except api.DwsError as exc:
+                if not api.is_retryable_dws_error(exc):
+                    monitor.emit("failed", done_count=0, retryable_count=0, reason=str(exc))
+                    raise
+                monitor.round_no += 1
+                monitor.wait_next_round(
+                    done_count=0,
+                    retryable_count=total,
+                    reason=f"读取活动关键词字段断网，等待重试：{exc}",
+                )
+
+    expected_all: dict[str, dict[str, str]] = {}
+    for row in plan:
+        rid = row["recordId"]
+        want: dict[str, str] = {time_field: row["text"]}
+        if rid in keywords and kw_field:
+            want[kw_field] = keywords[rid]
+        if rid in labels and ailabel.FIELD:
+            for platform, field in ailabel.FIELD.items():
+                want[field] = ailabel.NEED if labels[rid].get(platform) else ailabel.NO
+        expected_all[rid] = want
+    all_fields = list(dict.fromkeys(k for cells in expected_all.values() for k in cells))
+
+    def _reconcile_unaligned(target_rows: list[dict]) -> list[dict]:
+        target_ids = [r["recordId"] for r in target_rows]
+        while True:
+            monitor.check_stopped()
+            monitor.emit(
+                "reconciling",
+                done_count=total - len(target_rows),
+                retryable_count=len(target_rows),
+                reason="正在对账已写齐的排期记录…",
+            )
+            unaligned_ids: list[str] = []
+
+            def _diff_check(records):
+                by_id = {rec.get("recordId"): (rec.get("cells") or {}) for rec in records if rec.get("recordId")}
+                bad_ids = []
+                for rid in target_ids:
+                    want = expected_all[rid]
+                    cells = by_id.get(rid)
+                    if not isinstance(cells, dict):
+                        bad_ids.append(rid)
+                        continue
+                    matched = True
+                    for field, value in want.items():
+                        actual = (
+                            dws._cmp_key(cells.get(field))
+                            if field == time_field
+                            else api.cell_to_text(cells.get(field)).strip()
+                        )
+                        if actual != value:
+                            matched = False
+                            break
+                    if not matched:
+                        bad_ids.append(rid)
+                unaligned_ids[:] = bad_ids
+                return True, bad_ids
+
+            try:
+                api.poll_records(target_ids, all_fields, _diff_check, delays=(0,))
+            except api.DwsError as exc:
+                if not api.is_retryable_dws_error(exc):
+                    monitor.emit("failed", done_count=total - len(target_rows), retryable_count=0, reason=str(exc))
+                    raise
+                monitor.wait_next_round(
+                    done_count=total - len(target_rows),
+                    retryable_count=len(target_rows),
+                    reason=f"对账排期进度断网，等待重试：{exc}",
+                )
+                continue
+            bad_set = set(unaligned_ids)
+            return [r for r in target_rows if r["recordId"] in bad_set]
+
+    pending_rows = list(plan)
+    while pending_rows:
+        monitor.check_stopped()
+        monitor.round_no += 1
+        monitor.emit(
+            "running",
+            done_count=total - len(pending_rows),
+            retryable_count=len(pending_rows),
+            reason=f"正在写回排期计划（剩余 {len(pending_rows)}/{total} 条）",
+        )
+        group = pending_rows[:api.WRITE_CHUNK]
+        group_ids = {r["recordId"] for r in group}
+        group_kw = [(k, v) for k, v in keywords.items() if k in group_ids]
+        group_ai = [(k, v) for k, v in labels.items() if k in group_ids]
+        try:
+            write_reviewed_plan(group, group_kw, group_ai)
+        except api.DwsError as exc:
+            if not api.is_retryable_dws_error(exc):
+                monitor.emit(
+                    "failed",
+                    done_count=total - len(pending_rows),
+                    retryable_count=0,
+                    reason=str(exc),
+                )
+                raise
+            monitor.wait_next_round(
+                done_count=total - len(pending_rows),
+                retryable_count=len(pending_rows),
+                reason=f"写回排期断网，等待对账后补写差集：{exc}",
+            )
+            remaining = _reconcile_unaligned(pending_rows)
+            if len(remaining) < len(pending_rows):
+                monitor.record_progress()
+            pending_rows = remaining
+            continue
+
+        monitor.record_progress()
+        pending_rows = pending_rows[len(group):]
+
+    monitor.emit(
+        "done",
+        done_count=total,
+        retryable_count=0,
+        reason=f"排期计划已全部写回并核对（{total} 条）",
+        active=False,
+    )
+    return {"written": total, "verified": True, "rounds": monitor.round_no}
+
+
 def apply(plan: list[dict], *, commit: bool = False) -> dict:
     """把排期写进「定时发布」列；commit=False 时只返回计划（演练）。"""
     fid = MAIN_FIELD["定时发布"]

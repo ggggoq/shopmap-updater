@@ -2,6 +2,7 @@
 """第 5 步 · 检查内容标题 & 正文（图片列 124×165 + 可改的标题/正文 + 高清大图）。"""
 from __future__ import annotations
 
+from dataclasses import replace as _dc_replace
 import os
 import tkinter as tk
 from tkinter import ttk
@@ -12,13 +13,28 @@ from . import diag
 from . import theme as T
 from . import thumbs
 from . import ui_mode as ui
+from .retry_monitor import (
+    MonitorHub,
+    MonitorSnapshot,
+    MonitorStopped,
+    get_hub,
+    make_subtask_status_forwarder,
+)
+
+_MONITOR_BUSY_MSG = "当前有自动监控任务正在运行，请等待完成或先点击顶部「停止监控」后再操作。"
 
 
 class ReviewStep:
     COLS = [("图片", 124), ("排序 / 款号 / 定时", 138), ("标题（可改）", 0)]
 
-    def __init__(self, app) -> None:
+    def __init__(self, app, *, monitor_hub: MonitorHub | None = None) -> None:
         self.app = app
+        self.monitor_hub: MonitorHub = (
+            monitor_hub
+            if monitor_hub is not None
+            else (getattr(app, "monitor_hub", None) or get_hub())
+        )
+        self._retry_backoff_delays: tuple[float, ...] | None = None
         self._rows: list[dict] = []
         self._widgets: list[dict] = []
         self._day_rows = []
@@ -410,8 +426,15 @@ class ReviewStep:
                 out.append(change)
         return out
 
+    def _get_monitor_hub(self) -> MonitorHub:
+        hub = getattr(self, "monitor_hub", None)
+        if hub is not None:
+            return hub
+        app = getattr(self, "app", None)
+        return getattr(app, "monitor_hub", None) or get_hub()
+
     def save(self) -> None:
-        if not self.btn_save._enabled:
+        if self.saving or not self.btn_save._enabled:
             return
         items = self._changed()
         if not items:
@@ -426,29 +449,135 @@ class ReviewStep:
             ui.warn(self, "标题空了", "这些行的标题被清空了，标题不能为空：\n"
                     + "、".join(i["_kw"] or i["recordId"] for i in empty[:6]))
             return
-        self.btn_save.state(["disabled"])
-        self.count_chip.set(f"正在写回 {len(items)} 行…", "plain")
-        self.saving = True
-        self.app.status(f"写回 {len(items)} 行到钉钉表格…")
+        hub = ReviewStep._get_monitor_hub(self)
+        handle = hub.acquire_exclusive("review_save", "文案修改保存钉钉", total_count=len(items))
+        if handle is None:
+            ui.warn(self, "已有任务正在监控运行", _MONITOR_BUSY_MSG)
+            return
 
-        def work():
-            from .lifecycle import WorkStopped
-            try:
-                res, err = content_review.save(items), None
-            except WorkStopped:
-                if not self.app.workers.stop.is_set():
-                    err = RuntimeError("后台任务已中断，部分操作结果待核对（请勿盲目重复提交）")
-                    self.app._ui(lambda e=err: self._after_save(None, e, items))
-                raise
-            except Exception as exc:  # noqa: BLE001
-                res, err = None, exc
-            self.app._ui(lambda: self._after_save(res, err, items))
+        started = False
+        worker_entered = False
+        try:
+            self.btn_save.state(["disabled"])
+            self.count_chip.set(f"正在写回 {len(items)} 行…", "plain")
+            self.saving = True
+            self.app.status(f"写回 {len(items)} 行到钉钉表格…")
 
-        self.app.workers.start(work, name="保存标题正文")
+            def work():
+                nonlocal worker_entered
+                worker_entered = True
+                from .lifecycle import WorkStopped
+                workers = getattr(getattr(self, "app", None), "workers", None)
+                global_stop = getattr(workers, "stop", None)
+                last_round = 1
+                final_phase = "done"
+                final_reason = "文案修改已保存"
+                dispatched_ui = False
+                sub_forward = make_subtask_status_forwarder(hub, handle, title_prefix="保存文案")
 
-    def _after_save(self, res, err, items) -> None:
+                def _forward_status(snap: MonitorSnapshot) -> None:
+                    nonlocal last_round
+                    last_round = max(last_round, snap.round_no)
+                    sub_forward(snap)
+
+                retry_kw: dict = {}
+                delays = getattr(self, "_retry_backoff_delays", None)
+                if delays:
+                    retry_kw["backoff_delays"] = tuple(delays)
+
+                try:
+                    res = content_review.save_with_retry(
+                        items,
+                        cancel_event=handle.cancel_event,
+                        global_stop=global_stop,
+                        retry_now_event=handle.retry_now_event,
+                        on_status=_forward_status,
+                        **retry_kw,
+                    )
+                    err = None
+                    final_phase = "done"
+                    final_reason = f"已写入 {res.get('written', 0)} 行"
+                    dispatched_ui = True
+                    self.app._ui(lambda r=res: self._after_save(r, None, items))
+                except MonitorStopped:
+                    final_phase = "stopped"
+                    final_reason = "已停止文案保存监控"
+                    dispatched_ui = True
+                    self.app._ui(lambda: self._after_save(None, None, items, stopped=True))
+                except WorkStopped:
+                    final_phase = "stopped"
+                    final_reason = "文案保存已中断"
+                    if not (global_stop is not None and global_stop.is_set()):
+                        err = RuntimeError("后台任务已中断，部分操作结果待核对（请勿盲目重复提交）")
+                        dispatched_ui = True
+                        self.app._ui(lambda e=err: self._after_save(None, e, items))
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    final_phase = "failed"
+                    final_reason = str(exc)
+                    dispatched_ui = True
+                    self.app._ui(lambda e=exc: self._after_save(None, e, items))
+                finally:
+                    hub.finish(
+                        handle.task_id,
+                        MonitorSnapshot(
+                            task_id=handle.task_id,
+                            kind="review_save",
+                            title="文案修改保存钉钉",
+                            phase=final_phase,
+                            round_no=last_round,
+                            done_count=len(items) if final_phase == "done" else 0,
+                            total_count=len(items),
+                            reason=final_reason,
+                            active=False,
+                            can_retry_now=False,
+                            can_stop=False,
+                        ),
+                    )
+                    if not dispatched_ui:
+                        self.saving = False
+
+            thread = self.app.workers.start(work, name="保存标题正文")
+            if thread is not None or worker_entered:
+                started = True
+        except Exception as exc:  # noqa: BLE001
+            ui.error(self, "写回失败", diag.body(exc, "启动文案保存失败"))
+        finally:
+            if not started:
+                hub.finish(
+                    handle.task_id,
+                    MonitorSnapshot(
+                        task_id=handle.task_id,
+                        kind="review_save",
+                        title="文案修改保存钉钉",
+                        phase="stopped",
+                        round_no=1,
+                        reason="保存未启动",
+                        active=False,
+                        can_retry_now=False,
+                        can_stop=False,
+                    ),
+                )
+                self.saving = False
+                try:
+                    self.btn_save.state(["!disabled"])
+                except Exception:
+                    pass
+                try:
+                    self.count_chip.set("未启动", "warn")
+                except Exception:
+                    pass
+                self.app.status_done("保存未启动")
+
+    def _after_save(self, res, err, items, *, stopped: bool = False) -> None:
         self.saving = False
         self.btn_save.state(["!disabled"])
+        if stopped:
+            self.app.status_done("已停止保存监控")
+            self.count_chip.set("已停止保存监控", "warn")
+            self.btn_save.set_text("保存修改 →")
+            self.btn_save.set_command(self.save)
+            return
         if err is not None:
             self.app.status_done("写回失败")
             self.count_chip.set("写回失败", "bad")

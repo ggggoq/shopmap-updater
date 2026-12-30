@@ -25,6 +25,7 @@ class UpdateNotice:
         self.visible = False
         self.background_check = False
         self.error = ""
+        self._ready_note = ""
         self.progress = 0
         self.closed = threading.Event()
         app.bind("<Destroy>", lambda e: self.closed.set() if e.widget is app else None, add="+")
@@ -108,7 +109,8 @@ class UpdateNotice:
                           (self.release.notes if self.release else "") or "点击即可下载更新。", "立即更新"),
             "download": (f"更新中 {self.progress}%", f"正在更新到 {version}",
                          f"正在下载 {self.progress}% · 可以收起提醒", ""),
-            "ready": ("等待安装 ›", "已下载，等待安装", "请先完成当前任务并保存修改，再点安装重启。", "安装并重启"),
+            "ready": ("等待安装 ›", "已下载，等待安装",
+                      getattr(self, "_ready_note", "") or "请先完成当前任务并保存修改，再点安装重启。", "安装并重启"),
             "error": (err_status, "更新未完成", self.error, "重试"),
         }
         status, title, info, action = views[self.state]
@@ -226,6 +228,24 @@ class UpdateNotice:
         if pending_cleanup:
             _reject_pending(pending_cleanup)
             return
+
+        is_monitor_busy = getattr(a, "is_monitor_busy", None)
+        if callable(is_monitor_busy):
+            try:
+                monitor_busy = bool(is_monitor_busy())
+            except Exception:
+                monitor_busy = False
+        else:
+            monitor_busy = False
+        if monitor_busy:
+            msg = "当前有自动监控重试任务正在运行，请先点击「停止监控」或等待完成后再安装更新。"
+            self._ready_note = msg
+            self.error = msg
+            self.state = "ready"
+            self.visible = True
+            self.render()
+            return
+        self._ready_note = ""
 
         workers = a.workers
         freeze_fn = getattr(workers, "freeze_admission", None)

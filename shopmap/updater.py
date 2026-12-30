@@ -181,16 +181,23 @@ def read_taobao_source(xlsx: Path) -> dict:
         wb.close()
 
 
-def _parse_map_rows(rows: list[dict]) -> dict:
+def _parse_map_rows(rows: list[dict], *, strict_unique: bool = False) -> dict:
     out: dict[str, dict] = {}
+    dup_rids: dict[str, list[str]] = {}
     for row in rows:
         cells = row.get("cells") or {}
         kh = dws.cell_to_text(cells.get(MAP_FIELD["款号"])).strip()
         if not kh:
             continue
+        code = norm(kh)
+        rid = str(row.get("recordId") or "")
+        if strict_unique and code in out and out[code].get("recordId") != rid:
+            dup_rids.setdefault(code, [out[code].get("recordId", "")])
+            if rid not in dup_rids[code]:
+                dup_rids[code].append(rid)
         note = dws.cell_to_text(cells.get(MAP_FIELD["多ID区分依据"])).strip()
-        out[norm(kh)] = {
-            "recordId": row.get("recordId", ""),
+        out[code] = {
+            "recordId": rid,
             "kh": kh,
             "tb": dws.cell_to_text(cells.get(MAP_FIELD["光合商品ID"])).strip(),
             "dy": dws.cell_to_text(cells.get(MAP_FIELD["抖音商品ID"])).strip(),
@@ -199,15 +206,18 @@ def _parse_map_rows(rows: list[dict]) -> dict:
             "note": note,
             "manual": note.startswith(MANUAL_PREFIX),
         }
+    if strict_unique and dup_rids:
+        sample = "、".join(f"{k}({len(v)}行)" for k, v in sorted(dup_rids.items())[:5])
+        raise dws.DwsError(f"商品对照表存在重复款号歧义（{sample}），已阻断自动写入，请先人工去重")
     return out
 
 
-def read_current_map(*, prime_cache: bool = False) -> dict:
+def read_current_map(*, prime_cache: bool = False, strict_unique: bool = False) -> dict:
     """读现有「商品对应表」→ {归一款号: {recordId, tb, dy, title, xhc, note, manual}}"""
     rows = pmc.read_rows_raw()
     if prime_cache:
         pmc.prime_cache_from_rows(rows)
-    return _parse_map_rows(rows)
+    return _parse_map_rows(rows, strict_unique=strict_unique)
 
 
 def read_catalog(catalog_csv: Path | None = None) -> dict:
@@ -503,6 +513,269 @@ def update(taobao_xlsx: Path, *, progress=None, log=None, dry_run: bool = False)
     except WorkStopped:
         lines.append("正在退出：当前组已收尾，后续对照表更新未启动。")
         UPDATE_LOG.write_text("\n".join(lines), encoding="utf-8")
+        raise
+    except Exception as exc:  # noqa: BLE001
+        import traceback
+        lines.append(f"❌ 失败：{type(exc).__name__}: {exc}")
+        lines.append(traceback.format_exc()[-1500:])
+        try:
+            UPDATE_LOG.write_text("\n".join(lines), encoding="utf-8")
+        except Exception:
+            pass
+        if progress:
+            progress(100, f"失败：{exc}")
+        raise
+
+
+def update_with_retry(
+    taobao_xlsx: Path,
+    *,
+    progress=None,
+    log=None,
+    dry_run: bool = False,
+    cancel_event=None,
+    global_stop=None,
+    retry_now_event=None,
+    on_status=None,
+    create_cooldown_sec: float = 30.0,
+    backoff_delays=(15, 30, 60, 120),
+) -> dict:
+    """带断网自动监控与对照表差集重算的安全更新入口。
+
+    - 淘宝源表与抖店目录仅抓取/读取一次并常驻内存，断网重试绝不重复抓取抖店目录；
+    - 写入对照表遇可重试 DwsNetworkError 时退避（含新增行时至少冷却 create_cooldown_sec），
+      随后重新 read_current_map() + build_plan() 仅补写差集，确保对照表 0 重复款号。
+    """
+    t0 = time.time()
+    lines: list[str] = []
+    from .lifecycle import WorkStopped
+    from .retry_monitor import RetryMonitor
+
+    def say(msg: str) -> None:
+        lines.append(msg)
+        if log:
+            log(msg)
+
+    def step(pct: int, msg: str) -> None:
+        if progress:
+            progress(pct, msg)
+
+    monitor = RetryMonitor(
+        "map_update",
+        "更新商品对照表",
+        total_count=0,
+        backoff_delays=backoff_delays,
+        on_status=on_status,
+        cancel_event=cancel_event,
+        global_stop=global_stop,
+        retry_now_event=retry_now_event,
+    )
+
+    def _call_read_retry(fn, label: str):
+        while True:
+            monitor.check_stopped()
+            try:
+                return fn()
+            except dws.DwsError as exc:
+                if not dws.is_retryable_dws_error(exc):
+                    monitor.emit("failed", reason=str(exc))
+                    raise
+                monitor.round_no += 1
+                say(f"{label}断网，等待重试：{exc}")
+                monitor.wait_next_round(reason=f"{label}断网，等待重试：{exc}")
+
+    try:
+        step(5, "检查环境…")
+        st = _call_read_retry(dws.auth_status, "检查钉钉登录态")
+        if not st.get("authenticated"):
+            raise RuntimeError(
+                f"钉钉未登录（{st.get('corp_name') or '未知组织'}）。请先在命令行执行：dws auth login")
+
+        step(15, "读取淘宝源表…")
+        monitor.check_stopped()
+        taobao = read_taobao_source(Path(taobao_xlsx))
+        say(f"淘宝源表：{len(taobao)} 个货号")
+
+        step(30, "读取现有对照表…")
+        current = _call_read_retry(lambda: read_current_map(strict_unique=True), "读取现有对照表")
+        before_count = len(current)
+        say(f"现有对照表：{before_count} 个款号"
+            f"（其中人工指定 {sum(1 for v in current.values() if v['manual'])} 个）")
+
+        step(40, "抓取抖店商品目录…")
+        monitor.check_stopped()
+        from .catalog import scrape_catalog
+        scrape_catalog(progress=lambda t: step(45, t), log=say)
+        pmc.invalidate_sales_cache()
+
+        step(70, "计算变更计划…")
+        catalog = read_catalog()
+        say(f"抖店目录：{sum(len(v) for v in catalog.values())} 个商品 / {len(catalog)} 个货号")
+        initial_plan = build_plan(taobao, catalog, current)
+        tb_only_adds = sum(1 for a in initial_plan["adds"] if a["tb"] and not a["dy"])
+        say(f"计划：新增 {len(initial_plan['adds'])}（其中仅淘宝待补抖音ID {tb_only_adds} 个），"
+            f"更新 {len(initial_plan['updates'])}，"
+            f"需人工指定 {len(initial_plan['pending_manual'])}，"
+            f"人工指定行有变动 {len(initial_plan['manual_changed'])}，"
+            f"撞车但已指定 {len(initial_plan['kept_manual'])}，未变 {len(initial_plan['unchanged'])}")
+
+        step(85, "写回对照表…")
+        monitor.check_stopped()
+        initial_rows = plan_to_rows(initial_plan)
+        total_ops = len(initial_rows)
+        monitor.total_count = total_ops
+
+        if dry_run:
+            say("演练模式：不写表")
+        else:
+            current_plan = initial_plan
+            wrote_any = False
+            chunk_size = max(1, int(dws.WRITE_CHUNK))
+            try:
+                while True:
+                    monitor.check_stopped()
+                    rows = plan_to_rows(current_plan)
+                    if not rows:
+                        break
+                    monitor.round_no += 1
+                    done_so_far = max(0, total_ops - len(rows))
+                    monitor.emit(
+                        "running",
+                        done_count=done_so_far,
+                        total_count=total_ops,
+                        retryable_count=len(rows),
+                        reason=f"正在写回对照表（剩余 {len(rows)}/{total_ops} 行）",
+                    )
+
+                    need_reconcile = False
+                    for start in range(0, len(rows), chunk_size):
+                        monitor.check_stopped()
+                        batch_rows = rows[start:start + chunk_size]
+                        has_creates = any(not r.get("recordId") for r in batch_rows)
+                        try:
+                            res = pmc.write_map_rows(batch_rows, allow_write=True)
+                            wrote_any = True
+                            created_ids = [str(x) for x in (res.get("created_ids") or []) if x]
+                            updated_ids = [str(r["recordId"]) for r in batch_rows if r.get("recordId")]
+                            batch_ids = list(dict.fromkeys([*created_ids, *updated_ids]))
+                            if batch_ids:
+                                dws.read_records(batch_ids, field_ids=pmc.MAP_READ_FIELDS, table_id=MAP_TABLE_ID)
+                            monitor.record_progress()
+                            done_now = min(total_ops, done_so_far + start + len(batch_rows))
+                            say(f"已写入 {done_now}/{total_ops} 行")
+                        except dws.DwsError as exc:
+                            if not dws.is_retryable_dws_error(exc):
+                                monitor.emit(
+                                    "failed",
+                                    done_count=done_so_far,
+                                    total_count=total_ops,
+                                    retryable_count=0,
+                                    reason=str(exc),
+                                )
+                                raise
+                            timeout_at = time.monotonic()
+                            if has_creates:
+                                chunk_size = max(1, min(10, int(dws.WRITE_CHUNK)))
+                            cooldown_deadline = (
+                                timeout_at + max(0.0, float(create_cooldown_sec))
+                                if has_creates else timeout_at
+                            )
+                            say(f"写回对照表遇网络异常，等待后重新对账差集：{exc}")
+                            # 路径 4：新增行超时走硬冷却门禁；冷却期内 retry_now 仅允许只读对账，
+                            # 必须 read_started_at >= cooldown_deadline 之后新鲜读回重算差集才允许再次写表！
+                            while True:
+                                monitor.check_stopped()
+                                rem_cool = cooldown_deadline - time.monotonic()
+                                if rem_cool > 0.0 or not has_creates:
+                                    monitor.wait_next_round(
+                                        min_delay=max(0.0, rem_cool),
+                                        done_count=done_so_far,
+                                        total_count=total_ops,
+                                        retryable_count=len(rows) - start,
+                                        reason=f"写回对照表断网，等待冷却并重算差集：{exc}",
+                                    )
+                                monitor.emit(
+                                    "reconciling",
+                                    done_count=done_so_far,
+                                    total_count=total_ops,
+                                    retryable_count=len(rows) - start,
+                                    reason="正在重读对照表并计算未落库差集…",
+                                )
+                                read_started_at = time.monotonic()
+                                refreshed = _call_read_retry(
+                                    lambda: read_current_map(strict_unique=True),
+                                    "重读对照表对账",
+                                )
+                                next_plan = build_plan(taobao, catalog, refreshed)
+                                next_rows = plan_to_rows(next_plan)
+                                if len(next_rows) < len(rows):
+                                    monitor.record_progress()
+                                current_plan = next_plan
+                                if not next_rows:
+                                    break
+                                if (not has_creates) or (read_started_at >= cooldown_deadline):
+                                    break
+                            need_reconcile = True
+                            break
+                    if not need_reconcile:
+                        break
+            finally:
+                if wrote_any:
+                    pmc.invalidate_cache()
+
+        step(95, "生成报告…")
+        if initial_plan["pending_manual"]:
+            with PENDING_CSV.open("w", encoding="utf-8-sig", newline="") as fp:
+                w = csv.writer(fp)
+                w.writerow(["款号", "淘宝商品ID", "候选序号", "抖音商品ID", "标题", "价格", "总销量"])
+                for pm in initial_plan["pending_manual"]:
+                    for i, c in enumerate(pm["cands"], 1):
+                        w.writerow([pm["kh"], pm["tb"], i, c["id"], c["title"], c["price"], c["sell"]])
+            say(f"需人工指定的清单已写出：{PENDING_CSV}")
+
+        step(99, "读回核对…")
+        after = _call_read_retry(
+            lambda: read_current_map(prime_cache=True, strict_unique=True),
+            "更新后读回对照表",
+        )
+        say(f"更新后对照表：{len(after)} 个款号（更新前 {before_count}）")
+
+        step(100, "完成")
+        monitor.emit(
+            "done",
+            done_count=total_ops,
+            total_count=total_ops,
+            retryable_count=0,
+            reason=f"对照表更新完成（共 {len(after)} 个款号）",
+            active=False,
+        )
+        report = {
+            "ok": True,
+            "seconds": round(time.time() - t0, 1),
+            "before": before_count,
+            "after": len(after),
+            "src_count": len(taobao),
+            "adds": initial_plan["adds"],
+            "updates": initial_plan["updates"],
+            "pending_manual": initial_plan["pending_manual"],
+            "manual_changed": initial_plan["manual_changed"],
+            "kept_manual": initial_plan["kept_manual"],
+            "missing": initial_plan["missing"],
+            "lines": lines,
+            "dry_run": dry_run,
+            "rounds": monitor.round_no,
+        }
+        try:
+            UPDATE_LOG.write_text("\n".join(lines), encoding="utf-8")
+        except Exception:
+            pass
+        return report
+    except WorkStopped:
+        lines.append("正在退出：当前组已收尾，后续对照表更新未启动。")
+        try:
+            UPDATE_LOG.write_text("\n".join(lines), encoding="utf-8")
+        except Exception:
+            pass
         raise
     except Exception as exc:  # noqa: BLE001
         import traceback

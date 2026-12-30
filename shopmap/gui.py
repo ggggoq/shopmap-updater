@@ -2,6 +2,7 @@
 """第 2 步 · 更新商品对照表（抓抖店目录 + 读淘宝源表 → 增量维护「商品对应表」）。"""
 from __future__ import annotations
 
+from dataclasses import replace as _dc_replace
 import json
 import os
 import queue
@@ -12,7 +13,17 @@ from tkinter import filedialog
 from . import diag
 from . import theme as T
 from . import ui_mode as ui
+from .retry_monitor import (
+    MonitorHandle,
+    MonitorHub,
+    MonitorSnapshot,
+    MonitorStopped,
+    get_hub,
+    make_subtask_status_forwarder,
+)
 from .settings import DEFAULT_TAOBAO_XLSX, app_dir, log_dir, work_dir
+
+_MONITOR_BUSY_MSG = "当前有自动监控任务正在运行，请等待完成或先点击顶部「停止监控」后再操作。"
 
 STATE_FILE = work_dir() / "updater_state.json"
 MAP_TABLE_URL = ("https://alidocs.dingtalk.com/i/nodes/2Amq4vjg89ya0wz4TYp29R5483kdP0wQ"
@@ -44,8 +55,15 @@ def _save_state(st: dict) -> None:
 class MapStep:
     """第 2 步卡片（自绘）。"""
 
-    def __init__(self, app) -> None:
+    def __init__(self, app, *, monitor_hub: MonitorHub | None = None) -> None:
         self.app = app
+        self.monitor_hub: MonitorHub = (
+            monitor_hub
+            if monitor_hub is not None
+            else (getattr(app, "monitor_hub", None) or get_hub())
+        )
+        self._retry_backoff_delays: tuple[float, ...] | None = None
+        self._create_cooldown_sec: float | None = None
         self.q: "queue.Queue[tuple[str, object]]" = queue.Queue()
         self.state = _load_state()
         self.running = False
@@ -223,6 +241,13 @@ class MapStep:
         self.app.toast("已跳过对照表 —— 只发光合不影响")
         self.app.foot.set("第 2 步已跳过", 0)
 
+    def _get_monitor_hub(self) -> MonitorHub:
+        hub = getattr(self, "monitor_hub", None)
+        if hub is not None:
+            return hub
+        app = getattr(self, "app", None)
+        return getattr(app, "monitor_hub", None) or get_hub()
+
     def _start(self) -> None:
         if self.running:
             return
@@ -230,25 +255,100 @@ class MapStep:
         if not xlsx.is_file():
             ui.warn(self, "找不到淘宝源表", f"请先选一个 xlsx：\n{xlsx}")
             return
-        self.running = True
-        self.btn_run.state(["disabled"])
-        self.btn_run.set_text("更新中…")
-        self.state["taobao"] = str(xlsx)
-        self.state["dry_run"] = bool(self.dry_var.get())
-        _save_state(self.state)
-        dry = bool(self.dry_var.get())
-        from . import runlog
-        runlog.start_batch("更新商品对照表", {"淘宝源表": xlsx.name, "演练模式": dry})
-        self.app.status("正在更新商品对照表…")
-        self.app.workers.start(self._worker, (xlsx, dry), name="更新对照表")
+        hub = MapStep._get_monitor_hub(self)
+        handle = hub.acquire_exclusive("map_update", "更新商品对照表")
+        if handle is None:
+            ui.warn(self, "已有任务正在监控运行", _MONITOR_BUSY_MSG)
+            return
 
-    def _worker(self, xlsx: Path, dry: bool) -> None:
+        started = False
         try:
-            from .updater import update
-            rep = update(xlsx,
-                         progress=lambda pct, msg: self.q.put(("progress", (pct, msg))),
-                         log=lambda m: self.q.put(("log", m)),
-                         dry_run=dry)
+            self.running = True
+            self.btn_run.state(["disabled"])
+            self.btn_run.set_text("更新中…")
+            self.state["taobao"] = str(xlsx)
+            self.state["dry_run"] = bool(self.dry_var.get())
+            _save_state(self.state)
+            dry = bool(self.dry_var.get())
+            from . import runlog
+            runlog.start_batch("更新商品对照表", {"淘宝源表": xlsx.name, "演练模式": dry})
+            self.app.status("正在更新商品对照表…")
+            thread = self.app.workers.start(
+                self._worker, (xlsx, dry, handle), name="更新对照表",
+            )
+            if thread is not None:
+                started = True
+        except Exception as exc:  # noqa: BLE001
+            self.q.put(("log", f"❌ 启动对照表更新失败：{type(exc).__name__}: {exc}", "no"))
+            ui.error(self, "更新失败", diag.body(exc, "启动对照表更新失败"))
+        finally:
+            if not started:
+                hub.finish(
+                    handle.task_id,
+                    MonitorSnapshot(
+                        task_id=handle.task_id,
+                        kind="map_update",
+                        title="更新商品对照表",
+                        phase="stopped",
+                        round_no=1,
+                        reason="对照表更新未启动",
+                        active=False,
+                        can_retry_now=False,
+                        can_stop=False,
+                    ),
+                )
+                self.running = False
+                try:
+                    self.btn_run.state(["!disabled"])
+                    self.btn_run.set_text("开始更新 →")
+                except Exception:
+                    pass
+                self.app.status_done("对照表更新未启动")
+
+    def _worker(self, xlsx: Path, dry: bool, handle: MonitorHandle | None = None) -> None:
+        hub = MapStep._get_monitor_hub(self)
+        workers = getattr(getattr(self, "app", None), "workers", None)
+        global_stop = getattr(workers, "stop", None)
+        if handle is None:
+            handle = hub.acquire_exclusive("map_update", "更新商品对照表")
+            if handle is None:
+                self.q.put(("log", f"⚠ {_MONITOR_BUSY_MSG}", "no"))
+                self.q.put(("monitor_stopped", None))
+                return
+        elif hub.get_handle(handle.task_id) is None:
+            hub.register(handle)
+        last_round = 1
+        final_phase = "done"
+        final_reason = "对照表更新完成"
+        sent_terminal = False
+        sub_forward = make_subtask_status_forwarder(hub, handle, title_prefix="对照表更新")
+
+        def _forward_status(snap: MonitorSnapshot) -> None:
+            nonlocal last_round
+            last_round = max(last_round, snap.round_no)
+            sub_forward(snap)
+
+        retry_kw: dict = {}
+        delays = getattr(self, "_retry_backoff_delays", None)
+        if delays:
+            retry_kw["backoff_delays"] = tuple(delays)
+        cool = getattr(self, "_create_cooldown_sec", None)
+        if cool is not None:
+            retry_kw["create_cooldown_sec"] = float(cool)
+
+        try:
+            from .updater import update_with_retry
+            rep = update_with_retry(
+                xlsx,
+                progress=lambda pct, msg: self.q.put(("progress", (pct, msg))),
+                log=lambda m: self.q.put(("log", m)),
+                dry_run=dry,
+                cancel_event=handle.cancel_event,
+                global_stop=global_stop,
+                retry_now_event=handle.retry_now_event,
+                on_status=_forward_status,
+                **retry_kw,
+            )
             tb_only = sum(1 for a in rep["adds"] if a.get("tb") and not a.get("dy"))
             add_note = f"（其中仅淘宝待补抖音ID {tb_only} 行）" if tb_only else ""
             summary = (f"新增 {len(rep['adds'])} 行{add_note} · 更新 {len(rep['updates'])} 行 · "
@@ -262,19 +362,53 @@ class MapStep:
                 self.q.put(("log", f"  需人工指定 {pm['kh']} → 候选 {ids}"))
             self.q.put(("log", f"明细日志：{log_dir() / 'product_map_update.log'}", "dim"))
             self.q.put(("adds", (len(rep["adds"]), dry)))
+            final_phase = "done"
+            final_reason = summary
+            sent_terminal = True
             self.q.put(("done", rep))
+        except MonitorStopped:
+            final_phase = "stopped"
+            final_reason = "已停止对照表更新监控"
+            self.q.put(("log", "⚠ 已停止对照表更新监控重试", "no"))
+            sent_terminal = True
+            self.q.put(("monitor_stopped", None))
         except BaseException as exc:  # noqa: BLE001
             from .lifecycle import WorkStopped
             if isinstance(exc, WorkStopped):
-                if not self.app.workers.stop.is_set():
+                final_phase = "stopped"
+                final_reason = "对照表更新已中断"
+                if not (global_stop is not None and global_stop.is_set()):
                     msg = "后台任务已中断，部分操作结果待核对（请勿盲目重复提交）"
                     self.q.put(("log", f"⚠ {msg}", "no"))
+                    sent_terminal = True
                     self.q.put(("error", RuntimeError(msg)))
                 raise
             if not isinstance(exc, Exception):
+                final_phase = "failed"
+                final_reason = str(exc)
                 raise
+            final_phase = "failed"
+            final_reason = str(exc)
             self.q.put(("log", f"❌ {type(exc).__name__}: {exc}", "no"))
+            sent_terminal = True
             self.q.put(("error", exc))
+        finally:
+            hub.finish(
+                handle.task_id,
+                MonitorSnapshot(
+                    task_id=handle.task_id,
+                    kind="map_update",
+                    title="更新商品对照表",
+                    phase=final_phase,
+                    round_no=last_round,
+                    reason=final_reason,
+                    active=False,
+                    can_retry_now=False,
+                    can_stop=False,
+                ),
+            )
+            if not sent_terminal:
+                self.running = False
 
     # ---------- 轮询 ----------
     def _poll(self) -> None:
@@ -312,6 +446,11 @@ class MapStep:
                         except Exception:
                             n_cat = None
                         self._apply_counts(n_src, n_map, n_cat)
+                elif kind == "monitor_stopped":
+                    self.running = False
+                    self.btn_run.state(["!disabled"])
+                    self.btn_run.set_text("开始更新 →")
+                    self.app.status_done("已停止对照表更新监控")
                 elif kind == "error":
                     self.running = False
                     self.btn_run.state(["!disabled"])

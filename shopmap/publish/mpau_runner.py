@@ -25,6 +25,32 @@ COOKIE_MARK = "cookie 更新完毕"
 FAIL_MARK = "UPLOAD_FAILED"
 DRY_MARK = "Dry run 模式"
 
+_SUBMIT_CLICK_MARKS = (
+    "点击立即发布按钮",
+    "点击定时发布按钮",
+    "点击发布按钮",
+)
+# 仅认可明确位于提交前阶段的证据信号；严禁把裸 UPLOAD_FAILED / 通用裸 Timeout / 裸 net::ERR_
+# 当作提交前证据（这些完全可能发生在已点击发布之后的回执等待或截断崩死阶段）。
+_PRE_SUBMIT_EVIDENCE_RE = re.compile(
+    r"TMALL_NETWORK_ERROR|cookie\s*校验时出错|"
+    r"cookie is missing or expired|cookie文件已失效|光合登录已失效|"
+    r"跳转登录页|登录页面|请重新登录|请先登录|Page\.goto:\s*Timeout|"
+    r"无法连接光合页面|文件不存在|在本店商品库中搜索不到|"
+    r"视频时长|分辨率|退出码\s*5|安全软件",
+    re.I,
+)
+
+
+def has_pre_submit_failure_evidence(text: str) -> bool:
+    """判断日志中是否存在明确的提交前失败证据（不含任何点击发布标记）。"""
+    raw = str(text or "")
+    if not raw.strip():
+        return False
+    if any(m in raw for m in _SUBMIT_CLICK_MARKS):
+        return False
+    return bool(_PRE_SUBMIT_EVIDENCE_RE.search(raw))
+
 
 def run_publish(args: list[str], *, log_dir: Path, platform: str = "tmall",
                 timeout: int = 1800) -> dict:
@@ -90,11 +116,24 @@ def run_publish(args: list[str], *, log_dir: Path, platform: str = "tmall",
                 screenshot = str(copy)
             except OSError:
                 pass
+    explicit_submit = exit_code == -1 or submitted or any(s in text for s in _SUBMIT_CLICK_MARKS)
+    blocked_exit5 = exit_code == 5
+    # 非 0 异常退出且非 dry-run/非退出码 5：若日志为空/截断/无任何可识别提交前阶段证据，
+    # 保守置 submit_attempted=True（转待核对，绝不盲目重发）。
+    submit_uncertain = bool(
+        (exit_code != 0 or failed)
+        and not dry
+        and not blocked_exit5
+        and not explicit_submit
+        and not has_pre_submit_failure_evidence(text)
+    )
     return {
         "exit": exit_code,
         "log": str(log_path),
         "submitted_hint": submitted,   # 仅表示 mpau 打出了它的成功措辞
-        "submit_attempted": exit_code == -1 or submitted or any(s in text for s in ("点击立即发布按钮", "点击定时发布按钮")),
+        "submit_attempted": False if blocked_exit5 else (explicit_submit or submit_uncertain),
+        "submit_uncertain": submit_uncertain,
+        "blocked_exit5": blocked_exit5,
         "dry_run": dry,
         "failed": failed,
         "ok": exit_code == 0 and not failed,

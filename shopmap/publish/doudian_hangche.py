@@ -19,7 +19,9 @@ dry-run 模式：只填表不点发布，不消耗「今日挂车可发 N 条」
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -47,6 +49,255 @@ STATEMENTS = {
 }
 
 _OUT: list[str] = []
+
+_LOGIN_URL_RE = re.compile(
+    r"(?:^|[/?#&.=_-])(?:login|passport)(?:[/?#&.=_-]|$)|/login\b|/passport\b",
+    re.I,
+)
+_LOGIN_TEXT_RE = re.compile(
+    r"未登录|登录失效|登录已过期|登录状态已失效|扫码登录|账号密码登录|请先登录|cookie.*(?:missing|expired|失效)",
+    re.I,
+)
+_NET_ERR_RE = re.compile(
+    r"Timeout|net::ERR_|ERR_CONNECTION|ERR_TIMED_OUT|ERR_NAME_NOT_RESOLVED|"
+    r"ERR_NETWORK_CHANGED|ERR_PROXY|ERR_INTERNET_DISCONNECTED|"
+    r"TargetClosedError|Target page, context or browser has been closed|"
+    r"Connection closed|ECONNRESET|ETIMEDOUT|网络异常|连接超时|无法连接",
+    re.I,
+)
+
+
+def _classify_error_kind(
+    *,
+    rc: int,
+    submit_attempted: bool,
+    url: str = "",
+    text: str = "",
+    explicit_kind: str = "",
+) -> str:
+    if rc == 0:
+        return ""
+    if submit_attempted:
+        # 一旦已进入点击「发布」阶段，严禁归类为可自动重发的 network 错误
+        if explicit_kind == "submit_unknown":
+            return "submit_unknown"
+        if explicit_kind == "login" or _LOGIN_URL_RE.search(url) or _LOGIN_TEXT_RE.search(text):
+            return "login"
+        return "submit_unknown"
+    if explicit_kind in ("login", "network", "business"):
+        return explicit_kind
+    if _LOGIN_URL_RE.search(url) or _LOGIN_TEXT_RE.search(text):
+        return "login"
+    if _NET_ERR_RE.search(text):
+        return "network"
+    return "business"
+
+
+async def _dispose_handle(handle) -> None:
+    disp = getattr(handle, "dispose", None)
+    if callable(disp):
+        try:
+            res = disp()
+            if inspect.isawaitable(res):
+                await res
+        except Exception:
+            pass
+
+
+async def _scan_publish_candidates(page, owned_handles: list) -> list[tuple[object, object]]:
+    """全页全 frame 全量扫描：先通过 element_handle() 固定 DOM 节点（无能力或返 None 即抛错），
+    再在固定句柄本身核验可见、可用与精确文本「发布」；不符条件的句柄立即 dispose。"""
+    candidates: list[tuple[object, object]] = []
+    frames = list(getattr(page, "frames", ()) or ())
+    for fr in frames:
+        loc = fr.get_by_text("发布", exact=True)
+        n = int(await loc.count())
+        for i in range(n):
+            el = loc.nth(i)
+            eh_fn = getattr(el, "element_handle", None)
+            if not callable(eh_fn):
+                raise RuntimeError("Locator 缺少 element_handle 能力，无法固定目标 DOM 节点")
+            handle = await eh_fn()
+            if handle is None:
+                raise RuntimeError("element_handle 返回 None，目标节点已分离")
+            keep = False
+            try:
+                if not await handle.is_visible():
+                    continue
+                is_enabled_fn = getattr(handle, "is_enabled", None)
+                if callable(is_enabled_fn) and not await is_enabled_fn():
+                    continue
+                inner_text_fn = getattr(handle, "inner_text", None)
+                if callable(inner_text_fn):
+                    txt = str(await inner_text_fn() or "").strip()
+                    if txt != "发布":
+                        continue
+                keep = True
+            finally:
+                if not keep:
+                    await _dispose_handle(handle)
+            owned_handles.append(handle)
+            candidates.append((fr, handle))
+            if len(candidates) >= 2:
+                return candidates
+    return candidates
+
+
+async def _click_final_publish_once(page, log, state: dict) -> tuple[str, str]:
+    """最终「发布」按钮严格一次性点击：
+    1) 初次全页全 frame 全量扫描（不截断前 10、不吞异常），通过 element_handle() 固定原候选 DOM 节点；
+    2) 累计发现第 2 个可见可用候选立即阻断返 AMBIGUOUS（submit_attempted=False, 0 次点击）；
+    3) len==1 时对固定原节点滚动，随后执行第二次全页全 frame 全量扫描，确认仍唯一且为同一 DOM 节点
+       （frame.evaluate("([a, b]) => a === b") 或同对象身份）且可见/可用/精确文本仍为「发布」；
+    4) 全部通过后才置位 state["submit_attempted"] = True，并对固定原节点调用唯一 1 次 click(timeout=15000)；
+       点击抛异常立即返 ("UNKNOWN", detail)，严禁 continue/二次点击/JS 兜底。
+    """
+    owned_handles: list = []
+    try:
+        try:
+            candidates = await _scan_publish_candidates(page, owned_handles)
+        except Exception as exc:
+            err_text = f"{type(exc).__name__}: {str(exc)[:220]}"
+            msg = f"扫描「发布」按钮时发生异常，已零点击中止：{err_text}"
+            state["submit_attempted"] = False
+            state["error_kind"] = "business"
+            state["detail"] = msg
+            log(f"❌ 16. 点「发布」-> SCAN_ERROR（{msg}）")
+            return "SCAN_ERROR", msg
+
+        if len(candidates) >= 2:
+            msg = "页面发现多个（>=2）可见可用的「发布」按钮，存在歧义已阻断提交"
+            state["submit_attempted"] = False
+            state["error_kind"] = "business"
+            state["detail"] = msg
+            log(f"❌ 16. 点「发布」-> AMBIGUOUS（{msg}）")
+            return "AMBIGUOUS", msg
+
+        if len(candidates) == 0:
+            msg = "未找到可见可点击的「发布」按钮，未提交"
+            state["submit_attempted"] = False
+            state["error_kind"] = "business"
+            state["detail"] = msg
+            log(f"❌ 16. 点「发布」-> NOT_FOUND（{msg}）")
+            return "NOT_FOUND", msg
+
+        orig_frame, orig_handle = candidates[0]
+        try:
+            scroll_fn = getattr(orig_handle, "scroll_into_view_if_needed", None)
+            if callable(scroll_fn):
+                try:
+                    sig = inspect.signature(scroll_fn)
+                    accepts_timeout = "timeout" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                    )
+                except (TypeError, ValueError):
+                    accepts_timeout = True
+                if accepts_timeout:
+                    await scroll_fn(timeout=5000)
+                else:
+                    await scroll_fn()
+            # 滚动后二次全页全 frame 全量扫描：验证唯一性未变化且仍为同一 DOM 节点
+            rescan = await _scan_publish_candidates(page, owned_handles)
+        except Exception as exc:
+            err_text = f"{type(exc).__name__}: {str(exc)[:220]}"
+            msg = f"滚动或二次扫描「发布」按钮异常，已零点击中止：{err_text}"
+            state["submit_attempted"] = False
+            state["error_kind"] = "business"
+            state["detail"] = msg
+            log(f"❌ 16. 点「发布」-> SCAN_ERROR（{msg}）")
+            return "SCAN_ERROR", msg
+
+        if len(rescan) >= 2:
+            msg = "滚动后页面出现多个（>=2）可见可用的「发布」按钮，存在歧义已零点击中止"
+            state["submit_attempted"] = False
+            state["error_kind"] = "business"
+            state["detail"] = msg
+            log(f"❌ 16. 点「发布」-> AMBIGUOUS（{msg}）")
+            return "AMBIGUOUS", msg
+
+        if len(rescan) == 0:
+            msg = "滚动后二次全量扫描未找到可见可用的「发布」按钮，已零点击中止"
+            state["submit_attempted"] = False
+            state["error_kind"] = "business"
+            state["detail"] = msg
+            log(f"❌ 16. 点「发布」-> DRIFTED（{msg}）")
+            return "DRIFTED", msg
+
+        curr_frame, curr_handle = rescan[0]
+        try:
+            same_node = False
+            if curr_frame is orig_frame:
+                if orig_handle is curr_handle:
+                    same_node = True
+                else:
+                    eval_fn = getattr(orig_frame, "evaluate", None)
+                    if callable(eval_fn):
+                        same_node = bool(await eval_fn("([a, b]) => a === b", [orig_handle, curr_handle]))
+            if not same_node:
+                msg = "滚动后「发布」按钮 DOM 节点已被替换或漂移，已零点击中止"
+                state["submit_attempted"] = False
+                state["error_kind"] = "business"
+                state["detail"] = msg
+                log(f"❌ 16. 点「发布」-> DRIFTED（{msg}）")
+                return "DRIFTED", msg
+
+            if not await orig_handle.is_visible():
+                msg = "点击前复验「发布」按钮已不可见，已零点击中止"
+                state["submit_attempted"] = False
+                state["error_kind"] = "business"
+                state["detail"] = msg
+                log(f"❌ 16. 点「发布」-> DRIFTED（{msg}）")
+                return "DRIFTED", msg
+            is_enabled_fn = getattr(orig_handle, "is_enabled", None)
+            if callable(is_enabled_fn) and not await is_enabled_fn():
+                msg = "点击前复验「发布」按钮已不可用，已零点击中止"
+                state["submit_attempted"] = False
+                state["error_kind"] = "business"
+                state["detail"] = msg
+                log(f"❌ 16. 点「发布」-> DRIFTED（{msg}）")
+                return "DRIFTED", msg
+            inner_text_fn = getattr(orig_handle, "inner_text", None)
+            if callable(inner_text_fn):
+                btn_txt = str(await inner_text_fn() or "").strip()
+                if btn_txt != "发布":
+                    msg = f"点击前复验按钮文本已漂移为 {btn_txt!r}，已零点击中止"
+                    state["submit_attempted"] = False
+                    state["error_kind"] = "business"
+                    state["detail"] = msg
+                    log(f"❌ 16. 点「发布」-> DRIFTED（{msg}）")
+                    return "DRIFTED", msg
+        except Exception as exc:
+            err_text = f"{type(exc).__name__}: {str(exc)[:220]}"
+            msg = f"点击前复验「发布」按钮异常，已零点击中止：{err_text}"
+            state["submit_attempted"] = False
+            state["error_kind"] = "business"
+            state["detail"] = msg
+            log(f"❌ 16. 点「发布」-> SCAN_ERROR（{msg}）")
+            return "SCAN_ERROR", msg
+
+        # 一旦进入唯一点击动作，立即永久置位 submit_attempted=True，绝不重试/换 frame/JS 兜底
+        state["submit_attempted"] = True
+        try:
+            await orig_handle.click(timeout=15000)
+        except Exception as exc:
+            err_text = f"{type(exc).__name__}: {str(exc)[:240]}"
+            msg = f"已触发点击「发布」但提交结果未知（严禁二次点击）：{err_text}"
+            state["submit_attempted"] = True
+            state["error_kind"] = "submit_unknown"
+            state["detail"] = msg
+            log(f"❌ 16. 点「发布」异常（submit_unknown）：{err_text}")
+            return "UNKNOWN", msg
+
+        log("16. 点「发布」-> CLICKED")
+        return "CLICKED", ""
+    finally:
+        seen_ids: set[int] = set()
+        for h in owned_handles:
+            hid = id(h)
+            if hid in seen_ids:
+                continue
+            seen_ids.add(hid)
+            await _dispose_handle(h)
 
 
 def emit(s: str = "") -> None:
@@ -397,7 +648,14 @@ async def _mark_goods_filter(page, timeout: int = 40) -> bool:
 
 async def run(video: str, goods_id: str = "", xhc_title: str = "", title: str = "",
               desc: str = "", publish: bool = False, publish_time: str = "立即",
-              statement: str = "ai", search_words: list[str] | None = None) -> int:
+              statement: str = "ai", search_words: list[str] | None = None,
+              _state: dict | None = None) -> int:
+    state = _state if isinstance(_state, dict) else {}
+    state["submit_attempted"] = False
+    state.setdefault("error_kind", "")
+    state.setdefault("detail", "")
+    state.setdefault("last_url", "")
+
     LOG.parent.mkdir(parents=True, exist_ok=True)
     SHOT_DIR.mkdir(parents=True, exist_ok=True)
     _OUT.clear()
@@ -414,18 +672,36 @@ async def run(video: str, goods_id: str = "", xhc_title: str = "", title: str = 
     emit(f"发布时间: {publish_time}")
 
     if hangche and len(xhc_title) > XHC_TITLE_MAX:
-        emit(f"❌ 小黄车标题超长（{len(xhc_title)}>{XHC_TITLE_MAX}），中止")
+        msg = f"小黄车标题超长（{len(xhc_title)}>{XHC_TITLE_MAX}），中止"
+        emit(f"❌ {msg}")
+        state["error_kind"] = "business"
+        state["detail"] = msg
         return 2
     if hangche and not xhc_title.strip():
-        emit("❌ 选了商品就必须有小黄车标题（≤12字），中止")
+        msg = "选了商品就必须有小黄车标题（≤12字），中止"
+        emit(f"❌ {msg}")
+        state["error_kind"] = "business"
+        state["detail"] = msg
         return 2
     if search_words and len(search_words) > SEARCH_WORDS_MAX:
-        emit(f"❌ 看后搜词 {len(search_words)} 个，超过上限 {SEARCH_WORDS_MAX}，中止")
+        msg = f"看后搜词 {len(search_words)} 个，超过上限 {SEARCH_WORDS_MAX}，中止"
+        emit(f"❌ {msg}")
+        state["error_kind"] = "business"
+        state["detail"] = msg
         return 2
     if not Path(video).is_file():
-        emit(f"❌ 视频文件不存在: {video}")
+        msg = f"视频文件不存在: {video}"
+        emit(f"❌ {msg}")
+        state["error_kind"] = "business"
+        state["detail"] = msg
         return 2
 
+    if not STATE.is_file():
+        msg = f"抖店登录态不存在或已失效，请先扫码登录（{STATE}）"
+        emit(f"❌ {msg}")
+        state["error_kind"] = "login"
+        state["detail"] = msg
+        return 5
     storage = json.loads(STATE.read_text(encoding="utf-8"))
     async with async_playwright() as p:
         browser = await p.chromium.launch(
@@ -434,11 +710,20 @@ async def run(video: str, goods_id: str = "", xhc_title: str = "", title: str = 
             args=["--no-proxy-server", "--disable-blink-features=AutomationControlled"],
         )
         ctx = None
+        page = None
         try:
             ctx = await browser.new_context(storage_state=storage, viewport={"width": 1700, "height": 1050})
             page = await ctx.new_page()
             await page.goto(SHORT_VIDEO_URL, wait_until="domcontentloaded", timeout=60000)
             await asyncio.sleep(8)
+            cur_url = str(getattr(page, "url", "") or "")
+            state["last_url"] = cur_url
+            if _LOGIN_URL_RE.search(cur_url):
+                msg = f"抖店登录已失效（跳转到登录页：{cur_url}），请重新扫码登录"
+                emit(f"❌ {msg}")
+                state["error_kind"] = "login"
+                state["detail"] = msg
+                return 5
             emit("1. 已打开抖店短视频运营")
 
             emit(f"2. 点「单独发视频」-> {await click_text(page, '单独发视频')}")
@@ -446,13 +731,37 @@ async def run(video: str, goods_id: str = "", xhc_title: str = "", title: str = 
             # 弹层就绪标志用「上传视频」（稳定存在）；「小黄车设置」会因额度用完而消失
             ok = await wait_for_text(page, "上传视频", 45)
             if not ok:
+                cur_url = str(getattr(page, "url", "") or "")
+                state["last_url"] = cur_url
+                if _LOGIN_URL_RE.search(cur_url):
+                    msg = f"抖店登录已失效（跳转到登录页：{cur_url}），请重新扫码登录"
+                    emit(f"❌ {msg}")
+                    state["error_kind"] = "login"
+                    state["detail"] = msg
+                    return 5
                 emit("   弹层未出现，重试点「单独发视频」")
                 await click_text(page, "单独发视频")
                 await asyncio.sleep(6)
                 ok = await wait_for_text(page, "上传视频", 45)
             emit(f"   等发布弹层 -> {'ok' if ok else 'TIMEOUT'}")
             if not ok:
-                emit("❌ 发布弹层没打开，中止（平台可能响应变慢，稍后重试即可）")
+                cur_url = str(getattr(page, "url", "") or "")
+                state["last_url"] = cur_url
+                body_probe = ""
+                try:
+                    body_probe = (await page.locator("body").inner_text())[:400]
+                except Exception:
+                    pass
+                if _LOGIN_URL_RE.search(cur_url) or _LOGIN_TEXT_RE.search(body_probe):
+                    msg = "抖店登录已失效，请重新扫码登录"
+                    emit(f"❌ {msg}")
+                    state["error_kind"] = "login"
+                    state["detail"] = msg
+                    return 5
+                msg = "发布弹层没打开，中止（平台可能响应变慢，稍后重试即可）"
+                emit(f"❌ {msg}")
+                state["error_kind"] = "network"
+                state["detail"] = msg
                 return 3
             await asyncio.sleep(2)
 
@@ -593,8 +902,19 @@ async def run(video: str, goods_id: str = "", xhc_title: str = "", title: str = 
                 emit(f"15. 截图({name}, 锚点命中={ok}): {shot}")
 
             if publish:
-                r = await click_text(page, "发布", exact=True)
-                emit(f"16. 点「发布」-> {r}")
+                click_status, _click_detail = await _click_final_publish_once(page, emit, state)
+                if click_status == "NOT_FOUND":
+                    return 6
+                if click_status == "AMBIGUOUS":
+                    return 7
+                if click_status in ("SCAN_ERROR", "DRIFTED"):
+                    return 8
+                if click_status != "CLICKED":
+                    try:
+                        await page.screenshot(path=str(SHOT_DIR / "doudian_hangche_submit_unknown.png"))
+                    except Exception:
+                        pass
+                    return 9
                 await asyncio.sleep(10)
                 await page.screenshot(path=str(SHOT_DIR / "doudian_hangche_after_publish.png"))
             else:
@@ -604,10 +924,27 @@ async def run(video: str, goods_id: str = "", xhc_title: str = "", title: str = 
         except Exception as e:
             import traceback
 
-            emit("❌ 异常: " + type(e).__name__ + ": " + str(e)[:300])
+            err_text = f"{type(e).__name__}: {str(e)[:300]}"
+            cur_url = str(getattr(page, "url", "") or "") if page is not None else ""
+            if cur_url:
+                state["last_url"] = cur_url
+            emit("❌ 异常: " + err_text)
             emit(traceback.format_exc()[-1200:])
+            if state.get("submit_attempted"):
+                state["error_kind"] = "submit_unknown"
+                state["detail"] = f"已尝试点击发布后异常：{err_text[:200]}"
+            elif _LOGIN_URL_RE.search(cur_url) or _LOGIN_TEXT_RE.search(err_text):
+                state["error_kind"] = "login"
+                state["detail"] = err_text[:200]
+            elif isinstance(e, (TimeoutError, ConnectionError)) or _NET_ERR_RE.search(err_text):
+                state["error_kind"] = "network"
+                state["detail"] = err_text[:200]
+            else:
+                state["error_kind"] = "business"
+                state["detail"] = err_text[:200]
             try:
-                await page.screenshot(path=str(SHOT_DIR / "doudian_hangche_error.png"))
+                if page is not None:
+                    await page.screenshot(path=str(SHOT_DIR / "doudian_hangche_error.png"))
             except Exception:
                 pass
             return 9
@@ -620,9 +957,49 @@ async def run(video: str, goods_id: str = "", xhc_title: str = "", title: str = 
 
 
 def publish_sync(**kw) -> dict:
-    """同步包装，供 executor 调用。返回 {ok, rc, log}。"""
-    rc = asyncio.run(run(**kw))
-    return {"ok": rc == 0, "rc": rc, "log": str(LOG)}
+    """同步包装，供 executor 调用。返回 {ok, rc, log, submit_attempted, error_kind, detail}。"""
+    state: dict = {
+        "submit_attempted": False,
+        "error_kind": "",
+        "detail": "",
+        "last_url": "",
+    }
+    call_kw = dict(kw)
+    try:
+        params = inspect.signature(run).parameters
+        if "_state" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            call_kw["_state"] = state
+    except (TypeError, ValueError):
+        pass
+    rc = asyncio.run(run(**call_kw))
+    submit_attempted = bool(state.get("submit_attempted", False))
+    log_text = "\n".join(_OUT)
+    if not log_text and LOG.is_file():
+        try:
+            log_text = LOG.read_text(encoding="utf-8", errors="replace")[-3000:]
+        except OSError:
+            log_text = ""
+    error_kind = _classify_error_kind(
+        rc=rc,
+        submit_attempted=submit_attempted,
+        url=str(state.get("last_url") or ""),
+        text=f"{state.get('detail') or ''}\n{log_text}",
+        explicit_kind=str(state.get("error_kind") or ""),
+    )
+    detail = ""
+    if rc != 0:
+        detail = str(state.get("detail") or "").strip()
+        if not detail:
+            errs = [ln.lstrip("❌ ").strip() for ln in log_text.splitlines() if ln.strip().startswith("❌")]
+            detail = errs[-1][:220] if errs else f"抖店发布器返回码 {rc}"
+    return {
+        "ok": rc == 0,
+        "rc": rc,
+        "log": str(LOG),
+        "submit_attempted": submit_attempted,
+        "error_kind": error_kind,
+        "detail": detail,
+    }
 
 
 def main() -> int:

@@ -26,6 +26,7 @@ from .importer_gui import ImportStep, SchedStep
 from .publish_gui import PublishPanel
 from .review_gui import ReviewStep
 from .lifecycle import Workers, checkpoint
+from .retry_monitor import MonitorHub, MonitorSnapshot
 
 NAV = [("home", "首页", "⌂", None), ("map", "商品对照表", "①", 2),
        ("import", "素材导入", "②", 3), ("review", "检查内容", "✎", 5),
@@ -198,6 +199,381 @@ class StatusBar(tk.Frame):
             self.bar.coords(self._fill, 0, 0, w, 4)
         except Exception:
             pass
+
+
+class MonitorBanner(tk.Frame):
+    """全局顶部可折叠「自动监控状态条」（严格 Tk 主线程刷新 + 空闲 0px 隐藏）。"""
+
+    # phase -> (bg, border, dot_and_bar, title_fg, detail_fg)
+    PALETTE = {
+        "waiting": ("#FFF7E6", "#F5C77E", "#D97706", "#7C3A06", "#9A520A"),
+        "reconciling": ("#FFF7E6", "#F5C77E", "#D97706", "#7C3A06", "#9A520A"),
+        "writeback": ("#EEF4FF", "#B9D1FF", "#2563EB", "#1E3A8A", "#2B4C9B"),
+        "running": ("#EEF4FF", "#B9D1FF", "#2563EB", "#1E3A8A", "#2B4C9B"),
+        "paused_login": ("#FEF2F2", "#FCA5A5", "#DC2626", "#7F1D1D", "#991B1B"),
+        "failed": ("#FEF2F2", "#FCA5A5", "#DC2626", "#7F1D1D", "#991B1B"),
+        "done": ("#ECFDF5", "#86EFAC", "#059669", "#065F46", "#047857"),
+        "stopped": ("#F3F4F6", "#D1D5DB", "#6B7280", "#374151", "#4B5563"),
+    }
+
+    PHASE_LABELS = {
+        "waiting": "等待自动重试",
+        "reconciling": "正在对账核查",
+        "writeback": "正在补写钉钉",
+        "running": "自动监控重试中",
+        "paused_login": "登录失效已暂停",
+        "failed": "自动监控失败",
+        "done": "自动监控已完成",
+        "stopped": "已停止监控",
+    }
+
+    def __init__(
+        self,
+        master,
+        hub: MonitorHub,
+        *,
+        on_visibility_change: Callable[[bool], None] | None = None,
+        on_snapshot_ui: Callable[[MonitorSnapshot], None] | None = None,
+        ui_dispatch: Callable[[Callable[[], None]], None] | None = None,
+    ) -> None:
+        bg, border, dot_c, title_fg, detail_fg = self.PALETTE["waiting"]
+        super().__init__(
+            master,
+            bg=bg,
+            highlightthickness=1,
+            highlightbackground=border,
+            bd=0,
+        )
+        self.hub = hub
+        self._on_visibility_change = on_visibility_change
+        self._on_snapshot_ui = on_snapshot_ui
+        self._ui_dispatch = ui_dispatch
+        self._lock = threading.Lock()
+        self._pending_snap: MonitorSnapshot | None = None
+        self._dirty = False
+        self._refresh_scheduled = False
+        self._poll_job: str | None = None
+        self._destroyed = False
+        self._visible = False
+        self._current_snap: MonitorSnapshot | None = None
+        self._bound_task_id: str = ""
+        self._dismissed_key: tuple | None = None
+        self._pct = 0.0
+        self._bar_color = dot_c
+        self._bg_color = bg
+
+        self._row = tk.Frame(self, bg=bg)
+        self._row.pack(fill="x", padx=14, pady=(8, 4))
+
+        self._left = tk.Frame(self._row, bg=bg)
+        self._left.pack(side="left", fill="x", expand=True)
+
+        self._title_row = tk.Frame(self._left, bg=bg)
+        self._title_row.pack(fill="x")
+        self.dot_lbl = tk.Label(self._title_row, text="●", bg=bg, fg=dot_c, font=T.f(11, "bold"))
+        self.dot_lbl.pack(side="left", padx=(0, 6))
+        self.title_lbl = tk.Label(
+            self._title_row, text="", bg=bg, fg=title_fg, font=T.f(12.5, "bold"), anchor="w",
+        )
+        self.title_lbl.pack(side="left", fill="x", expand=True)
+
+        self.detail_lbl = tk.Label(
+            self._left, text="", bg=bg, fg=detail_fg, font=T.f(11.5),
+            anchor="w", justify="left", wraplength=720,
+        )
+        self.detail_lbl.pack(fill="x", pady=(2, 0))
+
+        self._actions = tk.Frame(self._row, bg=bg)
+        self._actions.pack(side="right", padx=(12, 0))
+
+        self.btn_retry = T.Btn(self._actions, "立即重试", self._on_retry_now, kind="primary", size="sm", bg=bg)
+        self.btn_stop = T.Btn(self._actions, "停止监控", self._on_stop, kind="default", size="sm", bg=bg)
+        self.btn_close = T.Btn(self._actions, "关闭", self._on_close, kind="ghost", size="sm", bg=bg)
+
+        self.pbar = tk.Canvas(self, height=4, bg=bg, highlightthickness=0, bd=0)
+        self.pbar.pack(fill="x", padx=14, pady=(2, 8))
+        self.pbar.bind("<Configure>", lambda _e: self._draw_pbar())
+
+        self._unsub = self.hub.subscribe(self._on_snapshot)
+        self.bind("<Destroy>", self._on_destroy_event, add="+")
+        self._arm_dirty_poll()
+
+    def _arm_dirty_poll(self) -> None:
+        if self._destroyed:
+            return
+        try:
+            if self.winfo_exists():
+                self._poll_job = self.after(30, self._poll_dirty)
+        except (tk.TclError, RuntimeError):
+            self._poll_job = None
+
+    def _poll_dirty(self) -> None:
+        self._poll_job = None
+        if self._destroyed:
+            return
+        try:
+            if not self.winfo_exists():
+                return
+        except (tk.TclError, RuntimeError):
+            return
+        need_schedule = False
+        with self._lock:
+            if self._dirty and not self._refresh_scheduled:
+                self._refresh_scheduled = True
+                need_schedule = True
+        if need_schedule:
+            try:
+                self.after(0, self._refresh_monitor_banner)
+            except (tk.TclError, RuntimeError):
+                with self._lock:
+                    self._refresh_scheduled = False
+        self._arm_dirty_poll()
+
+    def _on_destroy_event(self, event) -> None:
+        if event.widget is self:
+            self.unsubscribe()
+
+    def unsubscribe(self) -> None:
+        with self._lock:
+            self._destroyed = True
+            self._dirty = False
+            self._refresh_scheduled = False
+            unsub = self._unsub
+            self._unsub = None
+            job = self._poll_job
+            self._poll_job = None
+        if job is not None and threading.current_thread() is threading.main_thread():
+            try:
+                self.after_cancel(job)
+            except Exception:
+                pass
+        if callable(unsub):
+            try:
+                unsub()
+            except Exception:
+                pass
+
+    def _on_snapshot(self, snap: MonitorSnapshot) -> None:
+        on_main = threading.current_thread() is threading.main_thread()
+        schedule_main = False
+        dispatch_ui = False
+        with self._lock:
+            if self._destroyed:
+                return
+            self._pending_snap = snap
+            self._dirty = True
+            if on_main:
+                if not self._refresh_scheduled:
+                    self._refresh_scheduled = True
+                    schedule_main = True
+            elif callable(self._ui_dispatch) and not self._refresh_scheduled:
+                self._refresh_scheduled = True
+                dispatch_ui = True
+        if schedule_main:
+            try:
+                if self.winfo_exists():
+                    self.after(0, self._refresh_monitor_banner)
+                    return
+            except (tk.TclError, RuntimeError):
+                pass
+            with self._lock:
+                self._refresh_scheduled = False
+        elif dispatch_ui:
+            try:
+                self._ui_dispatch(self._schedule_from_main)
+            except Exception:
+                with self._lock:
+                    self._refresh_scheduled = False
+
+    def _schedule_from_main(self) -> None:
+        if self._destroyed:
+            with self._lock:
+                self._refresh_scheduled = False
+            return
+        try:
+            if self.winfo_exists():
+                self.after(0, self._refresh_monitor_banner)
+                return
+        except (tk.TclError, RuntimeError):
+            pass
+        with self._lock:
+            self._refresh_scheduled = False
+
+    def _refresh_monitor_banner(self) -> None:
+        with self._lock:
+            self._refresh_scheduled = False
+            if self._destroyed:
+                return
+            self._pending_snap = None
+            self._dirty = False
+        try:
+            if not self.winfo_exists():
+                return
+        except (tk.TclError, RuntimeError):
+            return
+        # P2-2：始终从 MonitorHub 拉取权威快照（活跃任务永远优先于历史终态，防止旧终态覆盖新活跃任务）
+        snap = self.hub.current_snapshot()
+        self.apply_snapshot(snap)
+        # 若绘制期间又有更新快照到达，立即续派主线程刷新，确保绝不丢失最后一帧
+        requeue = False
+        with self._lock:
+            if not self._destroyed and self._dirty and not self._refresh_scheduled:
+                self._refresh_scheduled = True
+                requeue = True
+        if requeue:
+            try:
+                if self.winfo_exists():
+                    self.after(0, self._refresh_monitor_banner)
+            except (tk.TclError, RuntimeError):
+                with self._lock:
+                    self._refresh_scheduled = False
+
+    @staticmethod
+    def should_show(snap: MonitorSnapshot | None) -> bool:
+        if snap is None:
+            return False
+        if snap.phase in ("waiting", "reconciling", "writeback", "paused_login", "failed", "stopped"):
+            return True
+        if snap.round_no >= 2 or snap.blocked_count > 0:
+            return True
+        return False
+
+    def _set_visible(self, visible: bool) -> None:
+        if visible == self._visible:
+            return
+        self._visible = visible
+        if visible:
+            if callable(self._on_visibility_change):
+                try:
+                    self._on_visibility_change(True)
+                except Exception:
+                    pass
+            self.pack(fill="x", pady=(0, 10))
+        else:
+            self.pack_forget()
+            if callable(self._on_visibility_change):
+                try:
+                    self._on_visibility_change(False)
+                except Exception:
+                    pass
+
+    def _apply_palette(self, phase: str) -> None:
+        bg, border, dot_c, title_fg, detail_fg = self.PALETTE.get(phase, self.PALETTE["waiting"])
+        self._bar_color = dot_c
+        self._bg_color = bg
+        self.configure(bg=bg, highlightbackground=border)
+        for frame in (self._row, self._left, self._title_row, self._actions):
+            frame.configure(bg=bg)
+        self.dot_lbl.configure(bg=bg, fg=dot_c)
+        self.title_lbl.configure(bg=bg, fg=title_fg)
+        self.detail_lbl.configure(bg=bg, fg=detail_fg)
+        self.pbar.configure(bg=bg)
+        for btn in (self.btn_retry, self.btn_stop, self.btn_close):
+            btn._bg = bg
+            btn.configure(bg=bg)
+            btn._draw()
+
+    def _draw_pbar(self) -> None:
+        if not T._alive(self.pbar):
+            return
+        try:
+            self.pbar.delete("all")
+            w = self.pbar.winfo_width()
+            if w < 4:
+                return
+            T.round_rect(self.pbar, 0, 0, w, 4, 2, fill="#E5E7EB", outline="")
+            if self._pct > 0:
+                fill_w = max(4, int(w * self._pct / 100.0))
+                T.round_rect(self.pbar, 0, 0, fill_w, 4, 2, fill=self._bar_color, outline="")
+        except tk.TclError:
+            return
+
+    def apply_snapshot(self, snap: MonitorSnapshot | None) -> None:
+        self._current_snap = snap
+        self._bound_task_id = snap.task_id if snap is not None else ""
+        if snap is not None and callable(self._on_snapshot_ui):
+            try:
+                self._on_snapshot_ui(snap)
+            except Exception:
+                pass
+        if snap is None or not self.should_show(snap):
+            self._set_visible(False)
+            return
+        snap_key = (snap.task_id, snap.phase, snap.round_no)
+        if snap.active:
+            self._dismissed_key = None
+        elif self._dismissed_key == snap_key:
+            self._set_visible(False)
+            return
+
+        self._apply_palette(snap.phase)
+        phase_text = self.PHASE_LABELS.get(snap.phase, snap.phase)
+        title_parts = [snap.title or "自动监控", phase_text, f"第 {max(1, snap.round_no)} 轮"]
+        if snap.total_count > 0:
+            title_parts.append(f"已完成 {snap.done_count}/{snap.total_count}")
+        elif snap.done_count > 0:
+            title_parts.append(f"已完成 {snap.done_count}")
+        if snap.retryable_count > 0:
+            title_parts.append(f"待重试 {snap.retryable_count} 条")
+        if snap.blocked_count > 0:
+            title_parts.append(f"阻断/暂停 {snap.blocked_count} 条")
+        self.title_lbl.configure(text=" · ".join(title_parts))
+
+        detail_parts = []
+        if snap.reason:
+            detail_parts.append(snap.reason)
+        if snap.detail and snap.detail != snap.reason:
+            detail_parts.append(snap.detail)
+        if snap.phase == "waiting" and snap.countdown_sec > 0:
+            detail_parts.append(f"{snap.countdown_sec} 秒后自动重试")
+        self.detail_lbl.configure(text=" · ".join(detail_parts) if detail_parts else "正在监控状态变化…")
+
+        if snap.total_count > 0:
+            self._pct = max(0.0, min(100.0, (snap.done_count + snap.blocked_count) * 100.0 / snap.total_count))
+        elif snap.phase == "done":
+            self._pct = 100.0
+        else:
+            self._pct = 15.0 if snap.active else 0.0
+        self._draw_pbar()
+
+        for b in (self.btn_retry, self.btn_stop, self.btn_close):
+            b.pack_forget()
+        can_retry = bool(snap.active and (snap.can_retry_now or snap.phase in ("waiting", "reconciling")))
+        can_stop = bool(snap.active and snap.can_stop)
+        can_close = not snap.active
+        if can_retry:
+            self.btn_retry.state(["!disabled"])
+            self.btn_retry.pack(side="left", padx=(0, 6))
+        else:
+            self.btn_retry.state(["disabled"])
+        if can_stop:
+            self.btn_stop.state(["!disabled"])
+            self.btn_stop.pack(side="left", padx=(0, 6))
+        else:
+            self.btn_stop.state(["disabled"])
+        if can_close:
+            self.btn_close.state(["!disabled"])
+            self.btn_close.pack(side="left")
+        else:
+            self.btn_close.state(["disabled"])
+
+        self._set_visible(True)
+
+    def _on_retry_now(self) -> None:
+        tid = self._bound_task_id
+        if not tid or not self.hub.request_retry_now(tid):
+            self._refresh_monitor_banner()
+
+    def _on_stop(self) -> None:
+        tid = self._bound_task_id
+        if not tid or not self.hub.request_stop(tid):
+            self._refresh_monitor_banner()
+
+    def _on_close(self) -> None:
+        snap = self._current_snap
+        if snap is not None and not snap.active:
+            self._dismissed_key = (snap.task_id, snap.phase, snap.round_no)
+        self._set_visible(False)
 
 
 class EnvStep:
@@ -478,6 +854,12 @@ class EnvStep:
         if self._busy:
             return
         self._busy = True
+        if callable(getattr(self.log, "delete", None)):
+            self.log.delete("1.0", "end")
+        if callable(getattr(self.log, "insert", None)):
+            self.log.insert("end", "正在重新自检环境…\n", ("dim",))
+        elif callable(getattr(self.log, "line", None)):
+            self.log.line("正在重新自检环境…", "dim")
         self.app.status("正在自检环境（钉钉 / 浏览器 / 登录态）…")
         self.btn_next.set_text("自检中…")
         self.btn_next.state(["disabled"])
@@ -768,6 +1150,9 @@ class App(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
         self.workers = Workers()
+        self.monitor_hub = MonitorHub()
+        self._monitor_notified_keys: set[tuple] = set()
+        self._monitor_notified_order: list[tuple] = []
         self.close_controller = None
         self.recheck_scheduler = None
         self.title("馋嘴狗 · 一键分发工具")
@@ -801,7 +1186,7 @@ class App(tk.Tk):
         content.pack(fill="both", expand=True, padx=22, pady=(14, 0))
         self.content = content
         content.grid_columnconfigure(0, weight=1)
-        content.grid_rowconfigure(2, weight=1)
+        content.grid_rowconfigure(3, weight=1)
 
         # 页头：用 Canvas 画标题（Label 的行高会比 CSS 高 8~16px，会把下面的步骤条顶下去）
         head = tk.Frame(content, bg=T.BG, height=49)
@@ -828,16 +1213,27 @@ class App(tk.Tk):
         self.bar = T.StepBar(bar_card.body, command=self.goto)
         self.bar.pack(fill="both", expand=True, padx=T.STEP_PAD_X, pady=T.STEP_PAD_Y)
 
+        self.monitor_slot = tk.Frame(content, bg=T.BG)
+        self.monitor_slot.grid(row=2, column=0, sticky="ew")
+        self.monitor_slot.grid_remove()
+        self.monitor_banner = MonitorBanner(
+            self.monitor_slot,
+            self.monitor_hub,
+            on_visibility_change=self._on_monitor_banner_visibility,
+            on_snapshot_ui=self._on_monitor_snapshot_ui,
+            ui_dispatch=self._ui,
+        )
+
         self.stage = tk.Frame(content, bg=T.BG)
-        self.stage.grid(row=2, column=0, sticky="nsew")
+        self.stage.grid(row=3, column=0, sticky="nsew")
 
         # 七步卡片（下面永远只显示一张）
         self.env_step = EnvStep(self)
-        self.tab_map = MapStep(self)
-        self.tab_import = ImportStep(self)
+        self.tab_map = MapStep(self, monitor_hub=self.monitor_hub)
+        self.tab_import = ImportStep(self, monitor_hub=self.monitor_hub)
         self.sched_step = SchedStep(self)
-        self.review_step = ReviewStep(self)
-        self.tab_publish = PublishPanel(self)
+        self.review_step = ReviewStep(self, monitor_hub=self.monitor_hub)
+        self.tab_publish = PublishPanel(self, monitor_hub=self.monitor_hub)
         self.steps = {1: self.env_step.card, 2: self.tab_map.card,
                       3: self.tab_import.card, 4: self.sched_step.card,
                       5: self.review_step.card, 6: self.tab_publish.card6,
@@ -1048,6 +1444,79 @@ class App(tk.Tk):
         self.foot.set(f"已导出当前日志：{info['path']}")
         self.toast(f"已导出当前日志：{info['path'].name}")
         return info["path"]
+
+    def is_monitor_busy(self) -> bool:
+        return self.monitor_hub.is_busy()
+
+    def _refresh_monitor_banner(self) -> None:
+        banner = getattr(self, "monitor_banner", None)
+        if banner is not None:
+            banner._refresh_monitor_banner()
+
+    def _on_monitor_banner_visibility(self, visible: bool) -> None:
+        slot = getattr(self, "monitor_slot", None)
+        if slot is None or not T._alive(slot):
+            return
+        if visible:
+            slot.grid(row=2, column=0, sticky="ew")
+        else:
+            slot.grid_remove()
+
+    def _is_window_hidden(self) -> bool:
+        cc = getattr(self, "close_controller", None)
+        if cc is not None:
+            fn = getattr(cc, "is_hidden", None)
+            if callable(fn):
+                try:
+                    return bool(fn())
+                except Exception:
+                    pass
+        return ui.is_hidden(self)
+
+    def _remember_monitor_notice_key(self, key: tuple) -> bool:
+        keys = self.__dict__.get("_monitor_notified_keys")
+        if keys is None:
+            keys = set()
+            self._monitor_notified_keys = keys
+        order = self.__dict__.get("_monitor_notified_order")
+        if order is None:
+            order = []
+            self._monitor_notified_order = order
+        if key in keys:
+            return False
+        keys.add(key)
+        order.append(key)
+        while len(order) > 64:
+            oldest = order.pop(0)
+            keys.discard(oldest)
+        return True
+
+    def _on_monitor_snapshot_ui(self, snap: MonitorSnapshot) -> None:
+        if not self._is_window_hidden():
+            return
+        if snap.phase == "done" and snap.round_no >= 2 and snap.blocked_count == 0:
+            key = (snap.task_id, "done", snap.round_no)
+            if self._remember_monitor_notice_key(key):
+                self.queue_hidden_notice(
+                    f"{snap.title or '自动监控'}已完成",
+                    f"第 {snap.round_no} 轮自动监控重试已完成（{snap.done_count}/{snap.total_count}）。",
+                )
+        elif snap.phase == "paused_login":
+            key = (snap.task_id, "paused_login", snap.round_no, snap.reason)
+            if self._remember_monitor_notice_key(key):
+                self.queue_hidden_notice(
+                    f"{snap.title or '自动监控'}暂停：登录失效",
+                    snap.reason or "平台登录态已失效，请恢复窗口后重新扫码登录。",
+                )
+
+    def destroy(self) -> None:
+        banner = getattr(self, "monitor_banner", None)
+        if banner is not None:
+            try:
+                banner.unsubscribe()
+            except Exception:
+                pass
+        super().destroy()
 
     def notify_publish_finished(self) -> None:
         """发布批次结束后通知应用内光合自动复查调度器（按节流策略尽快核对）。"""
