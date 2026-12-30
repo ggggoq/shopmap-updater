@@ -5,12 +5,13 @@ from __future__ import annotations
 import json
 import os
 import queue
+import weakref
 from datetime import timedelta
 import tkinter as tk
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tkinter import filedialog, ttk
-from .lifecycle import checkpoint
+from .lifecycle import WorkStopped, checkpoint
 
 from . import activity
 from . import diag
@@ -34,7 +35,8 @@ DEFAULT_FOLDER = r"\\192.168.2.19\团队文件-历史图片空间\8-抖音剪辑
 
 def _load_state() -> dict:
     try:
-        return json.loads(STATE.read_text(encoding="utf-8"))
+        data = json.loads(STATE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
     except Exception:
         return {}
 
@@ -1188,6 +1190,11 @@ class ImportStep:
                 if _is_stale():
                     return
                 self.q.put(("scanned", (items, None, token, folder)))
+            except WorkStopped:
+                if not self.app.workers.stop.is_set() and not _is_stale():
+                    msg = "后台任务已中断，部分操作结果待核对（请勿盲目重复提交）"
+                    self.q.put(("scanned", (None, RuntimeError(msg), token, folder)))
+                raise
             except Exception as exc:  # noqa: BLE001
                 if not _is_stale():
                     self.q.put(("scanned", (None, exc, token, folder)))
@@ -1264,17 +1271,27 @@ class ImportStep:
         self.running = True
         self.btn_next.state(["disabled"])
         self.app.status("正在刷新抖店商品目录…")
-        self.app.workers.start(self._catalog_worker, name="刷新商品目录")
+        thread = self.app.workers.start(self._catalog_worker, name="刷新商品目录")
+        if thread is None:
+            self.running = False
+            self.btn_next.state(["!disabled"])
+            self.app.status_done("已取消刷新抖店目录")
 
     def _catalog_worker(self) -> None:
         try:
             n = mi.refresh_catalog(progress=lambda t: self.q.put(("progress", (0, t))),
                                    log=lambda m: self.q.put(("log", m)))
             self.q.put(("log", f"抖店目录刷新完成，共 {n} 条"))
+            self.q.put(("catalog_done", n))
+        except WorkStopped:
+            if not self.app.workers.stop.is_set():
+                msg = "刷新抖店目录已中断，可稍后重试"
+                self.q.put(("log", f"⚠ {msg}"))
+                self.q.put(("catalog_interrupted", msg))
+            raise
         except Exception as exc:  # noqa: BLE001
+            self.q.put(("log", f"❌ 刷新抖店目录失败：{type(exc).__name__}: {exc}"))
             self.q.put(("error", exc))
-        finally:
-            self.q.put(("done", None))
 
     # --gui-run 入口：勾了的直接导入（Demo 第 3 步只有「下一步」，这里保留动作）
     def _start(self) -> None:
@@ -1306,6 +1323,12 @@ class ImportStep:
             ids = list(dict.fromkeys(list(res["new_ids"]) + [rid for rid, _ in res["updates"]]))
             self._media(need, ids, with_image, with_ai, videos=videos)
             self.q.put(("done", None))
+        except WorkStopped:
+            if not self.app.workers.stop.is_set():
+                msg = "后台任务已中断，部分操作结果待核对（请勿盲目重复提交）"
+                self.q.put(("log", f"⚠ {msg}"))
+                self.q.put(("error", RuntimeError(msg)))
+            raise
         except Exception as exc:  # noqa: BLE001
             self.q.put(("log", f"❌ {type(exc).__name__}: {exc}"))
             self.q.put(("error", exc))
@@ -1445,95 +1468,133 @@ class ImportStep:
         计划里还是 "pending:<视频路径>" 的行先导入、换出真实 recordId，
         再把平台勾选和关键词跟着重映射，保证不会写到别的行上。
         """
-        no_plat = [rid for rid, f in prefs.items() if not any(f.values())]
-        with_image = bool(self.img_var.get())
-        with_ai = bool(self.ai_var.get())
-        metadata = self.app.sched_step._pv_payload[0]
+        started = False
+        worker_entered = False
+        try:
+            no_plat = [rid for rid, f in prefs.items() if not any(f.values())]
+            with_image = bool(self.img_var.get())
+            with_ai = bool(self.ai_var.get())
+            metadata = self.app.sched_step._pv_payload[0]
 
-        def worker():
-            stage = "匹配视频路径与记录行号"
-            runlog.start_batch("写入素材与排期", {
-                "计划条数": len(plan),
-                "起始日期": metadata.get("base_date"),
-                "天数": len(metadata.get("days") or []),
-                "补主图": with_image,
-                "提交AI": with_ai,
-            })
-            try:
-                prefs_use = prefs
-                kw_use = kw_pairs
-                ai_use = list(ai_pairs or [])
-                pend = [p for p in plan
-                        if str(p.get("recordId", "")).startswith("pending:")]
-                need_image = {p["recordId"]: p.get("款号", "") for p in plan if p.get("待补主图")}
-                need_ai = [p["recordId"] for p in plan if p.get("待补文案")]
-                if pend:
-                    self.q.put(("log", f"先建行：{len(pend)} 个新视频写进主表…"))
-                    self.q.put(("progress", (2, "正在匹配并写入钉钉主表…")))
-                    want = {p["recordId"][len("pending:"):] for p in pend}
-                    items = [it for it in scanned_items if it.abs_path in want]
-                    if len(items) < len(want):
-                        raise pb.BatchError(
-                            f"有 {len(want) - len(items)} 个视频在扫描结果里找不到，"
-                            "请重新点【生成排期并预览】")
-                    res = mi.import_items(items, dry_run=False)
-                    self.q.put(("log", f"新建 {res['created']} 行，更新 {len(res['updates'])} 行"))
-                    rid_of = res["rid_by_path"]
-                    remap: dict[str, str] = {}
-                    for p in plan:
-                        rid = str(p.get("recordId", ""))
-                        if not rid.startswith("pending:"):
-                            continue
-                        real = rid_of.get(rid[len("pending:"):], "")
-                        if not real:
+            def worker():
+                nonlocal worker_entered
+                worker_entered = True
+                stage = "匹配视频路径与记录行号"
+                runlog.start_batch("写入素材与排期", {
+                    "计划条数": len(plan),
+                    "起始日期": metadata.get("base_date"),
+                    "天数": len(metadata.get("days") or []),
+                    "补主图": with_image,
+                    "提交AI": with_ai,
+                })
+                try:
+                    prefs_use = prefs
+                    kw_use = kw_pairs
+                    ai_use = list(ai_pairs or [])
+                    pend = [p for p in plan
+                            if str(p.get("recordId", "")).startswith("pending:")]
+                    need_image = {p["recordId"]: p.get("款号", "") for p in plan if p.get("待补主图")}
+                    need_ai = [p["recordId"] for p in plan if p.get("待补文案")]
+                    if pend:
+                        self.q.put(("log", f"先建行：{len(pend)} 个新视频写进主表…"))
+                        self.q.put(("progress", (2, "正在匹配并写入钉钉主表…")))
+                        want = {p["recordId"][len("pending:"):] for p in pend}
+                        items = [it for it in scanned_items if it.abs_path in want]
+                        if len(items) < len(want):
                             raise pb.BatchError(
-                                f"未核对到视频的行号：{rid[len('pending:'):]}")
-                        remap[rid] = real
-                        p["recordId"] = real
-                    prefs_use = {remap.get(k, k): v for k, v in prefs.items()}
-                    kw_use = [(remap.get(r, r), n) for r, n in kw_pairs]
-                    ai_use = [(remap.get(r, r), v) for r, v in ai_use]
-                    no_plat[:] = [remap.get(r, r) for r in no_plat]
-                    need_image = {remap.get(k, k): v for k, v in need_image.items()}
-                    need_ai = [remap.get(r, r) for r in need_ai]
-                    need = {p["recordId"]: p.get("款号", "") for p in pend}
-                    need_image.update(need)
-                    need_ai.extend(need)
-                videos_by_rid = {p["recordId"]: p.get("视频", "") for p in plan if p.get("recordId") and p.get("视频")}
-                self.q.put(("log", f"媒体检查：待建行 {len(pend)} 条，待补主图 {len(need_image)} 条，待补文案 {len(need_ai)} 条"))
-                media_summary = {}
-                if need_image or need_ai:
-                    stage = "上传主图及提交 AI 任务"
-                    media_summary = self._media(need_image, need_ai, with_image, with_ai,
-                                                videos=videos_by_rid)
+                                f"有 {len(want) - len(items)} 个视频在扫描结果里找不到，"
+                                "请重新点【生成排期并预览】")
+                        res = mi.import_items(items, dry_run=False)
+                        self.q.put(("log", f"新建 {res['created']} 行，更新 {len(res['updates'])} 行"))
+                        rid_of = res["rid_by_path"]
+                        remap: dict[str, str] = {}
+                        for p in plan:
+                            rid = str(p.get("recordId", ""))
+                            if not rid.startswith("pending:"):
+                                continue
+                            real = rid_of.get(rid[len("pending:"):], "")
+                            if not real:
+                                raise pb.BatchError(
+                                    f"未核对到视频的行号：{rid[len('pending:'):]}")
+                            remap[rid] = real
+                            p["recordId"] = real
+                        prefs_use = {remap.get(k, k): v for k, v in prefs.items()}
+                        kw_use = [(remap.get(r, r), n) for r, n in kw_pairs]
+                        ai_use = [(remap.get(r, r), v) for r, v in ai_use]
+                        no_plat[:] = [remap.get(r, r) for r in no_plat]
+                        need_image = {remap.get(k, k): v for k, v in need_image.items()}
+                        need_ai = [remap.get(r, r) for r in need_ai]
+                        need = {p["recordId"]: p.get("款号", "") for p in pend}
+                        need_image.update(need)
+                        need_ai.extend(need)
+                    videos_by_rid = {p["recordId"]: p.get("视频", "") for p in plan if p.get("recordId") and p.get("视频")}
+                    self.q.put(("log", f"媒体检查：待建行 {len(pend)} 条，待补主图 {len(need_image)} 条，待补文案 {len(need_ai)} 条"))
+                    media_summary = {}
+                    if need_image or need_ai:
+                        stage = "上传主图及提交 AI 任务"
+                        media_summary = self._media(need_image, need_ai, with_image, with_ai,
+                                                    videos=videos_by_rid)
 
-                stage = "写入排期、关键词和 AI 标注并读回核对"
-                checkpoint()
-                self.q.put(("progress", (90, "正在写入定时发布并读回核对…")))
-                res = pb.write_reviewed_plan(plan, kw_use, ai_use)
-                self.q.put(("log", f"✅ {res['written']} 行的定时、活动关键词和 AI 标注已逐行读回核对"))
-                media_warns = self._media_warnings(media_summary)
-                if media_warns:
-                    self.q.put(("log", f"⚠ 排期已写入，但媒体步骤未全部确认：{'、'.join(media_warns)}，请先核对钉钉主表"))
-                stage = "保存本机批次及平台选择"
-                if prefs_use:
-                    platpref.save(prefs_use)
-                    self.q.put(("log", f"✅ 平台勾选已记住 {len(prefs_use)} 行"))
-                if no_plat:
-                    self.q.put(("log", f"⚠ {len(no_plat)} 行一个平台都没勾，③ 发布时不会发它们"))
-                batchlog.save(list(prefs_use), meta={
-                    "count": len(plan), "base_date": metadata["base_date"], "days": metadata["days"],
-                    "day_by_id": {row["recordId"]: row["day"] for row in plan}})
-                self.q.put(("written", (plan, prefs_use, res.get("written", 0), media_summary)))
-            except Exception as exc:  # noqa: BLE001
-                exc.batch_diagnostic = f"排期阶段：{stage}；计划 {len(plan)} 条；任务 {len(metadata.get('days') or [])} 天"
-                self.q.put(("log", "❌ 写入失败"))
-                self.q.put(("log", diag.report_hint("写入表格", exc)))
-                for line in diag.log_lines(exc):
-                    self.q.put(("log", line))
-                self.q.put(("schedule_error", ("写入失败", exc)))
+                    stage = "写入排期、关键词和 AI 标注并读回核对"
+                    checkpoint()
+                    self.q.put(("progress", (90, "正在写入定时发布并读回核对…")))
+                    res = pb.write_reviewed_plan(plan, kw_use, ai_use)
+                    self.q.put(("log", f"✅ {res['written']} 行的定时、活动关键词和 AI 标注已逐行读回核对"))
+                    media_warns = self._media_warnings(media_summary)
+                    if media_warns:
+                        self.q.put(("log", f"⚠ 排期已写入，但媒体步骤未全部确认：{'、'.join(media_warns)}，请先核对钉钉主表"))
+                    stage = "保存本机批次及平台选择"
+                    if prefs_use:
+                        platpref.save(prefs_use)
+                        self.q.put(("log", f"✅ 平台勾选已记住 {len(prefs_use)} 行"))
+                    if no_plat:
+                        self.q.put(("log", f"⚠ {len(no_plat)} 行一个平台都没勾，③ 发布时不会发它们"))
+                    batchlog.save(list(prefs_use), meta={
+                        "count": len(plan), "base_date": metadata["base_date"], "days": metadata["days"],
+                        "day_by_id": {row["recordId"]: row["day"] for row in plan}})
+                    self.q.put(("written", (plan, prefs_use, res.get("written", 0), media_summary)))
+                except WorkStopped:
+                    if not self.app.workers.stop.is_set():
+                        msg = "后台任务已中断，部分操作结果待核对（请勿盲目重复提交）"
+                        self.q.put(("log", f"⚠ {msg}（阶段：{stage}）"))
+                        self.q.put(("schedule_interrupted", (stage, msg)))
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    exc.batch_diagnostic = f"排期阶段：{stage}；计划 {len(plan)} 条；任务 {len(metadata.get('days') or [])} 天"
+                    self.q.put(("log", "❌ 写入失败"))
+                    self.q.put(("log", diag.report_hint("写入表格", exc)))
+                    for line in diag.log_lines(exc):
+                        self.q.put(("log", line))
+                    self.q.put(("schedule_error", ("写入失败", exc)))
 
-        self.app.workers.start(worker, name="写入素材与排期")
+            thread = self.app.workers.start(worker, name="写入素材与排期")
+            if thread is not None or worker_entered:
+                started = True
+            elif hasattr(self, "q") and self.q is not None:
+                self.q.put(("log", "⚠ 写入任务未启动（程序正在退出或后台忙碌冻结）"))
+        except Exception as exc:  # noqa: BLE001
+            if hasattr(self, "q") and self.q is not None:
+                self.q.put(("log", f"❌ 启动写入线程失败：{type(exc).__name__}: {exc}"))
+        finally:
+            if not started:
+                step = getattr(self.app, "sched_step", None)
+                if step is not None:
+                    set_busy = getattr(step, "_set_busy", None)
+                    if callable(set_busy):
+                        try:
+                            set_busy("")
+                        except Exception:
+                            step._busy = False
+                            step.writing = False
+                    else:
+                        step._busy = False
+                        step.writing = False
+                status_done = getattr(self.app, "status_done", None)
+                if callable(status_done):
+                    try:
+                        status_done("写入任务未启动")
+                    except Exception:
+                        pass
 
     @staticmethod
     def _media_warnings(summary):
@@ -1585,6 +1646,16 @@ class ImportStep:
                 elif kind == "done":
                     self.running = False
                     self.btn_next.state(["!disabled"])
+                    self.app.status_done("操作完成")
+                elif kind == "catalog_done":
+                    self.running = False
+                    self.btn_next.state(["!disabled"])
+                    self.app.status_done(f"抖店目录刷新完成（{payload} 条）")
+                elif kind == "catalog_interrupted":
+                    self.running = False
+                    self.btn_next.state(["!disabled"])
+                    self.app.status_done("抖店目录刷新已中断")
+                    ui.warn(self, "刷新目录已中断", str(payload))
                 elif kind == "scanned":
                     self._apply_scan(payload)
                 elif kind == "cleanup":
@@ -1615,6 +1686,13 @@ class ImportStep:
                     else:
                         self.app.toast(f"排期已写入（{n} 条）")
                         self.app.status_done("排期已写入钉钉表格")
+                elif kind == "schedule_interrupted":
+                    stage, msg = payload
+                    step = self.app.sched_step
+                    step._set_busy("")
+                    step.summary.configure(text=f"后台任务已中断（{stage}）：{msg}")
+                    self.app.status_done("后台任务已中断，部分操作结果待核对")
+                    ui.warn(self, "后台任务已中断", f"阶段：{stage}\n\n{msg}")
                 elif kind == "schedule_error":
                     title, exc = payload
                     step = self.app.sched_step
@@ -2420,6 +2498,12 @@ class SchedStep:
                     if selected is not None:
                         items = [it for it in items if it.abs_path in selected]
                     groups.append((folder, items))
+            except WorkStopped:
+                if not self.app.workers.stop.is_set():
+                    msg = "后台任务已中断，部分操作结果待核对（请勿盲目重复提交）"
+                    self.import_step.q.put(("log", f"⚠ 扫描排期文件夹：{msg}"))
+                    self.import_step.q.put(("schedule_interrupted", ("扫描排期文件夹", msg)))
+                raise
             except Exception as exc:
                 self.import_step.q.put(("log", f"读取文件夹失败：{exc}"))
                 self.import_step.q.put(("schedule_error", ("读取文件夹失败", exc)))
@@ -2501,6 +2585,12 @@ class SchedStep:
                 names = []
             q.put(("preview", (res, {k: (str(v) if v else None) for k, v in imgs.items()},
                                 names, items)))
+        except WorkStopped:
+            if not self.app.workers.stop.is_set():
+                msg = "后台任务已中断，部分操作结果待核对（请勿盲目重复提交）"
+                q.put(("log", f"⚠ 生成排期预览：{msg}"))
+                q.put(("schedule_interrupted", ("生成排期预览", msg)))
+            raise
         except Exception as exc:  # noqa: BLE001
             q.put(("log", "❌ 生成排期失败"))
             for line in diag.log_lines(exc):
@@ -2581,49 +2671,54 @@ class _PlanRow(tk.Canvas):
         self.bind("<Configure>", lambda e: self.redraw())
 
     def redraw(self):
-        self.delete("all")
-        W, H = self.winfo_width(), self.winfo_height()
-        if W < 40:
+        if not T._alive(self):
             return
-        pad, gap = 10, 8
-        widths = [52, 150, 130, 130, 104, 104, 130, 0]
-        widths[7] = max(60, W - pad * 2 - sum(widths[:7]) - gap * 7)
-        x = [pad]
-        for i in range(8):
-            x.append(x[-1] + widths[i] + gap)
-        cy = H / 2
-        p = self.p
-        self.create_text(x[0], cy, text=str(p.get("排序", "")), anchor="w", fill=T.T2,
-                         font=T.fm(11.8))
-        self.create_text(x[1], cy - 8, text=p.get("款号") or "-", anchor="w", fill=T.TEXT,
-                         font=T.f(12, "bold"))
-        title = (p.get("标题") or "")
-        while T.text_w(title, T.f(11.5)) > widths[1] - 6 and len(title) > 4:
-            title = title[:-2]
-        self.create_text(x[1], cy + 9,
-                         text=title + ("…" if title != (p.get("标题") or "") else ""),
-                         anchor="w", fill=T.T4, font=T.f(11.5))
-        plats = " / ".join([n for n, on in (("光合", p.get("tmall")), ("抖音", p.get("douyin")))
-                            if on]) or "—"
-        self.create_text(x[2], cy, text=plats, anchor="w", fill=T.T2, font=T.f(11.8))
-        self.create_text(x[3], cy, text=(p.get("关键词") or "").strip() or "—", anchor="w",
-                         fill=T.T2, font=T.f(11.8))
-        # 两列 AI 标注（光合 / 抖音 各一列，和主表字段一一对应）
-        for i, key in enumerate(("tmall", "douyin")):
-            on = bool(p.get("_ai_t" if key == "tmall" else "_ai_d"))
-            txt = "需要标注" if on else "不标注"
-            self.create_text(x[4 + i], cy, text=txt, anchor="w",
-                             fill="#B45309" if on else T.T4, font=T.f(11.8, "bold" if on else ""))
-        self.create_text(x[6], cy, text=p.get("text", ""), anchor="w",
-                         fill=T.T2, font=T.f(11.8))
-        txt = "已写入" if self.written else "待写入"
-        fnt = T.f(10.5)
-        pw = T.text_w(txt, fnt) + 16
-        T.round_rect(self, x[7], cy - 10, x[7] + pw, cy + 10, 9,
-                     fill=T.GREEN_SOFT if self.written else T.PRIMARY_SOFT, outline="")
-        self.create_text(x[7] + 8, cy, text=txt, anchor="w",
-                         fill="#12795A" if self.written else T.PRIMARY, font=fnt)
-        self.create_line(10, H - 1, W - 10, H - 1, fill=T.LINE2)
+        try:
+            self.delete("all")
+            W, H = self.winfo_width(), self.winfo_height()
+            if W < 40:
+                return
+            pad, gap = 10, 8
+            widths = [52, 150, 130, 130, 104, 104, 130, 0]
+            widths[7] = max(60, W - pad * 2 - sum(widths[:7]) - gap * 7)
+            x = [pad]
+            for i in range(8):
+                x.append(x[-1] + widths[i] + gap)
+            cy = H / 2
+            p = self.p
+            self.create_text(x[0], cy, text=str(p.get("排序", "")), anchor="w", fill=T.T2,
+                             font=T.fm(11.8))
+            self.create_text(x[1], cy - 8, text=p.get("款号") or "-", anchor="w", fill=T.TEXT,
+                             font=T.f(12, "bold"))
+            title = (p.get("标题") or "")
+            while T.text_w(title, T.f(11.5)) > widths[1] - 6 and len(title) > 4:
+                title = title[:-2]
+            self.create_text(x[1], cy + 9,
+                             text=title + ("…" if title != (p.get("标题") or "") else ""),
+                             anchor="w", fill=T.T4, font=T.f(11.5))
+            plats = " / ".join([n for n, on in (("光合", p.get("tmall")), ("抖音", p.get("douyin")))
+                                if on]) or "—"
+            self.create_text(x[2], cy, text=plats, anchor="w", fill=T.T2, font=T.f(11.8))
+            self.create_text(x[3], cy, text=(p.get("关键词") or "").strip() or "—", anchor="w",
+                             fill=T.T2, font=T.f(11.8))
+            # 两列 AI 标注（光合 / 抖音 各一列，和主表字段一一对应）
+            for i, key in enumerate(("tmall", "douyin")):
+                on = bool(p.get("_ai_t" if key == "tmall" else "_ai_d"))
+                txt = "需要标注" if on else "不标注"
+                self.create_text(x[4 + i], cy, text=txt, anchor="w",
+                                 fill="#B45309" if on else T.T4, font=T.f(11.8, "bold" if on else ""))
+            self.create_text(x[6], cy, text=p.get("text", ""), anchor="w",
+                             fill=T.T2, font=T.f(11.8))
+            txt = "已写入" if self.written else "待写入"
+            fnt = T.f(10.5)
+            pw = T.text_w(txt, fnt) + 16
+            T.round_rect(self, x[7], cy - 10, x[7] + pw, cy + 10, 9,
+                         fill=T.GREEN_SOFT if self.written else T.PRIMARY_SOFT, outline="")
+            self.create_text(x[7] + 8, cy, text=txt, anchor="w",
+                             fill="#12795A" if self.written else T.PRIMARY, font=fnt)
+            self.create_line(10, H - 1, W - 10, H - 1, fill=T.LINE2)
+        except (tk.TclError, RuntimeError):
+            return
 
 
 # ==================================================================== 排期预览弹窗
@@ -2645,6 +2740,13 @@ class SchedPreview(T.Modal):
         self.visible = self.plan
         self.days = res.get("days") or [{"label": "第 1 天", "folder": ""}]
         self._view_job = None
+        self._closed = False
+        self._cancelled = False
+        self._committing = False
+        self._write_scheduled = False
+        self._write_job_host = None
+        self._write_job_id = None
+        self._pre_busy_set = False
         self._img_cache: dict[str, object] = {}
         self._rowrefs: list[dict] = []
         saved = platpref.load()
@@ -2806,31 +2908,46 @@ class SchedPreview(T.Modal):
         self._update_stat()
 
     def _queue_view(self, *fractions):
-        if fractions:
-            self.scrollbar.set(*fractions)
+        if getattr(self, "_closed", False) or not T._alive(self):
+            return
+        if fractions and T._alive(getattr(self, "scrollbar", None)):
+            try:
+                self.scrollbar.set(*fractions)
+            except (tk.TclError, RuntimeError):
+                return
         if self._view_job is None:
-            self._view_job = self.after_idle(self._draw_view)
+            try:
+                self._view_job = self.after_idle(self._draw_view)
+            except (tk.TclError, RuntimeError):
+                self._view_job = None
 
     def _draw_view(self):
         self._view_job = None
-        canvas = self.viewport
-        start = max(0, int(canvas.canvasy(0))//144 - 1)
-        end = min(len(self.visible), int(canvas.canvasy(canvas.winfo_height()))//144 + 3)
-        keep = []
-        for ref in self._rowrefs:
-            if start <= ref["index"] < end:
-                canvas.itemconfigure(ref["window"], width=canvas.winfo_width())
-                keep.append(ref)
-            else:
-                canvas.delete(ref["window"])
-                ref["frame"].destroy()
-        self._rowrefs = keep
-        drawn = {ref["index"] for ref in keep}
-        for i in range(start, end):
-            if i not in drawn:
-                row = self._row(self.visible[i], i)
-                self._rowrefs[-1]["window"] = canvas.create_window(
-                    0, i*144, window=row, anchor="nw", width=canvas.winfo_width(), height=144)
+        if getattr(self, "_closed", False) or not T._alive(self):
+            return
+        canvas = getattr(self, "viewport", None)
+        if not T._alive(canvas):
+            return
+        try:
+            start = max(0, int(canvas.canvasy(0))//144 - 1)
+            end = min(len(self.visible), int(canvas.canvasy(canvas.winfo_height()))//144 + 3)
+            keep = []
+            for ref in self._rowrefs:
+                if start <= ref["index"] < end:
+                    canvas.itemconfigure(ref["window"], width=canvas.winfo_width())
+                    keep.append(ref)
+                else:
+                    canvas.delete(ref["window"])
+                    ref["frame"].destroy()
+            self._rowrefs = keep
+            drawn = {ref["index"] for ref in keep}
+            for i in range(start, end):
+                if i not in drawn:
+                    row = self._row(self.visible[i], i)
+                    self._rowrefs[-1]["window"] = canvas.create_window(
+                        0, i*144, window=row, anchor="nw", width=canvas.winfo_width(), height=144)
+        except (tk.TclError, RuntimeError):
+            return
 
     def _img(self, kh: str):
         kh = (kh or "").strip()
@@ -3155,14 +3272,234 @@ class SchedPreview(T.Modal):
         except Exception as exc:  # noqa: BLE001
             ui.warn(self, "打不开图片", diag.body(exc, "打不开图片"))
 
+    def _release_resources(self) -> None:
+        job = getattr(self, "_view_job", None)
+        self._view_job = None
+        if job is not None:
+            try:
+                self.after_cancel(job)
+            except Exception:
+                pass
+        # 主线程显式销毁行控件并逐一释放 PhotoImage，确保 0 张图片残留给后台写入线程 GC
+        rowrefs = getattr(self, "_rowrefs", None)
+        if rowrefs is not None:
+            for ref in rowrefs:
+                frame = ref.get("frame")
+                if frame is not None:
+                    try:
+                        frame.destroy()
+                    except Exception:
+                        pass
+                ref.clear()
+            rowrefs.clear()
+        img_cache = getattr(self, "_img_cache", None)
+        if img_cache is not None:
+            for kh in list(img_cache.keys()):
+                img = img_cache.pop(kh, None)
+                del img
+            img_cache.clear()
+        kw_menu = getattr(self, "_kw_menu", None)
+        self._kw_menu = None
+        if kw_menu is not None:
+            try:
+                kw_menu.destroy()
+            except Exception:
+                pass
+        self._kw_target = None
+        btn_write = getattr(self, "btn_write", None)
+        self.btn_write = None
+        if btn_write is not None:
+            try:
+                btn_write._cmd = None
+            except Exception:
+                pass
+        day_buttons = getattr(self, "day_buttons", None)
+        if day_buttons is not None:
+            day_buttons.clear()
+        self.ai_stat = None
+        self.kw_box = None
+        self.only_empty = None
+        self.viewport = None
+        self.scrollbar = None
+
+    def _cancel_write_job(self) -> None:
+        host = getattr(self, "_write_job_host", None)
+        job = getattr(self, "_write_job_id", None)
+        self._write_job_host = None
+        self._write_job_id = None
+        if host is not None and job is not None:
+            after_cancel = getattr(host, "after_cancel", None)
+            if callable(after_cancel):
+                try:
+                    after_cancel(job)
+                except Exception:
+                    pass
+
+    def _reset_pre_busy(self, message: str = "已取消写入排期") -> None:
+        if not getattr(self, "_pre_busy_set", False):
+            return
+        self._pre_busy_set = False
+        step = getattr(self, "step", None)
+        app = getattr(self, "app", None)
+        if step is not None:
+            set_busy = getattr(step, "_set_busy", None)
+            if callable(set_busy):
+                try:
+                    set_busy("")
+                except Exception:
+                    step._busy = False
+                    step.writing = False
+            else:
+                step._busy = False
+                step.writing = False
+        if app is not None:
+            status_done = getattr(app, "status_done", None)
+            if callable(status_done):
+                try:
+                    status_done(message)
+                except Exception:
+                    pass
+
+    def close(self):
+        if getattr(self, "_closed", False):
+            return
+        self._closed = True
+        if not getattr(self, "_committing", False):
+            self._cancelled = True
+            self._write_scheduled = False
+            self._cancel_write_job()
+            self._reset_pre_busy("已取消写入排期")
+        else:
+            self._write_job_host = None
+            self._write_job_id = None
+        self._release_resources()
+        super().close()
+        self.step = None
+        self.app = None
+        self.res = None
+        self.imgs = None
+        self.plan = None
+        self.visible = None
+        self.days = None
+
+    def destroy(self):
+        if not getattr(self, "_closed", False):
+            self._closed = True
+            if not getattr(self, "_committing", False):
+                self._cancelled = True
+                self._write_scheduled = False
+                self._cancel_write_job()
+                self._reset_pre_busy("已取消写入排期")
+            else:
+                self._write_job_host = None
+                self._write_job_id = None
+            self._release_resources()
+        if not getattr(self, "_closing", False):
+            self._closing = True
+            draw_job = getattr(self, "_draw_job", None)
+            self._draw_job = None
+            if draw_job is not None:
+                try:
+                    self.after_cancel(draw_job)
+                except Exception:
+                    pass
+            try:
+                self.grab_release()
+            except Exception:
+                pass
+            try:
+                self._detach_descendants(self)
+            except Exception:
+                pass
+            mask = getattr(self, "mask", None)
+            self.mask = None
+            if mask is not None:
+                try:
+                    mask.destroy()
+                except Exception:
+                    pass
+        try:
+            super().destroy()
+        finally:
+            self.cv = None
+            self.body = None
+            self._parent = None
+            self._drag = None
+            self._win = None
+            self.step = None
+            self.app = None
+            self.res = None
+            self.imgs = None
+            self.plan = None
+            self.visible = None
+            self.days = None
+
+    def _defer_action(self, app, fn) -> bool:
+        self._cancel_write_job()
+        for host in (app, getattr(self, "step", None), self):
+            after_idle = getattr(host, "after_idle", None)
+            if callable(after_idle):
+                try:
+                    job_id = after_idle(fn)
+                except Exception:
+                    continue
+                self._write_job_host = host
+                self._write_job_id = job_id
+                return True
+        return False
+
     # ---------- 写入 ----------
     def _write(self):
-        if self.step._busy:
+        if getattr(self, "_write_scheduled", False) or getattr(self, "_closed", False) or getattr(self, "_cancelled", False):
             return
-        if self.step.inputs_changed():
-            self.close()
-            self.app.toast("素材或日期已变更，请重新生成排期")
+        step = getattr(self, "step", None)
+        app = getattr(self, "app", None)
+        if step is None or step._busy:
             return
+        if step.inputs_changed():
+            self._write_scheduled = True
+            if getattr(self, "btn_write", None) is not None:
+                try:
+                    self.btn_write.state(["disabled"])
+                except Exception:
+                    pass
+            modal_ref = weakref.ref(self)
+
+            def _abort_write():
+                modal = modal_ref()
+                if modal is not None:
+                    modal._write_job_host = None
+                    modal._write_job_id = None
+                    if not getattr(modal, "_closed", False):
+                        modal.close()
+                del modal
+                if app is not None:
+                    try:
+                        app.toast("素材或日期已变更，请重新生成排期")
+                    except Exception:
+                        pass
+
+            if not self._defer_action(app, _abort_write):
+                self._write_scheduled = False
+                if getattr(self, "btn_write", None) is not None:
+                    try:
+                        self.btn_write.state(["!disabled"])
+                    except Exception:
+                        pass
+                if app is not None:
+                    try:
+                        app.toast("素材或日期已变更，请重新生成排期")
+                    except Exception:
+                        pass
+            return
+
+        # 1) 在主线程同步快照提取全部纯数据并锁定防连点
+        self._write_scheduled = True
+        if getattr(self, "btn_write", None) is not None:
+            try:
+                self.btn_write.state(["disabled"])
+            except Exception:
+                pass
         plan = [p.copy() for p in self.plan]
         prefs = {}
         kws = []
@@ -3183,12 +3520,93 @@ class SchedPreview(T.Modal):
                      {"tmall": bool(p.get("_ai_t")) and bool(p.get("_tm_ok", True)),
                       "douyin": bool(p.get("_ai_d")) and bool(p["_dy_ok"])})
                      for p in plan if p.get("recordId", "")]
-        payload = self.step._pv_payload
-        items = payload[3] if payload and len(payload) > 3 else self.step.import_step.items
-        self.step._set_busy("写入中…", writing=True)
-        self.app.status(f"正在后台写入 {len(plan)} 条排期…")
-        self.close()
-        self.step.import_step._write_plan(plan, prefs, kws, ai_pairs=ai_pairs, scanned_items=items)
+        payload = getattr(step, "_pv_payload", None)
+        items = payload[3] if payload and len(payload) > 3 else step.import_step.items
+        step._set_busy("写入中…", writing=True)
+        self._pre_busy_set = True
+        if app is not None:
+            app.status(f"正在后台写入 {len(plan)} 条排期…")
+
+        # 2) 严禁在 T.Btn <Button-1> 回调栈内同步自毁当前按钮所属的 Toplevel；
+        #    等当前事件栈退出后在 after_idle 中做完整二次校验，先安全 close() 释放全部 PhotoImage，再启动后台写入。
+        modal_ref = weakref.ref(self)
+
+        def _finish_write():
+            modal = modal_ref()
+            if modal is not None:
+                modal._write_job_host = None
+                modal._write_job_id = None
+            stop_ev = getattr(getattr(app, "workers", None), "stop", None) if app is not None else None
+            exiting = bool(stop_ev is not None and stop_ev.is_set())
+            if modal is None or getattr(modal, "_cancelled", False) or getattr(modal, "_closed", False):
+                del modal
+                return
+            changed = bool(step.inputs_changed())
+            if changed or exiting:
+                modal._pre_busy_set = False
+                set_busy = getattr(step, "_set_busy", None)
+                if callable(set_busy):
+                    try:
+                        set_busy("")
+                    except Exception:
+                        step._busy = False
+                        step.writing = False
+                else:
+                    step._busy = False
+                    step.writing = False
+                if app is not None:
+                    status_done = getattr(app, "status_done", None)
+                    if callable(status_done):
+                        try:
+                            status_done("素材或日期已变更" if changed else "程序正在退出")
+                        except Exception:
+                            pass
+                    if changed:
+                        try:
+                            app.toast("素材或日期已变更，请重新生成排期")
+                        except Exception:
+                            pass
+                modal.close()
+                del modal
+                return
+            modal._committing = True
+            modal._pre_busy_set = False
+            modal.close()
+            del modal
+            try:
+                step.import_step._write_plan(plan, prefs, kws, ai_pairs=ai_pairs, scanned_items=items)
+            except Exception:
+                set_busy = getattr(step, "_set_busy", None)
+                if callable(set_busy):
+                    try:
+                        set_busy("")
+                    except Exception:
+                        step._busy = False
+                        step.writing = False
+                else:
+                    step._busy = False
+                    step.writing = False
+                if app is not None:
+                    status_done = getattr(app, "status_done", None)
+                    if callable(status_done):
+                        try:
+                            status_done("写入启动失败")
+                        except Exception:
+                            pass
+
+        if not self._defer_action(app, _finish_write):
+            self._write_scheduled = False
+            if getattr(self, "btn_write", None) is not None:
+                try:
+                    self.btn_write.state(["!disabled"])
+                except Exception:
+                    pass
+            self._reset_pre_busy("启动写入失败，请重试")
+            if app is not None:
+                try:
+                    app.toast("无法调度写入任务，请重试")
+                except Exception:
+                    pass
 
 
 # 兼容旧引用：原来写在面板里的写入流程，挪到 ImportStep

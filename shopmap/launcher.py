@@ -6,23 +6,184 @@
 """
 from __future__ import annotations
 
+import ctypes
+from ctypes import wintypes
+from datetime import datetime
+import os
 import sys
 import subprocess
 import traceback
 from pathlib import Path
 
+from . import __version__
 
-def _fatal(title: str, text: str) -> None:
+BOOTSTRAP_MAX_BYTES = 512 * 1024
+CRASH_LOG_KEEP = 20
+HEADLESS_CLI_FLAGS = (
+    "--headless",
+    "--gui-run",
+    "--selftest",
+    "--recheck-tmall",
+    "--install-tmall-recheck",
+    "--apply-update",
+    "--schedule-batch",
+    "--update",
+    "--import-materials",
+    "--publish",
+)
+
+
+def _local_logs_dir() -> Path:
+    base = Path(os.environ.get("LOCALAPPDATA") or str(Path.home()))
+    return base / "ShopMap" / "logs"
+
+
+def _truncate_utf8_tail(raw: bytes) -> bytes:
+    """按 UTF-8 安全边界截断保留后半部，绝不把多字节中文拦腰截成非法 UTF-8 字节。"""
+    half = raw[len(raw) // 2:]
+    nl = half.find(b"\n")
+    if nl >= 0:
+        kept = half[nl + 1:]
+    else:
+        # 跳过开头可能落在多字节 UTF-8 续字节（10xxxxxx）上的残余字节
+        idx = 0
+        n = len(half)
+        while idx < n and (half[idx] & 0xC0) == 0x80:
+            idx += 1
+        kept = half[idx:]
+    return kept.decode("utf-8", errors="ignore").encode("utf-8")
+
+
+def bootstrap_log(stage: str, *, mode: str = "gui", detail: str = "") -> Path | None:
+    """记录极轻量启动里程碑到 %LOCALAPPDATA%\\ShopMap\\logs\\bootstrap.log（超 512KB 按 UTF-8 安全边界截断）。"""
     try:
-        import ctypes
-        ctypes.windll.user32.MessageBoxW(None, text, title, 0x10)
+        log_root = _local_logs_dir()
+        log_root.mkdir(parents=True, exist_ok=True)
+        path = log_root / "bootstrap.log"
+        if path.is_file():
+            try:
+                if path.stat().st_size > BOOTSTRAP_MAX_BYTES:
+                    raw = path.read_bytes()
+                    path.write_bytes(_truncate_utf8_tail(raw))
+            except OSError:
+                pass
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+        suffix = f" {detail}" if detail else ""
+        line = f"{ts} pid={os.getpid()} v={__version__} mode={mode} stage={stage}{suffix}\n"
+        with path.open("a", encoding="utf-8", errors="replace") as fh:
+            fh.write(line)
+        return path
     except Exception:
-        print(f"[{title}] {text}")
+        return None
+
+
+def _is_headless_env(argv: list[str] | None = None) -> bool:
+    if os.environ.get("SHOPMAP_HEADLESS") == "1":
+        return True
+    args = sys.argv if argv is None else argv
+    if any(flag in args for flag in HEADLESS_CLI_FLAGS):
+        return True
     try:
-        from .settings import log_dir
-        log_dir().joinpath("crash.log").write_text(text, encoding="utf-8")
+        from . import ui_mode
+        if ui_mode.is_headless():
+            return True
     except Exception:
         pass
+    return False
+
+
+def _show_win32_messagebox(
+    title: str,
+    text: str,
+    flags: int = 0x10,
+    *,
+    argv: list[str] | None = None,
+) -> bool:
+    if os.name != "nt" or _is_headless_env(argv):
+        return False
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.MessageBoxW.argtypes = (wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.UINT)
+        user32.MessageBoxW.restype = ctypes.c_int
+        user32.MessageBoxW(None, text, title, flags)
+        return True
+    except Exception:
+        return False
+
+
+def _prune_crash_logs(directory: Path, keep: int = CRASH_LOG_KEEP) -> None:
+    try:
+        files = sorted(
+            directory.glob("crash_*.log"),
+            key=lambda p: (p.stat().st_mtime_ns, p.name),
+            reverse=True,
+        )
+        for old in files[max(1, int(keep)):]:
+            try:
+                old.unlink(missing_ok=True)
+            except OSError:
+                pass
+    except Exception:
+        pass
+
+
+def _write_crash_file(title: str, text: str) -> Path | None:
+    """先落盘带时间戳崩溃文件（优先工作区 logs/，同时兜底 %LOCALAPPDATA%\\ShopMap\\logs\\；各保留最近 20 份）。"""
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    base_name = f"crash_{stamp}_{os.getpid()}"
+    payload = (
+        f"时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
+        f"版本：{__version__}\n"
+        f"PID：{os.getpid()}\n"
+        f"标题：{title}\n"
+        f"{'-' * 60}\n"
+        f"{text}\n"
+    )
+    dirs: list[Path] = []
+    try:
+        from .settings import log_dir
+        dirs.append(log_dir())
+    except Exception:
+        pass
+    dirs.append(_local_logs_dir())
+
+    seen: set[str] = set()
+    first_saved: Path | None = None
+    for d in dirs:
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+            key = str(d.resolve()).lower()
+        except Exception:
+            continue
+        if key in seen:
+            continue
+        seen.add(key)
+        target = d / f"{base_name}.log"
+        seq = 1
+        while target.exists() and seq < 100:
+            target = d / f"{base_name}_{seq}.log"
+            seq += 1
+        try:
+            target.write_text(payload, encoding="utf-8", errors="replace")
+            if first_saved is None:
+                first_saved = target
+            _prune_crash_logs(d, CRASH_LOG_KEEP)
+        except Exception:
+            continue
+    return first_saved
+
+
+def _fatal(title: str, text: str, *, argv: list[str] | None = None) -> None:
+    saved = _write_crash_file(title, text)
+    display = f"{text}\n\n崩溃日志已保存：{saved}" if saved is not None else text
+    shown = _show_win32_messagebox(title, display, 0x10, argv=argv)
+    if not shown:
+        try:
+            if sys.stderr is not None:
+                sys.stderr.write(f"[{title}] {display}\n")
+                sys.stderr.flush()
+        except Exception:
+            pass
 
 
 def _selftest() -> int:
@@ -717,7 +878,7 @@ def _cli_schedule(argv: list[str]) -> int:
 def _is_app_busy_for_recheck(app) -> bool:
     """只要任一前台步骤/后台工作线程活跃，后台光合复查就让路，避免与扫描/导入/更新抢 dws 锁。"""
     workers = getattr(app, "workers", None)
-    if workers is not None and workers.active():
+    if workers is not None and any(name != "光合自动复查" for name in workers.active()):
         return True
     return bool(
         getattr(getattr(app, "env_step", None), "_busy", False)
@@ -732,51 +893,101 @@ def _is_app_busy_for_recheck(app) -> bool:
     )
 
 
-def main() -> int:
+def _detect_mode(argv: list[str]) -> str:
+    if len(argv) >= 3 and argv[1] == "--apply-update":
+        return "apply-update"
+    for flag in (
+        "--recheck-tmall", "--install-tmall-recheck", "--selftest",
+        "--schedule-batch", "--update", "--import-materials", "--publish", "--gui-run",
+    ):
+        if flag in argv:
+            return flag.lstrip("-")
+    return "gui"
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = list(sys.argv) if argv is None else list(argv)
+    mode = _detect_mode(args)
+    bootstrap_log("entry", mode=mode)
     try:
-        if len(sys.argv) >= 3 and sys.argv[1] == "--apply-update":
+        if len(args) >= 3 and args[1] == "--apply-update":
             from .software_update import apply_update_cli
-            return apply_update_cli(sys.argv[2])
-        if "--recheck-tmall" in sys.argv:
+            return apply_update_cli(args[2])
+        if "--recheck-tmall" in args:
             from .publish.recheck import recheck_pending
             return recheck_pending()
-        if "--install-tmall-recheck" in sys.argv:
+        if "--install-tmall-recheck" in args:
             from .publish.recheck import ensure_task
             ensure_task(resume=True)
             return 0
-        if "--selftest" in sys.argv:
+        if "--selftest" in args:
             return _selftest()
-        if "--schedule-batch" in sys.argv:
-            return _cli_schedule(sys.argv)
-        if "--update" in sys.argv:
-            return _cli_update(sys.argv)
-        if "--import-materials" in sys.argv:
-            return _cli_import(sys.argv)
-        if "--publish" in sys.argv:
-            if "--commit" in sys.argv and "--confirm-public" in sys.argv:
+        if "--schedule-batch" in args:
+            return _cli_schedule(args)
+        if "--update" in args:
+            return _cli_update(args)
+        if "--import-materials" in args:
+            return _cli_import(args)
+        if "--publish" in args:
+            if "--commit" in args and "--confirm-public" in args:
                 from .publish.recheck import ensure_task
                 ensure_task()
-            return _cli_publish(sys.argv)
-        if "--gui-run" in sys.argv:
-            return _gui_run(sys.argv)
-        from .settings import app_dir, chromium_path, work_dir
+            return _cli_publish(args)
+        if "--gui-run" in args:
+            return _gui_run(args)
+        from .settings import work_dir
         work_dir().mkdir(parents=True, exist_ok=True)
         from .process_state import GuiInstance
         instance = GuiInstance()
-        if not instance.acquire_or_restore():
-            return 0
         app = None
+        acquired = False
         try:
+            acquired = bool(instance.acquire_or_restore())
+            if not acquired:
+                if instance.restore_status == "permission_denied":
+                    err_detail = getattr(instance, "last_error", "") or "本地状态目录无读写权限"
+                    bootstrap_log("lock_permission_denied", mode="gui", detail=err_detail[:120])
+                    _show_win32_messagebox(
+                        "一键分发工具无法访问本机状态目录",
+                        f"无法获取本机单实例锁文件（权限不足或被安全软件拦截）：\n{err_detail}\n\n"
+                        "请检查 %LOCALAPPDATA%\\ShopMap 目录权限或安全软件拦截记录后重试。",
+                        0x10,
+                        argv=args,
+                    )
+                    return 1
+                if instance.restore_status == "timeout":
+                    owner = instance.owner_info or {}
+                    old_pid = owner.get("pid")
+                    pid_text = f"（PID: {old_pid}）" if old_pid else "（PID 未知）"
+                    bootstrap_log("lock_busy_timeout", mode="gui", detail=f"owner_pid={old_pid or 'unknown'}")
+                    _show_win32_messagebox(
+                        "一键分发工具已在后台运行",
+                        f"检测到已有「一键分发工具」实例正在后台运行{pid_text}，但未能在 1.8 秒内响应窗口唤醒。\n\n"
+                        "请先点击屏幕右下角系统托盘图标恢复原窗口；\n"
+                        "若托盘无响应，请在任务管理器结束旧进程后再重新打开。",
+                        0x30,
+                        argv=args,
+                    )
+                    return 0
+                bootstrap_log("lock_busy_restore_ok", mode="gui", detail=f"status={instance.restore_status}")
+                return 0
+            bootstrap_log(
+                "lock_reacquired" if instance.restore_status == "reacquired" else "lock_acquired",
+                mode="gui",
+            )
+            from . import ui_mode
             from .app import App
-            from .lifecycle import CloseController
+            from .lifecycle import CloseController, resolve_top_hwnd
             from .publish.recheck import RecheckScheduler, ensure_task, pause_recheck
             app = App()
+            hwnd = resolve_top_hwnd(app)
+            if hwnd:
+                instance.update_hwnd(hwnd)
+            bootstrap_log("app_ready", mode="gui", detail=f"hwnd={hwnd}")
             try:
                 ensure_task(resume=True, state=instance.state)
             except (OSError, RuntimeError) as exc:
-                from tkinter import messagebox
-                app._ui(lambda message=str(exc): messagebox.showwarning(
-                    "光合自动复查未启用", message, parent=app))
+                app._ui(lambda message=str(exc): ui_mode.warn(app, "光合自动复查未启用", message))
             scheduler = RecheckScheduler(
                 state=instance.state,
                 workers=app.workers,
@@ -790,16 +1001,37 @@ def main() -> int:
                 app, instance, pause=do_pause_recheck,
                 idle=instance.state.recheck_idle,
                 recheck_scheduler=scheduler)
+            bootstrap_log(
+                "tray_ready",
+                mode="gui",
+                detail=f"tray={'ok' if app.close_controller.tray is not None else 'fallback'}",
+            )
+            bootstrap_log("mainloop_enter", mode="gui")
             app.mainloop()
         finally:
-            if app is not None and app.close_controller is not None:
-                app.close_controller.dispose()
-            instance.close()
+            try:
+                if app is not None:
+                    if getattr(app, "close_controller", None) is not None:
+                        app.close_controller.dispose()
+                    elif getattr(app, "recheck_scheduler", None) is not None:
+                        app.recheck_scheduler.dispose()
+            finally:
+                instance.close()
+            if acquired:
+                bootstrap_log("clean_exit", mode="gui")
         return 0
-    except Exception as exc:  # noqa: BLE001
-        from . import diag
+    except BaseException as exc:  # noqa: BLE001
+        if isinstance(exc, (SystemExit, KeyboardInterrupt)):
+            raise
+        bootstrap_log("fatal_error", mode=mode, detail=f"{type(exc).__name__}: {str(exc)[:120]}")
         tb = traceback.format_exc()
-        _fatal("启动失败", f"{type(exc).__name__}: {exc}\n\n{tb[-1200:]}\n\n{diag.report_hint('程序启动或运行', exc)}")
+        hint = ""
+        try:
+            from . import diag
+            hint = f"\n\n{diag.report_hint('程序启动或运行', exc)}"
+        except Exception:
+            pass
+        _fatal("启动失败", f"{type(exc).__name__}: {exc}\n\n{tb[-1200:]}{hint}", argv=args)
         return 1
 
 

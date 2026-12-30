@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 # Windows：子进程一律不给它开控制台窗口。
@@ -91,25 +92,65 @@ def app_dir() -> Path:
     return Path(__file__).resolve().parent.parent
 
 
+_WORK_DIR_LOCK = threading.Lock()
+_WORK_DIR_CACHE: dict[tuple[str, str], Path] = {}
+
+
+def reset_work_dir_cache() -> None:
+    """清空 work_dir() 进程内缓存（供测试或环境切换后调用）。"""
+    with _WORK_DIR_LOCK:
+        _WORK_DIR_CACHE.clear()
+
+
 def _writable(p: Path) -> bool:
+    probe_path: Path | None = None
     try:
         p.mkdir(parents=True, exist_ok=True)
         # 多个下载线程/程序实例可同时探测目录，不共享同一个临时文件。
-        with tempfile.NamedTemporaryFile(dir=p, prefix=".write_test-") as probe:
+        with tempfile.NamedTemporaryFile(dir=p, prefix=".write_test-", delete=False) as probe:
+            probe_path = Path(probe.name)
             probe.write(b"x")
-        return True
     except Exception:
+        if probe_path is not None:
+            try:
+                probe_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         return False
+    # 360 等杀软实时扫描可能短暂占用新创建的探测文件，删除遇 PermissionError 短重试 3 次。
+    for attempt in range(3):
+        try:
+            probe_path.unlink(missing_ok=True)
+            break
+        except PermissionError:
+            if attempt < 2:
+                time.sleep(0.04)
+        except OSError:
+            break
+    return True
 
 
 def work_dir() -> Path:
-    """可写的工作目录：优先 exe 旁，其次 %LOCALAPPDATA%\\ShopMapUpdater。"""
-    cand = app_dir() / "data"
-    if _writable(cand):
-        return cand
-    fallback = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "ShopMapUpdater" / "data"
-    fallback.mkdir(parents=True, exist_ok=True)
-    return fallback
+    """可写的工作目录：优先 exe 旁，其次 %LOCALAPPDATA%\\ShopMapUpdater（进程内按基路径串行缓存）。"""
+    base_app = app_dir()
+    local_env = os.environ.get("LOCALAPPDATA", "")
+    key = (str(base_app), local_env)
+    with _WORK_DIR_LOCK:
+        cached = _WORK_DIR_CACHE.get(key)
+        if cached is not None:
+            return cached
+        cand = base_app / "data"
+        if _writable(cand):
+            chosen = cand
+        else:
+            fallback = Path(local_env or str(Path.home())) / "ShopMapUpdater" / "data"
+            fallback.mkdir(parents=True, exist_ok=True)
+            chosen = fallback
+        _WORK_DIR_CACHE[key] = chosen
+        return chosen
+
+
+work_dir.cache_clear = reset_work_dir_cache  # type: ignore[attr-defined]
 
 
 def log_dir() -> Path:
@@ -119,39 +160,55 @@ def log_dir() -> Path:
 
 
 def _load_settings() -> dict:
-    p = app_dir() / "settings.json"
-    if not p.is_file():
-        return {}
     try:
-        return json.loads(p.read_text(encoding="utf-8"))
+        p = app_dir() / "settings.json"
+        if not p.is_file():
+            return {}
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
     except Exception:
         return {}
+
+
+def _str_setting(src: dict, key: str, default: str = "") -> str:
+    val = src.get(key)
+    return val if isinstance(val, str) and val.strip() else default
+
+
+def _load_update_mirror(settings_dict: dict | None = None) -> str:
+    src = settings_dict if isinstance(settings_dict, dict) else {}
+    mirror = src.get("update_mirror", "")
+    if isinstance(mirror, str) and mirror.strip():
+        return mirror.strip()
+    try:
+        return (app_dir() / "office-update-source.txt").read_text(encoding="utf-8-sig").strip()
+    except (OSError, UnicodeDecodeError):
+        return ""
 
 
 _SETTINGS = _load_settings()
 
 # 办公室安装会单独记录 UNC 路径，不改写业务配置。
-UPDATE_MIRROR = _SETTINGS.get("update_mirror", "")
-if not UPDATE_MIRROR:
-    try:
-        UPDATE_MIRROR = (app_dir() / "office-update-source.txt").read_text(encoding="utf-8-sig").strip()
-    except FileNotFoundError:
-        pass
+UPDATE_MIRROR = _load_update_mirror(_SETTINGS)
 
-BASE_ID = _SETTINGS.get("base_id", DEFAULT_BASE_ID)
-MAP_TABLE_ID = _SETTINGS.get("map_table_id", DEFAULT_MAP_TABLE_ID)
-MAIN_TABLE_ID = _SETTINGS.get("main_table_id", DEFAULT_MAIN_TABLE_ID)
-VIEW_ID = _SETTINGS.get("view_id", "qvGDAH2")
+BASE_ID = _str_setting(_SETTINGS, "base_id", DEFAULT_BASE_ID)
+MAP_TABLE_ID = _str_setting(_SETTINGS, "map_table_id", DEFAULT_MAP_TABLE_ID)
+MAIN_TABLE_ID = _str_setting(_SETTINGS, "main_table_id", DEFAULT_MAIN_TABLE_ID)
+VIEW_ID = _str_setting(_SETTINGS, "view_id", "qvGDAH2")
 MAP_FIELD = dict(DEFAULT_MAP_FIELD)
-MAP_FIELD.update(_SETTINGS.get("map_field", {}))
+if isinstance(_SETTINGS.get("map_field"), dict):
+    MAP_FIELD.update(_SETTINGS["map_field"])
 MAIN_FIELD = dict(DEFAULT_MAIN_FIELD)
-MAIN_FIELD.update(_SETTINGS.get("main_field", {}))
+if isinstance(_SETTINGS.get("main_field"), dict):
+    MAIN_FIELD.update(_SETTINGS["main_field"])
 PLATFORM_FIELD = {k: dict(v) for k, v in DEFAULT_PLATFORM_FIELD.items()}
-for _k, _v in (_SETTINGS.get("platform_field") or {}).items():
-    PLATFORM_FIELD.setdefault(_k, {}).update(_v)
+if isinstance(_SETTINGS.get("platform_field"), dict):
+    for _k, _v in _SETTINGS["platform_field"].items():
+        if isinstance(_v, dict):
+            PLATFORM_FIELD.setdefault(_k, {}).update(_v)
 
 # 淘宝源表：可用 settings.json 指定；否则用界面里选的（存到 state.json）
-DEFAULT_TAOBAO_XLSX = _SETTINGS.get("taobao_xlsx", "")
+DEFAULT_TAOBAO_XLSX = _str_setting(_SETTINGS, "taobao_xlsx", "")
 
 DISABLED_PLATFORMS = {"xiaohongshu"}
 # 封禁原因会显示在发布清单和日志里，说清楚是「主动停用」而不是「出错」
@@ -298,8 +355,9 @@ def mpau_dir() -> Path:
     最后一条覆盖"exe 放在 03 项目根目录、mpau 是它的兄弟目录"这种部署。
     """
     cands: list[Path] = []
-    if _SETTINGS.get("mpau_dir"):
-        cands.append(Path(_SETTINGS["mpau_dir"]))
+    cfg_mpau = _str_setting(_SETTINGS, "mpau_dir")
+    if cfg_mpau:
+        cands.append(Path(cfg_mpau))
     if os.environ.get("MPAU_DIR"):
         cands.append(Path(os.environ["MPAU_DIR"]))
     cands.append(app_dir() / "multi-platform-auto-upload")
@@ -332,8 +390,9 @@ def mpau_cookie(platform: str, account: str = "main") -> Path:
 def ffmpeg_exe() -> Path:
     """ffmpeg（抖店/小红书上传大视频前压 1080p 用）。"""
     cands = [app_dir() / "bin" / "ffmpeg.exe", app_dir().parent / "bin" / "ffmpeg.exe"]
-    if _SETTINGS.get("ffmpeg"):
-        cands.insert(0, Path(_SETTINGS["ffmpeg"]))
+    cfg_ff = _str_setting(_SETTINGS, "ffmpeg")
+    if cfg_ff:
+        cands.insert(0, Path(cfg_ff))
     return _first_existing(cands)
 
 

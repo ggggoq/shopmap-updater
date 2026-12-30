@@ -27,7 +27,8 @@ TAOBAO_SOURCE_HINT = (
 
 def _load_state() -> dict:
     try:
-        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
     except Exception:
         return {}
 
@@ -262,7 +263,16 @@ class MapStep:
             self.q.put(("log", f"明细日志：{log_dir() / 'product_map_update.log'}", "dim"))
             self.q.put(("adds", (len(rep["adds"]), dry)))
             self.q.put(("done", rep))
-        except Exception as exc:  # noqa: BLE001
+        except BaseException as exc:  # noqa: BLE001
+            from .lifecycle import WorkStopped
+            if isinstance(exc, WorkStopped):
+                if not self.app.workers.stop.is_set():
+                    msg = "后台任务已中断，部分操作结果待核对（请勿盲目重复提交）"
+                    self.q.put(("log", f"⚠ {msg}", "no"))
+                    self.q.put(("error", RuntimeError(msg)))
+                raise
+            if not isinstance(exc, Exception):
+                raise
             self.q.put(("log", f"❌ {type(exc).__name__}: {exc}", "no"))
             self.q.put(("error", exc))
 

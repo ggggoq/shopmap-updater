@@ -390,6 +390,7 @@ class EnvStep:
 
     # ---- 失败必须看得见：只写日志等于没提示 ----
     def _fail(self, title: str, err, what: str) -> None:
+        self.app.status_done(title)
         what += "\n" + diag.report_hint(title, err)
         self.log.line(f"❌ {title}：{err}", "no")
         m = T.Modal(self.app, 560, 300, title=title)
@@ -442,9 +443,19 @@ class EnvStep:
         self.table_test_btn.set_text("正在读表…")
 
         def work():
+            from .lifecycle import WorkStopped
             try:
                 message = env_check.test_table_connection()
                 ok = True
+            except WorkStopped:
+                if not self.app.workers.stop.is_set():
+                    msg = "后台任务已中断，部分操作结果待核对（请勿盲目重复提交）"
+                    def recover():
+                        self.table_test_btn.state(["!disabled"])
+                        self.table_test_btn.set_text("测试钉钉读表")
+                        self.log.line(f"⚠ {msg}", "no")
+                    self.app._ui(recover)
+                raise
             except Exception as exc:
                 message = f"读表测试失败：{exc}\n\n{diag.report_hint('钉钉主表 · 只读测试', exc)}"
                 ok = False
@@ -458,7 +469,10 @@ class EnvStep:
                 else:
                     ui.error(self.app, "钉钉主表 · 只读测试", message)
             self.app._ui(finish)
-        self.app.workers.start(work, name="测试钉钉读表")
+        thread = self.app.workers.start(work, name="测试钉钉读表")
+        if thread is None:
+            self.table_test_btn.state(["!disabled"])
+            self.table_test_btn.set_text("测试钉钉读表")
 
     def recheck(self) -> None:
         if self._busy:
@@ -469,71 +483,103 @@ class EnvStep:
         self.btn_next.state(["disabled"])
 
         def work():
+            from .lifecycle import WorkStopped
+            finished = False
+            interrupted = False
             try:
-                snap, err = env_check.snapshot(), None
-            except Exception as exc:  # noqa: BLE001
-                snap, err = None, exc
+                try:
+                    snap, err = env_check.snapshot(), None
+                except Exception as exc:  # noqa: BLE001
+                    snap, err = None, exc
 
-            def apply_snap():
-                if err is not None:
-                    self._busy = False
-                    self.btn_next.set_text("环境没问题，下一步 →")
-                    self.btn_next.state(["!disabled"])
-                    self.app.status_done("自检失败")
-                    self.log.line(f"✘ 自检失败：{err}\n{diag.report_hint('环境自检', err)}", "no")
+                def apply_snap():
+                    if err is not None:
+                        self._busy = False
+                        self.btn_next.set_text("环境没问题，下一步 →")
+                        self.btn_next.state(["!disabled"])
+                        self.app.status_done("自检失败")
+                        self.log.line(f"✘ 自检失败：{err}\n{diag.report_hint('环境自检', err)}", "no")
+                        return
+                    self._snap = snap
+                    if ui.is_headless():
+                        self._busy = False
+                        self.btn_next.set_text("环境没问题，下一步 →")
+                        self.btn_next.state(["!disabled"])
+                        self.render()
+                        self.app.status_done("自检完成")
+                    else:
+                        self._tmall_detail = "正在校验光合登录态…"
+                        self.render()
+                        self.app.status("正在校验光合登录态…")
+
+                self.app._ui(apply_snap)
+                if err is not None or ui.is_headless():
+                    finished = True
                     return
-                self._snap = snap
-                if ui.is_headless():
+                checkpoint()
+
+                by = {name: ok for name, ok, _detail, _must in snap.get("items", [])}
+                if not by.get("mpau", False):
+                    tmall_ok, tmall_detail = False, "mpau 无法启动，请查看「mpau 上传器」的报错"
+                elif not by.get("光合登录文件", False):
+                    tmall_ok, tmall_detail = False, "缺少登录文件"
+                else:
+                    try:
+                        r = env_check.check_tmall(retries=1)
+                        tmall_ok = bool(r.get("ok"))
+                        tmall_detail = ("已登录 · 校验通过" if tmall_ok
+                                        else (r.get("out") or "校验未通过，请重新扫码")[-120:])
+                    except Exception as exc:  # noqa: BLE001
+                        tmall_ok, tmall_detail = False, f"校验异常：{exc}"[:60]
+
+                def apply_tmall():
                     self._busy = False
+                    self._tmall_ok = tmall_ok
+                    self._tmall_detail = tmall_detail
                     self.btn_next.set_text("环境没问题，下一步 →")
                     self.btn_next.state(["!disabled"])
                     self.render()
                     self.app.status_done("自检完成")
-                else:
-                    self._tmall_detail = "正在校验光合登录态…"
-                    self.render()
-                    self.app.status("正在校验光合登录态…")
 
-            self.app._ui(apply_snap)
-            if err is not None or ui.is_headless():
-                return
-            checkpoint()
+                self.app._ui(apply_tmall)
+                finished = True
+            except WorkStopped:
+                interrupted = True
+                raise
+            finally:
+                if not finished:
+                    def reset_busy(was_interrupted=interrupted):
+                        self._busy = False
+                        self.btn_next.set_text("环境没问题，下一步 →")
+                        self.btn_next.state(["!disabled"])
+                        if was_interrupted and not self.app.workers.stop.is_set():
+                            self.log.line("⚠ 环境自检已中断，可点击【重新自检】重试", "no")
+                        self.app.status_done("环境自检已中断" if was_interrupted else "自检已中止")
+                    self.app._ui(reset_busy)
 
-            by = {name: ok for name, ok, _detail, _must in snap.get("items", [])}
-            if not by.get("mpau", False):
-                tmall_ok, tmall_detail = False, "mpau 无法启动，请查看「mpau 上传器」的报错"
-            elif not by.get("光合登录文件", False):
-                tmall_ok, tmall_detail = False, "缺少登录文件"
-            else:
-                try:
-                    r = env_check.check_tmall(retries=1)
-                    tmall_ok = bool(r.get("ok"))
-                    tmall_detail = ("已登录 · 校验通过" if tmall_ok
-                                    else (r.get("out") or "校验未通过，请重新扫码")[-120:])
-                except Exception as exc:  # noqa: BLE001
-                    tmall_ok, tmall_detail = False, f"校验异常：{exc}"[:60]
-
-            def apply_tmall():
-                self._busy = False
-                self._tmall_ok = tmall_ok
-                self._tmall_detail = tmall_detail
-                self.btn_next.set_text("环境没问题，下一步 →")
-                self.btn_next.state(["!disabled"])
-                self.render()
-                self.app.status_done("自检完成")
-
-            self.app._ui(apply_tmall)
-
-        self.app.workers.start(work, name="环境自检")
+        thread = self.app.workers.start(work, name="环境自检")
+        if thread is None:
+            self._busy = False
+            self.btn_next.set_text("环境没问题，下一步 →")
+            self.btn_next.state(["!disabled"])
+            self.app.status_done("已取消自检")
 
     def login_douyin(self) -> None:
         self.app.status("正在打开抖店登录窗口（浏览器启动约 5~10 秒）…")
         self.log.line("正在打开抖店登录窗口…", "dim")
 
         def work():
+            from .lifecycle import WorkStopped
             try:
                 r = env_check.login_douyin(
                     log=lambda m: self.app._ui(lambda msg=m: self.log.line(str(msg), "dim")))
+            except WorkStopped:
+                if not self.app.workers.stop.is_set():
+                    def on_stop():
+                        self.log.line("⚠ 抖店扫码登录已中断，可重新点击登录", "no")
+                        self.app.status_done("抖店扫码登录已中断")
+                    self.app._ui(on_stop)
+                raise
             except Exception as exc:  # noqa: BLE001
                 self.app._ui(lambda e=exc: self._fail(
                     "抖店扫码登录失败", e,
@@ -557,16 +603,26 @@ class EnvStep:
 
             self.app._ui(apply)
 
-        self.app.workers.start(work, name="抖店扫码登录")
+        thread = self.app.workers.start(work, name="抖店扫码登录")
+        if thread is None:
+            self.app.status_done("已取消抖店登录")
 
     def install_browser(self) -> None:
         self.app.status("正在准备浏览器运行时（Chromium）…")
         self.log.line("正在准备浏览器运行时…", "dim")
 
         def work():
+            from .lifecycle import WorkStopped
             try:
                 ok = env_check.install_browser(
                     log=lambda m: self.app._ui(lambda msg=m: self.log.line(str(msg), "dim")))
+            except WorkStopped:
+                if not self.app.workers.stop.is_set():
+                    def on_stop():
+                        self.log.line("⚠ 准备浏览器已中断，可稍后重试", "no")
+                        self.app.status_done("准备浏览器已中断")
+                    self.app._ui(on_stop)
+                raise
             except Exception as exc:  # noqa: BLE001
                 self.app._ui(lambda e=exc: self._fail("准备浏览器失败", e,
                                                      "安装包已带 Chromium；若被删掉，"
@@ -575,7 +631,9 @@ class EnvStep:
             self.app._ui(lambda: (self.app.status_done("浏览器准备完成" if ok else "浏览器准备失败"),
                                   self.recheck()))
 
-        self.app.workers.start(work, name="准备浏览器")
+        thread = self.app.workers.start(work, name="准备浏览器")
+        if thread is None:
+            self.app.status_done("已取消准备浏览器")
 
     def login_tmall(self) -> None:
         self.app.status("正在打开光合登录窗口，请在浏览器里扫码…")
@@ -583,11 +641,21 @@ class EnvStep:
         self.render()
 
         def work():
+            from .lifecycle import WorkStopped
             ok, detail = False, ""
             try:
                 r = env_check.login_tmall()
                 ok = bool(r.get("ok")) if isinstance(r, dict) else True
                 detail = "已登录 · 刚刚校验通过" if ok else str((r or {}).get("out", ""))[-120:]
+            except WorkStopped:
+                if not self.app.workers.stop.is_set():
+                    def on_stop():
+                        self._tmall_detail = "扫码登录已中断，请重试"
+                        self.render()
+                        self.log.line("⚠ 光合扫码登录已中断，可重新点击登录", "no")
+                        self.app.status_done("光合扫码登录已中断")
+                    self.app._ui(on_stop)
+                raise
             except Exception as exc:  # noqa: BLE001
                 detail = f"{type(exc).__name__}: {exc}；{diag.report_hint('光合登录', exc)}"
 
@@ -598,7 +666,11 @@ class EnvStep:
                 self.app.status_done("光合登录成功" if ok else "光合登录失败")
             self.app._ui(apply)
 
-        self.app.workers.start(work, name="光合扫码登录")
+        thread = self.app.workers.start(work, name="光合扫码登录")
+        if thread is None:
+            self._tmall_detail = "未启动光合扫码登录"
+            self.render()
+            self.app.status_done("已取消光合登录")
 
     def next_step(self) -> None:
         if self.app.plat.get("tmall") and not self._tmall_ok:
@@ -714,6 +786,7 @@ class App(tk.Tk):
         self.plat = {"tmall": True, "douyin": True}
         self._uiq: "queue.Queue" = queue.Queue()
         self._foot_busy = False
+        self._hidden_notices: list[tuple[str, str]] = []
 
         self.rail = Rail(self, self._nav_click)
         self.rail.place(x=0, y=0, width=212, relheight=1)
@@ -881,8 +954,8 @@ class App(tk.Tk):
 
     def status_done(self, text: str = "完成", *, hold: int = 2500) -> None:
         def apply():
-            self.foot.set(text, 100)
             self._foot_busy = False
+            self.foot.set(text, 100)
             self.after(hold, self.status_idle)
         self._ui(apply)
 
@@ -895,8 +968,35 @@ class App(tk.Tk):
         except Exception:
             pass
 
+    def queue_hidden_notice(self, title: str, text: str) -> None:
+        if not hasattr(self, "_hidden_notices"):
+            self._hidden_notices = []
+        if len(self._hidden_notices) >= 10:
+            self._hidden_notices.pop(0)
+        self._hidden_notices.append((title, text))
+
+    def flush_hidden_notices(self) -> None:
+        notices = getattr(self, "_hidden_notices", None)
+        if not notices:
+            return
+        pending = list(notices)
+        notices.clear()
+        for title, text in pending:
+            first_line = str(text).strip().splitlines()[0] if str(text).strip() else ""
+            try:
+                self.env_step.log.line(f"⚠ 后台提示 [{title}]：{first_line[:200]}", "no")
+            except Exception:
+                pass
+        last_title, _ = pending[-1]
+        self.toast(f"后台期间有 {len(pending)} 条提示（{last_title}），详见日志")
+
     def report_callback_exception(self, exc_type, exc, tb):
-        ui.error(self, "界面操作失败", diag.body(exc, "界面操作失败"))
+        msg = diag.body(exc, "界面操作失败")
+        if ui.is_hidden(self):
+            runlog.record("界面异常", f"隐藏态拦截回调异常：{type(exc).__name__}: {exc}")
+            self.queue_hidden_notice("界面操作失败", msg)
+            return
+        ui.error(self, "界面操作失败", msg)
 
     def _ui(self, fn) -> None:
         if self.workers.stop.is_set():

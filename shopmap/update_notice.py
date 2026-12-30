@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import atexit
+import os
 import sys
 import threading
 import tkinter as tk
@@ -10,6 +11,10 @@ from tkinter import ttk
 from . import software_update as update
 from . import theme as T
 from . import ui_mode
+
+
+def _force_exit(code: int = 0) -> None:
+    os._exit(code)
 
 
 class UpdateNotice:
@@ -131,8 +136,13 @@ class UpdateNotice:
 
     def run(self, operation, completed, *, daemon=True):
         def worker():
+            from .lifecycle import WorkStopped
             try:
                 result = operation()
+            except WorkStopped:
+                if not self.app.workers.stop.is_set():
+                    self.app._ui(lambda: self.failed("更新任务已中断，请稍后重试。"))
+                raise
             except Exception as exc:
                 self.app._ui(lambda msg=str(exc): self.failed(msg))
             else:
@@ -203,20 +213,68 @@ class UpdateNotice:
 
     def install(self):
         a = self.app
-        if (a.workers.stop.is_set() or a.workers.active()
-                or a._foot_busy or a.env_step._busy or a.tab_map.running or a.tab_import.running or a.sched_step._busy
-                or a.review_step.saving or a.review_step._loading or a.review_step._changed()
-                or a.tab_publish.running or a.tab_publish._loading or a.grab_current()):
-            self.state = "ready"
+        from .owned_process import pending_errors
+
+        def _reject_pending(errors):
+            detail = "；".join(errors)[:100]
+            self.state = "error"
+            self.error = f"后台外部进程清理未确认，暂不可更新重启（请先通过关闭窗口重试后台清理）：{detail}"
+            self.visible = True
             self.render()
+
+        pending_cleanup = pending_errors()
+        if pending_cleanup:
+            _reject_pending(pending_cleanup)
             return
+
+        workers = a.workers
+        freeze_fn = getattr(workers, "freeze_admission", None)
+        unfreeze_fn = getattr(workers, "unfreeze_admission", None)
+        froze = False
+        if callable(freeze_fn):
+            if not freeze_fn():
+                self.state = "ready"
+                self.render()
+                return
+            froze = True
+        launched = False
         try:
-            update.launch_update(self.release, self.package)
-        except Exception as exc:
-            self.package = None
-            self.failed(str(exc))
-            return
-        self.package = None  # 临时文件已交给独立安装进程
-        if a.close_controller is not None:
-            a.close_controller.dispose()
-        a.destroy()
+            if (workers.stop.is_set() or workers.active()
+                    or a._foot_busy or a.env_step._busy or a.tab_map.running or a.tab_import.running or a.sched_step._busy
+                    or a.review_step.saving or a.review_step._loading or a.review_step._changed()
+                    or a.tab_publish.running or a.tab_publish._loading or a.grab_current()):
+                self.state = "ready"
+                self.render()
+                return
+
+            # 新工作线程已冻结且所有工作线程确认归零后，紧邻 launch_update() 前做最终清理门禁复查
+            pending_cleanup = pending_errors()
+            if pending_cleanup:
+                _reject_pending(pending_cleanup)
+                return
+
+            try:
+                update.launch_update(self.release, self.package)
+            except Exception as exc:
+                self.package = None
+                self.failed(str(exc))
+                return
+            launched = True
+            froze = False  # 已进入不可逆更新退出流程，保持准入冻结
+            self.package = None  # 临时文件已交给独立安装进程
+        finally:
+            if not launched and froze and callable(unfreeze_fn):
+                unfreeze_fn()
+
+        # 更新助手已启动：保持 Workers 冻结，嵌套 try/finally 确保 dispose 异常仍必执行 destroy，
+        # 若 destroy 也失败则走确定性退出兜底钩子，绝不滞留冻结旧进程。
+        try:
+            if a.close_controller is not None:
+                a.close_controller.dispose()
+        except Exception:
+            pass
+        finally:
+            try:
+                a.destroy()
+            except Exception:
+                _force_exit(0)

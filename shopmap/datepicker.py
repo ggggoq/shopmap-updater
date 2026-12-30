@@ -78,7 +78,9 @@ class DatePicker:
 
     # ---------- 绘制 ----------
     def _draw(self) -> None:
-        cv = self.cv
+        cv = getattr(self, "cv", None)
+        if not T._alive(cv):
+            return
         cv.delete("all")
         W, H = 286, 342
         T.round_rect(cv, 0, 0, W - 1, H - 1, 16, fill=T.CARD, outline=T.LINE)
@@ -144,11 +146,22 @@ class DatePicker:
         self.close()
 
     def close(self) -> None:
-        try:
-            self.top.grab_release()
-        except Exception:
-            pass
-        try:
-            self.top.destroy()
-        except Exception:
-            pass
+        top = getattr(self, "top", None)
+        self.top = None
+        if top is not None:
+            try:
+                top.grab_release()
+            except Exception:
+                pass
+            try:
+                top.withdraw()
+            except Exception:
+                pass
+            try:
+                top.destroy()
+            except Exception:
+                pass
+        self.cv = None
+        self._over = None
+        self._hits = []
+        self.var = None

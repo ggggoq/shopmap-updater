@@ -9,8 +9,8 @@ from __future__ import annotations
 
 import sys
 import tkinter as tk
-from functools import lru_cache
 from pathlib import Path
+import weakref
 
 # ---------- 色板（与 Demo :root 完全一致） ----------
 BG = "#F5F6FA"
@@ -86,15 +86,38 @@ def _mix(c1: str, c2: str, t: float) -> str:
     return "#%02X%02X%02X" % tuple(int(round(a[i] + (b[i] - a[i]) * t)) for i in range(3))
 
 
+_MEASURE_CACHE_MAX = 4096
+_MEASURE_CACHE: "weakref.WeakKeyDictionary[tk.Misc, dict[tuple[str, object], int]]" = weakref.WeakKeyDictionary()
+
+
 def text_w(text: str, font) -> int:
     root = tk._get_default_root("measure text")
-    return _measure(root.tk, text, font)
+    return _measure(root, text, font)
 
 
-@lru_cache(maxsize=4096)
-def _measure(interpreter, text, font):
-    # 本界面的字体按像素指定。按 Tk 实例缓存，避免每截掉一个字就创建/销毁一个命名字体。
-    return int(interpreter.call("font", "measure", font, text))
+def _measure(owner, text, font) -> int:
+    # 本界面的字体按像素指定。按 Tk 根对象弱键缓存，销毁即整表释放，绝不强引用 tkapp。
+    if isinstance(owner, tk.Misc):
+        cache = _MEASURE_CACHE.get(owner)
+        if cache is None:
+            cache = {}
+            _MEASURE_CACHE[owner] = cache
+        key = (text, font)
+        try:
+            hit = cache.get(key)
+        except TypeError:
+            hit = None
+            key = None
+        if hit is not None:
+            return hit
+        val = int(owner.tk.call("font", "measure", font, text))
+        if key is not None:
+            if len(cache) >= _MEASURE_CACHE_MAX:
+                cache.clear()
+            cache[key] = val
+        return val
+    # 若直接传入不支持 weakref 的底层 _tkinter.tkapp，绝不挂到模块级强引用缓存。
+    return int(owner.call("font", "measure", font, text))
 
 
 def icon_path() -> "Path | None":
@@ -107,32 +130,78 @@ def icon_path() -> "Path | None":
 
 
 def apply_icon(win) -> None:
-    p = icon_path()
-    if p:
-        try:
-            win.iconbitmap(str(p))
-        except Exception:
-            pass
+    try:
+        p = icon_path()
+    except Exception:
+        return
+    if p is None:
+        return
+    icon_str = str(p)
+    try:
+        win.iconbitmap(icon_str)
+    except Exception:
+        pass
     try:
         if not getattr(win, "_icon_watch", False):
             win._icon_watch = True
+            win._icon_watch_job = None
+            try:
+                win_ref = weakref.ref(win)
+            except TypeError:
+                return
+
+            def cancel_watch(e=None):
+                w = win_ref()
+                if w is None:
+                    return
+                if e is not None and getattr(e, "widget", None) is not w:
+                    return
+                job = getattr(w, "_icon_watch_job", None)
+                w._icon_watch_job = None
+                if job is not None and hasattr(w, "after_cancel"):
+                    try:
+                        w.after_cancel(job)
+                    except Exception:
+                        pass
+
+            if hasattr(win, "bind"):
+                try:
+                    win.bind("<Destroy>", cancel_watch, add="+")
+                except Exception:
+                    pass
 
             def tick():
+                w = win_ref()
+                if w is None:
+                    return
+                w._icon_watch_job = None
+                if not _alive(w):
+                    return
                 try:
-                    for child in win.winfo_children():
-                        if isinstance(child, tk.Toplevel):
-                            try:
-                                child.iconbitmap(str(p))
-                            except Exception:
-                                pass
+                    for child in w.winfo_children():
+                        if not isinstance(child, tk.Toplevel) or not _alive(child):
+                            continue
+                        try:
+                            if child.overrideredirect():
+                                continue
+                        except Exception:
+                            continue
+                        if getattr(child, "_icon_applied", False):
+                            continue
+                        try:
+                            child.iconbitmap(icon_str)
+                            child._icon_applied = True
+                        except Exception:
+                            pass
                 except Exception:
                     pass
-                try:
-                    win.after(1500, tick)
-                except Exception:
-                    pass
+                if _alive(w):
+                    try:
+                        w._icon_watch_job = w.after(1500, tick)
+                    except Exception:
+                        w._icon_watch_job = None
 
-            win.after(500, tick)
+            win._icon_watch_job = win.after(500, tick)
     except Exception:
         pass
 
@@ -163,12 +232,12 @@ def round_rect(cv: tk.Canvas, x1, y1, x2, y2, r, **kw):
 
 
 def _alive(widget) -> bool:
-    """安全判断 Tk 组件是否仍存活（销毁途中 winfo_exists 可能返回 0 或抛 TclError）。"""
+    """安全判断 Tk 组件是否仍存活（销毁途中 winfo_exists 可能返回 0 或抛 TclError/RuntimeError）。"""
     if widget is None:
         return False
     try:
         return bool(widget.winfo_exists())
-    except tk.TclError:
+    except (tk.TclError, RuntimeError, AttributeError):
         return False
 
 
@@ -246,15 +315,23 @@ class Card(tk.Frame):
             round_rect(self._cv, 0, 0, w - 1, h - 1, self._r, fill=self._fill,
                        outline=self._border, tags=("shape",))
             self._cv.tag_lower("shape")
-            if self._win is None:
+            if self._win is None or not _alive(self.body):
                 return
             p = self._pad + 1
             self._cv.coords(self._win, p, p)
             # 卡片外框正好 w×h，内容区 = w-2 / h-2（1px 边框）
             self._cv.itemconfigure(self._win, width=max(1, w - 2 * p),
                                    height=max(1, h - 2 * p))
-        except tk.TclError:
+        except (tk.TclError, RuntimeError):
             return
+
+    def destroy(self):
+        try:
+            super().destroy()
+        finally:
+            self._cv = None
+            self.body = None
+            self._win = None
 
 
 # ---------------------------------------------------------------- 按钮
@@ -937,6 +1014,17 @@ class ListHead(tk.Canvas):
 
 
 # ---------------------------------------------------------------- 滚动容器
+_VSCROLL_INSTANCES: "weakref.WeakSet[VScroll]" = weakref.WeakSet()
+
+
+def _dispatch_vscroll_wheel(e):
+    for inst in list(_VSCROLL_INSTANCES):
+        if _alive(inst) and _alive(getattr(inst, "canvas", None)):
+            inst._wheel_any(e)
+        else:
+            _VSCROLL_INSTANCES.discard(inst)
+
+
 class VScroll(tk.Frame):
     """Canvas + 内层 Frame 的竖向滚动区；内容不满时不画滚动条（与浏览器一致）。"""
 
@@ -955,16 +1043,41 @@ class VScroll(tk.Frame):
         self._track_job = None
         self._track.bind("<Button-1>", self._track_click)
         self._track.bind("<B1-Motion>", self._track_click)
-        # 滚轮：行里全是 Label/Entry/Text 等子控件，事件不会落到 canvas 上，
-        # 所以用全局绑定 + 指针命中判断（多个滚动区各管各的区域）。
-        self.canvas.bind_all("<MouseWheel>", self._wheel_any, add="+")
+        # 滚轮：按根窗口仅注册一次全局分发器 + WeakSet 管理实例，避免反复创建/销毁泄漏回调。
+        _VSCROLL_INSTANCES.add(self)
+        self._ensure_wheel_dispatcher()
+        self.bind("<Destroy>", self._on_destroy_event, add="+")
 
-    def _on_cfg(self, e):
-        if not (_alive(self) and _alive(self.canvas)):
+    def _ensure_wheel_dispatcher(self):
+        try:
+            root = self._root()
+        except Exception:
+            return
+        if getattr(root, "_vscroll_wheel_bound", False):
+            return
+        try:
+            root.bind_all("<MouseWheel>", _dispatch_vscroll_wheel, add="+")
+            root._vscroll_wheel_bound = True
+        except Exception:
+            pass
+
+    def _on_destroy_event(self, e=None):
+        if e is not None and getattr(e, "widget", None) is not self:
+            return
+        _VSCROLL_INSTANCES.discard(self)
+        if self._track_job:
+            try:
+                self.after_cancel(self._track_job)
+            except Exception:
+                pass
+            self._track_job = None
+
+    def _on_cfg(self, e=None):
+        if e is None or not (_alive(self) and _alive(self.canvas) and _alive(self.inner)):
             return
         try:
             self.canvas.itemconfigure(self._win, width=e.width)
-        except tk.TclError:
+        except (tk.TclError, RuntimeError, AttributeError):
             return
         self._sync()
 
@@ -979,12 +1092,28 @@ class VScroll(tk.Frame):
         if not self._track_job:
             try:
                 self._track_job = self.after_idle(self._after_sync)
-            except tk.TclError:
+            except (tk.TclError, RuntimeError):
                 self._track_job = None
 
     def _after_sync(self):
         self._track_job = None
         self._draw_track()
+
+    def destroy(self):
+        _VSCROLL_INSTANCES.discard(self)
+        if self._track_job:
+            try:
+                self.after_cancel(self._track_job)
+            except Exception:
+                pass
+            self._track_job = None
+        try:
+            super().destroy()
+        finally:
+            self.canvas = None
+            self._track = None
+            self.inner = None
+            self._win = None
 
     def _draw_track(self):
         t = self._track
@@ -1002,7 +1131,7 @@ class VScroll(tk.Frame):
             y2 = max(y2, y1 + 24)
             round_rect(t, 2, y1 + 1, self._track_w - 2, y2 - 1, 4,
                        fill="#DDE0EA", outline="")
-        except tk.TclError:
+        except (tk.TclError, RuntimeError):
             return
 
     def _track_click(self, e):
@@ -1090,27 +1219,43 @@ class LogBox(tk.Frame):
 
     # Text 兼容 API
     def insert(self, index, s: str, tags=()):
+        if not (_alive(self) and _alive(self.text)):
+            return
         self.text.configure(state="normal")
         self.text.insert(index, s, tags)
         self.text.configure(state="disabled")
         self.text.see("end")
 
     def delete(self, a, b=None):
+        if not (_alive(self) and _alive(self.text)):
+            return
         self.text.configure(state="normal")
         self.text.delete(a, b)
         self.text.configure(state="disabled")
 
     def get(self, a="1.0", b="end"):
+        if not (_alive(self) and _alive(self.text)):
+            return ""
         return self.text.get(a, b)
 
     def see(self, index="end"):
+        if not (_alive(self) and _alive(self.text)):
+            return
         try:
             self.text.see(index)
         except Exception:
             pass
 
     def line(self, msg: str, kind: str = "") -> None:
+        if not (_alive(self) and _alive(self.text)):
+            return
         self.insert("end", msg + "\n", (kind,) if kind else ())
+
+    def destroy(self):
+        try:
+            super().destroy()
+        finally:
+            self.text = None
 
 
 # ---------------------------------------------------------------- 弹窗
@@ -1136,10 +1281,17 @@ class Mask:
             pass
 
     def destroy(self):
-        try:
-            self.top.destroy()
-        except Exception:
-            pass
+        top = getattr(self, "top", None)
+        self.top = None
+        if top is not None:
+            try:
+                top.withdraw()
+            except Exception:
+                pass
+            try:
+                top.destroy()
+            except Exception:
+                pass
 
 
 class Modal(tk.Toplevel):
@@ -1156,18 +1308,31 @@ class Modal(tk.Toplevel):
         super().__init__(parent)
         self.withdraw()
         self.overrideredirect(True)
-        self.configure(bg=self.KEY)
-        try:
-            self.attributes("-transparentcolor", self.KEY)
-        except Exception:
-            self.configure(bg=CARD)
-        self._parent = parent
         self._pad = pad
+        self._use_transparent = bool(pad > 0)
+        bg_outer = self.KEY if self._use_transparent else CARD
+        self.configure(bg=bg_outer)
+        if self._use_transparent:
+            try:
+                self.attributes("-transparentcolor", self.KEY)
+            except Exception:
+                self._use_transparent = False
+                bg_outer = CARD
+                self.configure(bg=CARD)
+        self._parent = parent
         self._cw, self._ch = w, h              # 卡片尺寸
         self._mw, self._mh = w + pad * 2, h + pad * 2
         self._drag = None
+        self._draw_job = None
+        self._closing = False
         self.mask = Mask(parent) if mask else None
-        self.cv = tk.Canvas(self, bg=self.KEY, highlightthickness=0, bd=0)
+        if self.mask is not None:
+            try:
+                if not parent.winfo_viewable():
+                    self.mask.top.withdraw()
+            except Exception:
+                pass
+        self.cv = tk.Canvas(self, bg=bg_outer, highlightthickness=0, bd=0)
         self.cv.pack(fill="both", expand=True)
         self.body = tk.Frame(self.cv, bg=CARD)
         self._win = self.cv.create_window(0, 0, window=self.body, anchor="nw")
@@ -1220,8 +1385,12 @@ class Modal(tk.Toplevel):
         self.make_draggable(head, trow)
 
     # ---- 绘制 ----
+    def _draw_scheduled(self):
+        self._draw_job = None
+        self._draw()
+
     def _draw(self):
-        if not (_alive(self) and _alive(self.cv)):
+        if getattr(self, "_closing", False) or not (_alive(self) and _alive(self.cv)):
             return
         try:
             w, h = self.winfo_width(), self.winfo_height()
@@ -1235,21 +1404,33 @@ class Modal(tk.Toplevel):
                 for dy, grow, col in ((6, 2, "#E9ECF3"), (3, 1, "#F3F4F9")):
                     round_rect(self.cv, x1 - grow + 3, y1 + dy, x2 + grow - 3, y2 + dy - 3,
                                18 + grow, fill=col, outline="", tags=("shape",))
-            round_rect(self.cv, x1, y1, x2 - 1, y2 - 1, 18, fill=CARD, outline=CARD,
-                       tags=("shape",))
+                round_rect(self.cv, x1, y1, x2 - 1, y2 - 1, 18, fill=CARD, outline=CARD,
+                           tags=("shape",))
+            else:
+                self.cv.create_rectangle(x1, y1, max(x1 + 1, x2 - 1), max(y1 + 1, y2 - 1),
+                                         fill=CARD, outline=LINE, tags=("shape",))
             self.cv.tag_lower("shape")
-            self.cv.coords(self._win, x1 + 1, y1 + 1)
-            self.cv.itemconfigure(self._win, width=max(1, cw - 2), height=max(1, ch - 2))
-        except tk.TclError:
+            if self._win is not None and _alive(self.body):
+                self.cv.coords(self._win, x1 + 1, y1 + 1)
+                self.cv.itemconfigure(self._win, width=max(1, cw - 2), height=max(1, ch - 2))
+        except (tk.TclError, RuntimeError):
             return
 
     def show(self):
+        if getattr(self, "_closing", False):
+            return
         try:
             root = self._parent.winfo_toplevel()
             x = root.winfo_rootx() + max(0, (root.winfo_width() - self._mw) // 2)
             y = root.winfo_rooty() + max(0, (root.winfo_height() - self._mh) // 2)
         except Exception:
             x = y = 100
+        if self.mask is not None and _alive(getattr(self.mask, "top", None)):
+            try:
+                self.mask._place(self._parent)
+                self.mask.top.deiconify()
+            except Exception:
+                pass
         self.geometry(f"{self._mw}x{self._mh}+{x}+{y}")
         self.deiconify()
         try:
@@ -1262,19 +1443,89 @@ class Modal(tk.Toplevel):
             self.grab_set()
         except Exception:
             pass
-        self.after(40, self._draw)
+        prev_job = getattr(self, "_draw_job", None)
+        self._draw_job = None
+        if prev_job is not None:
+            try:
+                self.after_cancel(prev_job)
+            except Exception:
+                pass
+        try:
+            self._draw_job = self.after(40, self._draw_scheduled)
+        except Exception:
+            self._draw_job = None
+
+    @staticmethod
+    def _detach_descendants(widget) -> None:
+        stack = [widget]
+        visited: set[int] = set()
+        while stack:
+            cur = stack.pop()
+            if cur is None or id(cur) in visited:
+                continue
+            visited.add(id(cur))
+            children = getattr(cur, "children", None)
+            if isinstance(children, dict):
+                stack.extend(list(children.values()))
+            if cur is widget:
+                continue
+            for attr in ("_cmd", "_copy_handler"):
+                if hasattr(cur, attr):
+                    try:
+                        setattr(cur, attr, None)
+                    except Exception:
+                        pass
+            menu = getattr(cur, "_menu", None)
+            if menu is not None:
+                try:
+                    cur._menu = None
+                except Exception:
+                    pass
+                if getattr(menu, "master", None) is cur:
+                    try:
+                        menu.destroy()
+                    except Exception:
+                        pass
 
     def close(self):
+        if getattr(self, "_closing", False):
+            return
+        self._closing = True
+        job = getattr(self, "_draw_job", None)
+        self._draw_job = None
+        if job is not None:
+            try:
+                self.after_cancel(job)
+            except Exception:
+                pass
         try:
             self.grab_release()
         except Exception:
             pass
-        if self.mask:
-            self.mask.destroy()
+        try:
+            self.withdraw()
+        except Exception:
+            pass
+        try:
+            self._detach_descendants(self)
+        except Exception:
+            pass
+        mask = getattr(self, "mask", None)
+        self.mask = None
+        if mask is not None:
+            try:
+                mask.destroy()
+            except Exception:
+                pass
         try:
             self.destroy()
         except Exception:
             pass
+        self.cv = None
+        self.body = None
+        self._parent = None
+        self._drag = None
+        self._win = None
 
 
 def section_title(master, text: str, sub: str | None = None, bg: str = CARD) -> tk.Frame:

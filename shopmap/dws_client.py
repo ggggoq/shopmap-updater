@@ -31,6 +31,7 @@ _DWS_LOCK = threading.Lock()
 WRITE_CHUNK = 20
 READBACK_DELAYS = (0, 0.5, 1.2, 2.5)
 UPDATE_CONFIRM_DELAYS = (0, 1.0, 2.5, 5.0)
+UPDATE_BUSY_RETRY_DELAYS = (2.0, 4.0)
 PRE_EXEC_RETRY_DELAYS = (1.5, 3.5, 7.0)
 _PRE_EXEC_RETRY_REASONS = frozenset({
     "等待钉钉服务响应超时",
@@ -127,12 +128,22 @@ _NON_RETRYABLE_PATTERNS = (
 
 _TRANSIENT_DWS_PATTERNS = (
     r"hsf error",
+    r"threadpool_busy|hsf[-_\s]*provider",
+    r"business error:\s*success\s*=\s*false",
+    r"系统繁忙|服务繁忙",
     r"base_resolution_unavailable",
     r"service unavailable|bad gateway|gateway timeout|internal server error|"
     r"temporarily unavailable|too many requests|rate[\s_-]*limit|throttl|"
     r"server busy|system busy|try again|overloaded|unexpected eof|\beof\b|"
     r"broken pipe|server closed|http[\s/:]*50[0234]|\b50[0234]\b|\b429\b|"
     r"\[aitable retry \d+/\d+\]|mcp_tool_error",
+)
+
+_TRANSIENT_WRITE_BUSY_PATTERNS = (
+    r"threadpool_busy|hsf[-_\s]*provider",
+    r"business error:\s*success\s*=\s*false",
+    r"系统繁忙|服务繁忙",
+    r"too many requests|rate[\s_-]*limit|throttl|\b429\b",
 )
 
 _SAFE_SUBCODE_DENY = (
@@ -150,6 +161,9 @@ _SAFE_CATEGORY_LABELS = (
      r"invalid argument|bad request|\b400\b|\b404\b|not found|unknown flag|unknown command|"
      r"required flag|must contain|does not exist|field.*not exist|table.*not exist",
      "参数或表结构错误"),
+    (r"threadpool_busy|hsf[-_\s]*provider", "钉钉服务端线程池繁忙"),
+    (r"business error:\s*success\s*=\s*false", "钉钉接口瞬时业务失败"),
+    (r"系统繁忙|服务繁忙", "钉钉服务端繁忙"),
     (r"hsf error", "HSF 服务端异常"),
     (r"base_resolution_unavailable", "基础服务暂不可用"),
     (r"too many requests|rate[\s_-]*limit|throttl|\b429\b", "请求触发限流(429)"),
@@ -1006,8 +1020,32 @@ def read_records(record_ids: list[str], field_ids: list[str] | None = None,
     return out
 
 
+def _is_transient_write_busy_error(exc: DwsError) -> bool:
+    """判断已有行幂等更新失败是否属于钉钉服务端偶发限流/线程池繁忙（非确定性错误）。"""
+    msg = str(exc or "")
+    payload = getattr(exc, "payload", None)
+    if _is_deterministic_non_retryable(payload, msg):
+        return False
+    err = _extract_error_dict(payload)
+    category = str(err.get("category") or "").strip().lower()
+    http_status = _extract_http_status(err)
+    if http_status == 429 or category in ("rate_limit", "ratelimit"):
+        return True
+    probe = "\n".join(
+        str(x) for x in (
+            err.get("code"),
+            err.get("reason"),
+            err.get("cause"),
+            err.get("message"),
+            payload_error_message(payload),
+            msg,
+        ) if x
+    )
+    return any(re.search(pat, probe, re.I) for pat in _TRANSIENT_WRITE_BUSY_PATTERNS)
+
+
 def update_main_rows(rows: list[dict]) -> None:
-    """导入和排期的已有行赋值：回执丢失只核对目标值，不重放 update。"""
+    """导入和排期的已有行赋值：网络断线仅读回核对不重放；服务端偶发限流/线程池繁忙先读回核对，确认未落盘再对未生效行有限重试。"""
     from .settings import MAIN_FIELD, MAIN_TABLE_ID
     from .publish.rowstore import _cmp_key
 
@@ -1025,41 +1063,63 @@ def update_main_rows(rows: list[dict]) -> None:
 
     for start in range(0, len(rows), WRITE_CHUNK):
         group = rows[start:start + WRITE_CHUNK]
-        try:
-            write_rows(group, MAIN_TABLE_ID, allow_write=True)
-        except DwsNetworkError as original:
-            group_ids = ids[start:start + len(group)]
-            fields = list(dict.fromkeys(field for row in group for field in row["cells"]))
-            not_sent = len(rows) - start - len(group)
-            progress = f"本次更新第 {start + 1}–{start + len(group)} 行，后续 {not_sent} 行尚未提交"
-            for delay in UPDATE_CONFIRM_DELAYS:
-                if delay:
-                    time.sleep(delay)
-                try:
-                    found = read_records(group_ids, fields, table_id=MAIN_TABLE_ID)
-                except DwsError as read_error:
-                    read_summary = (
-                        safe_error_summary(read_error)
-                        if isinstance(read_error, DwsError)
-                        else re.sub(r"https?://\S+", "[URL已省略]", str(read_error))[:120]
-                    )
-                    raise DwsNetworkError(f"{progress}。写入未收到确认，按行号读回也失败："
-                                          f"{read_summary}。没有重新提交。") from read_error
-                cells_by_id = {}
-                for record in found:
-                    rid = record.get("recordId")
-                    # 同一个 ID 如果返回两次，不能据此确认。
-                    cells_by_id[rid] = None if rid in cells_by_id else record.get("cells")
-                missing = []
-                for row in group:
-                    cells = cells_by_id.get(row["recordId"])
-                    if not isinstance(cells, dict) or not row["cells"] or not all(
-                        field in cells and matches(field, cells[field], wanted)
-                        for field, wanted in row["cells"].items()
-                    ):
-                        missing.append(row["recordId"])
+        pending_group = list(group)
+        busy_retry = 0
+        not_sent = len(rows) - start - len(group)
+        progress = f"本次更新第 {start + 1}–{start + len(group)} 行，后续 {not_sent} 行尚未提交"
+        while True:
+            try:
+                write_rows(pending_group, MAIN_TABLE_ID, allow_write=True)
+                break
+            except DwsError as original:
+                is_net = isinstance(original, DwsNetworkError)
+                is_busy = (not is_net) and _is_transient_write_busy_error(original)
+                if not is_net and not is_busy:
+                    raise
+                pending_ids = [row["recordId"] for row in pending_group]
+                fields = list(dict.fromkeys(field for row in pending_group for field in row["cells"]))
+                missing = list(pending_ids)
+                for delay in UPDATE_CONFIRM_DELAYS:
+                    if delay:
+                        time.sleep(delay)
+                    try:
+                        found = read_records(pending_ids, fields, table_id=MAIN_TABLE_ID)
+                    except DwsError as read_error:
+                        read_summary = (
+                            safe_error_summary(read_error)
+                            if isinstance(read_error, DwsError)
+                            else re.sub(r"https?://\S+", "[URL已省略]", str(read_error))[:120]
+                        )
+                        raise DwsNetworkError(f"{progress}。写入未收到确认，按行号读回也失败："
+                                              f"{read_summary}。没有重新提交。") from read_error
+                    cells_by_id = {}
+                    for record in found:
+                        rid = record.get("recordId")
+                        # 同一个 ID 如果返回两次，不能据此确认。
+                        cells_by_id[rid] = None if rid in cells_by_id else record.get("cells")
+                    missing = []
+                    for row in pending_group:
+                        cells = cells_by_id.get(row["recordId"])
+                        if not isinstance(cells, dict) or not row["cells"] or not all(
+                            field in cells and matches(field, cells[field], wanted)
+                            for field, wanted in row["cells"].items()
+                        ):
+                            missing.append(row["recordId"])
+                    if not missing:
+                        break
                 if not missing:
                     break
-            else:
-                raise DwsNetworkError(f"{progress}。{original} 按行号核对后，本组 {len(group)} 行中"
-                                      f"仍有 {len(missing)} 行未确认，首个行号 {missing[0]}。没有重新提交。") from original
+                if is_busy and busy_retry < len(UPDATE_BUSY_RETRY_DELAYS):
+                    missing_set = set(missing)
+                    pending_group = [row for row in pending_group if row["recordId"] in missing_set]
+                    time.sleep(UPDATE_BUSY_RETRY_DELAYS[busy_retry])
+                    busy_retry += 1
+                    continue
+                if is_net:
+                    raise DwsNetworkError(f"{progress}。{original} 按行号核对后，本组 {len(group)} 行中"
+                                          f"仍有 {len(missing)} 行未确认，首个行号 {missing[0]}。没有重新提交。") from original
+                raise DwsError(
+                    f"{progress}。{original} 按行号核对并有限重试 {busy_retry} 次后，本组 {len(group)} 行中"
+                    f"仍有 {len(missing)} 行未确认，首个行号 {missing[0]}。",
+                    original.payload,
+                ) from original

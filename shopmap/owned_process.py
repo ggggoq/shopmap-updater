@@ -22,6 +22,11 @@ def pending_errors():
         return [call.error for call in _pending]
 
 
+def has_pending_cleanup() -> bool:
+    with _pending_lock:
+        return bool(_pending)
+
+
 def retry_cleanup():
     with _pending_lock:
         calls = list(_pending)
@@ -117,12 +122,13 @@ class _WinJob:
 
 
 class _OwnedCall:
-    def __init__(self):
+    def __init__(self, *, stop_on_error: bool = True):
         self.job = _WinJob()
         self.process = None
         self.assigned = False
         self.error = ""
         self.cleaned = False
+        self.stop_on_error = bool(stop_on_error)
 
     def cleanup(self):
         if self.cleaned:
@@ -147,8 +153,9 @@ class _OwnedCall:
             self.error = f"本工具外部命令清理未确认：{exc}"
             with _pending_lock:
                 _pending.add(self)  # 保留 Job/进程句柄用于重试，不假报全部退出。
-            from .lifecycle import stop_current_work
-            stop_current_work()
+            if self.stop_on_error:
+                from .lifecycle import stop_current_work
+                stop_current_work()
             raise ProcessCleanupError(self.error) from exc
         self.cleaned = True
         with _pending_lock:
@@ -161,7 +168,7 @@ class _OwnedCall:
                     stream.close()
 
 
-def run(args, *, input=None, capture_output=False, timeout=None, check=False, **kwargs):
+def run(args, *, input=None, capture_output=False, timeout=None, check=False, stop_on_error=True, **kwargs):
     """subprocess.run 的本项目使用子集，返回 CompletedProcess，保留 TimeoutExpired 契约。
 
     退出请求不强停正在提交的命令；只有命令自己结束、已有超时或异常才清其独占 Job。
@@ -177,7 +184,7 @@ def run(args, *, input=None, capture_output=False, timeout=None, check=False, **
         if kwargs.get("stdout") is not None or kwargs.get("stderr") is not None:
             raise ValueError("stdout and stderr arguments may not both be used with capture_output")
         kwargs["stdout"] = kwargs["stderr"] = subprocess.PIPE
-    call = _OwnedCall()
+    call = _OwnedCall(stop_on_error=stop_on_error)
     try:
         proc = call.process = subprocess.Popen(args, **kwargs)
         assigned = call.job.assign(proc)

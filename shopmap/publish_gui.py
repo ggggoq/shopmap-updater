@@ -81,6 +81,7 @@ class ResShim:
 
 
 class PublishPanel:
+    _THUMB_CACHE_MAX = 200
     COLS = [("发", 34), ("排序", 38), ("图", 46), ("款号", 84), ("标题 / 正文", 0),
             ("光合", 86), ("抖音", 86), ("定时", 76), ("校验", 168)]
 
@@ -322,21 +323,43 @@ class PublishPanel:
                         self.q.put(("status", (f"校验第 {idx}/{total} 行…",
                                                int(idx * 100 / total))))
                 payload = (raw, usable, plans, None, published)
-            except Exception as exc:  # noqa: BLE001
+            except BaseException as exc:  # noqa: BLE001
+                from .lifecycle import WorkStopped
+                if isinstance(exc, WorkStopped):
+                    if not self.app.workers.stop.is_set():
+                        msg = "后台任务已中断，部分操作结果待核对（请勿盲目重复提交）"
+                        self.q.put(("rows", ((None, None, None, RuntimeError(msg), []), None)))
+                    raise
+                if not isinstance(exc, Exception):
+                    raise
                 payload = (None, None, None, exc, [])
             self.q.put(("rows", (payload, on_done)))
 
         self.app.workers.start(work, name="读取待发布记录")
 
+    def _cancel_view_job(self) -> None:
+        job = getattr(self, "_view_job", None)
+        self._view_job = None
+        if job is not None and T._alive(getattr(self, "app", None)):
+            try:
+                self.app.after_cancel(job)
+            except Exception:
+                pass
+
     def _apply_rows(self, payload) -> None:
         raw, usable, plans, err, published = payload
         self._loading = False
         self.running = False
+        if not T._alive(getattr(self, "app", None)):
+            return
         if err is not None:
             self.app.status_done("读表失败")
             self.q.put(("log", f"读表失败：{err}"))
             ui.error(self, "读表失败", diag.body(err, "读表失败"))
             return
+        if not (T._alive(getattr(self.list6, "_rows", None)) and T._alive(getattr(self.list7, "_rows", None))):
+            return
+        self._cancel_view_job()
         self.rows = usable
         self.needs_reload = False
         self._day_map = batchlog.day_labels()
@@ -374,16 +397,24 @@ class PublishPanel:
         self._display_day()
 
     def _display_day(self):
+        self._cancel_view_job()
+        if not T._alive(getattr(self, "app", None)):
+            return
+        view = self._active_rows()
+        if not (T._alive(view) and T._alive(getattr(view, "inner", None))):
+            return
         for box in (self.list6, self.list7):
-            for w in box._rows.inner.winfo_children():
-                w.destroy()
+            rows_box = getattr(box, "_rows", None)
+            if T._alive(rows_box) and T._alive(getattr(rows_box, "inner", None)):
+                for w in rows_box.inner.winfo_children():
+                    w.destroy()
         self._ui.clear()
         self._row_kh.clear()
         day = self.day_var.get()
         other = "历史批次" if self._day_map else "本批全部"
         self._day_rows = [row for row in self.rows if self._day_map.get(row["recordId"], other) == day]
         self._row_kh = {row["recordId"]:ex.kuanhao_of(row) or "" for row in self._day_rows}
-        view = self._active_rows()
+        self._trim_thumbs()
         view.inner.configure(height=max(1,len(self._day_rows)*_PubRow.H))
         view.reset()
         self._draw_view()
@@ -394,26 +425,38 @@ class PublishPanel:
         return self.list7._rows if self._step == 7 else self.list6._rows
 
     def _queue_view(self, *_):
+        if not T._alive(getattr(self, "app", None)):
+            return
         if self._view_job is None:
-            self._view_job = self.app.after_idle(self._draw_view_idle)
+            try:
+                self._view_job = self.app.after_idle(self._draw_view_idle)
+            except (tk.TclError, RuntimeError):
+                self._view_job = None
 
     def _draw_view_idle(self):
         self._view_job = None
         self._draw_view()
 
     def _draw_view(self):
+        if not T._alive(getattr(self, "app", None)):
+            return
         view = self._active_rows()
-        cv = view.canvas
-        start = max(0,int(cv.canvasy(0))//_PubRow.H-1)
-        stop = min(len(self._day_rows),int(cv.canvasy(cv.winfo_height()))//_PubRow.H+2)
-        visible = {r["recordId"] for r in self._day_rows[start:stop]}
-        for rid in self._ui.keys()-visible:
-            for widget in self._ui.pop(rid)["rows"]:
-                widget.destroy()
-        for idx in range(start,stop):
-            row = self._day_rows[idx]
-            if row["recordId"] not in self._ui:
-                self._add_row(row,idx)
+        cv = getattr(view, "canvas", None)
+        if not (T._alive(view) and T._alive(cv)):
+            return
+        try:
+            start = max(0,int(cv.canvasy(0))//_PubRow.H-1)
+            stop = min(len(self._day_rows),int(cv.canvasy(cv.winfo_height()))//_PubRow.H+2)
+            visible = {r["recordId"] for r in self._day_rows[start:stop]}
+            for rid in self._ui.keys()-visible:
+                for widget in self._ui.pop(rid)["rows"]:
+                    widget.destroy()
+            for idx in range(start,stop):
+                row = self._day_rows[idx]
+                if row["recordId"] not in self._ui:
+                    self._add_row(row,idx)
+        except (tk.TclError, RuntimeError):
+            return
 
     def _prefetch_thumbs(self) -> None:
         kuanhaos = sorted({kh for kh in self._row_kh.values() if kh and kh not in self._cover_paths})
@@ -447,8 +490,22 @@ class PublishPanel:
                     row._thumb = img
                     row.redraw()
 
+    def _trim_thumbs(self, *, max_size: int | None = None) -> None:
+        limit = self._THUMB_CACHE_MAX if max_size is None else max(0, int(max_size))
+        if len(self._thumbs) <= limit:
+            return
+        keep = {kh for kh in self._row_kh.values() if kh}
+        for key in list(self._thumbs):
+            if key not in keep:
+                self._thumbs.pop(key, None)
+        while len(self._thumbs) > limit:
+            oldest = next(iter(self._thumbs))
+            self._thumbs.pop(oldest, None)
+
     def _thumbnail(self, kh):
         if kh not in self._thumbs and kh in self._cover_paths:
+            if len(self._thumbs) >= self._THUMB_CACHE_MAX:
+                self._trim_thumbs(max_size=self._THUMB_CACHE_MAX - 1)
             try:
                 self._thumbs[kh] = tk.PhotoImage(file=self._cover_paths[kh])
             except tk.TclError:
@@ -716,50 +773,89 @@ class PublishPanel:
 
     def _run_rows(self, picked, dry: bool, commit: bool, tee) -> None:
         mode = "dry-run" if dry else "publish"
-        paused_accounts = set()
-        for rid, plats in picked:
-            if stopping():
-                self.q.put(("log", "正在退出：当前发布结果已处理，后续记录未启动。"))
-                break
-            row = self.by_rid.get(rid)
-            if row is None:
-                continue
-            kh = ex.kuanhao_of(row) or "-"
-            account = ex.account_for(row, "tmall")
-            if "tmall" in plats and account in paused_accounts:
-                self.q.put(("result", (kh, "光合", "未提交",
-                                       "本批该账号因网络或登录异常暂停，恢复后可重新选择这条。", "")))
-                plats = [k for k in plats if k != "tmall"]
-                if not plats:
+        paused_accounts: dict[str, str] = {}
+        net_fail_streak: dict[str, int] = {}
+        net_first_reason: dict[str, str] = {}
+        with ex._publishing_scope():
+            for rid, plats in picked:
+                if stopping():
+                    self.q.put(("log", "正在退出：当前发布结果已处理，后续记录未启动。"))
+                    break
+                row = self.by_rid.get(rid)
+                if row is None:
                     continue
-            try:
-                with contextlib.redirect_stdout(tee):
-                    outs = ex.execute_row(row, mode=mode, commit=commit,
-                                          confirm_public=not dry, platforms=plats,
-                                          ignore_status=True)
-            except Exception as exc:  # noqa: BLE001
-                self.q.put(("result", (kh, "全部", "失败",
-                                       f"{type(exc).__name__}: {exc}", diag.report_hint("执行单行发布", exc))))
-                continue
-            for key, res in outs.items():
-                if key == "tmall" and res.get("pause_account"):
-                    paused_accounts.add(account)
-                if res.get("skipped_platform"):
-                    self.q.put(("result", (kh, PLAT_LABEL[key], "跳过",
-                                           "该平台没有演练模式，跑一次就是真发", "")))
+                kh = ex.kuanhao_of(row) or "-"
+                account = ex.account_for(row, "tmall")
+                if "tmall" in plats and account in paused_accounts:
+                    pause_reason = paused_accounts[account]
+                    pause_note = (
+                        f"本批该账号因网络或登录异常暂停（{pause_reason}），恢复后可重新选择这条。"
+                        if pause_reason
+                        else "本批该账号因网络或登录异常暂停，恢复后可重新选择这条。"
+                    )
+                    self.q.put(("result", (kh, "光合", "未提交", pause_note, "")))
+                    plats = [k for k in plats if k != "tmall"]
+                    if not plats:
+                        continue
+                try:
+                    with contextlib.redirect_stdout(tee):
+                        outs = ex.execute_row(row, mode=mode, commit=commit,
+                                              confirm_public=not dry, platforms=plats,
+                                              ignore_status=True)
+                except Exception as exc:  # noqa: BLE001
+                    self.q.put(("result", (kh, "全部", "失败",
+                                           f"{type(exc).__name__}: {exc}", diag.report_hint("执行单行发布", exc))))
                     continue
-                if res.get("action") == "skip":
-                    self.q.put(("result", (kh, PLAT_LABEL[key], "跳过",
-                                           res.get("reason", ""), "")))
-                    continue
-                ok = bool(res.get("ok"))
-                note = res.get("error") or ("演练完成（未提交）" if res.get("dry_run")
-                                            else f"作品id={res.get('work_id') or '-'}")
-                detail_log = res.get("log") or ""
-                if not ok and not detail_log and not res.get("precheck_blocked"):
-                    detail_log = diag.report_hint(f"{PLAT_LABEL[key]}发布失败", RuntimeError(note))
-                self.q.put(("result", (kh, PLAT_LABEL[key], res.get("display_status") or ("成功" if ok else "失败"),
-                                       note, detail_log)))
+                for key, res in outs.items():
+                    if res.get("skipped_platform"):
+                        self.q.put(("result", (kh, PLAT_LABEL[key], "跳过",
+                                               "该平台没有演练模式，跑一次就是真发", "")))
+                        continue
+                    if res.get("action") == "skip":
+                        self.q.put(("result", (kh, PLAT_LABEL[key], "跳过",
+                                               res.get("reason", ""), "")))
+                        continue
+                    ok = bool(res.get("ok"))
+                    note = res.get("error") or ("演练完成（未提交）" if res.get("dry_run")
+                                                else f"作品id={res.get('work_id') or '-'}")
+                    detail_log = res.get("log") or ""
+                    if not ok and not detail_log and not res.get("precheck_blocked"):
+                        detail_log = diag.report_hint(f"{PLAT_LABEL[key]}发布失败", RuntimeError(note))
+                    self.q.put(("result", (kh, PLAT_LABEL[key], res.get("display_status") or ("成功" if ok else "失败"),
+                                           note, detail_log)))
+                    if key == "tmall":
+                        if res.get("pause_account"):
+                            pause_kind = str(res.get("pause_kind") or "").strip().lower()
+                            pause_reason = str(res.get("pause_reason") or "").strip()
+                            if pause_kind == "network":
+                                streak = net_fail_streak.get(account, 0) + 1
+                                net_fail_streak[account] = streak
+                                if pause_reason and account not in net_first_reason:
+                                    net_first_reason[account] = pause_reason
+                                if streak < 2:
+                                    self.q.put((
+                                        "log",
+                                        f"[光合] 账号「{account}」偶发 1 次网络异常，将继续尝试下一条（连续 2 次才暂停本批）",
+                                    ))
+                                else:
+                                    first_reason = net_first_reason.get(account, "")
+                                    if first_reason and pause_reason and pause_reason != first_reason:
+                                        final_reason = f"{first_reason}；随后：{pause_reason}"[:90]
+                                    else:
+                                        final_reason = first_reason or pause_reason
+                                    paused_accounts[account] = final_reason
+                                    self.q.put((
+                                        "log",
+                                        f"[光合] 账号「{account}」连续 2 次网络异常，本批剩余光合任务已暂停"
+                                        + (f"（{final_reason}）" if final_reason else ""),
+                                    ))
+                            else:
+                                # 登录失效（pause_kind == "login"）或未显式提供 pause_kind 的旧兼容路径：1 次即熔断
+                                paused_accounts[account] = pause_reason
+                        else:
+                            # 光合成功或普通业务失败（非 skip）证明网络已通，清零连续网络异常计数
+                            net_fail_streak.pop(account, None)
+                            net_first_reason.pop(account, None)
 
     # ---------- 事件 ----------
     def _poll(self) -> None:
@@ -815,7 +911,12 @@ class PublishPanel:
                                   "dim")
                 elif kind == "stopped":
                     self.running = False
-                    self.log_state.configure(text="已安全停止，后续任务未启动")
+                    if not self.app.workers.stop.is_set():
+                        self.btn_run.state(["!disabled"])
+                        self.log_state.configure(text="后台任务已中断，部分操作结果待核对（请勿盲目重复提交）")
+                        self.app.status_done("后台任务已中断，请核对结果")
+                    else:
+                        self.log_state.configure(text="已安全停止，后续任务未启动")
                 elif kind == "done":
                     n = payload if isinstance(payload, int) else 0
                     self.running = False
@@ -866,93 +967,102 @@ class _PubRow(tk.Canvas):
             x.append(x[-1] + widths[i] + gap)
         return x, widths
 
+    def destroy(self):
+        self._thumb = None
+        super().destroy()
+
     def redraw(self):
-        self.delete("all")
-        self._hits = []
-        W, H = self.winfo_width(), self.winfo_height()
-        if W < 40:
+        if not T._alive(self):
             return
-        x, w = self._geom()
-        cy = H / 2
-        sel = bool(self.panel.checked.get(self.rid))
-        if sel:
-            self.create_rectangle(0, 0, W, H, fill="#F8F6FF", outline="")
-            self.create_rectangle(0, 0, 3, H, fill=T.PRIMARY, outline="")
-        # 发
-        bx, by = x[0] + 4, cy - 8.5
-        if sel:
-            T.round_rect(self, bx, by, bx + 17, by + 17, 5, fill=T.PRIMARY, outline=T.PRIMARY)
-            self.create_text(bx + 8.5, by + 9, text="✓", fill="#FFFFFF", font=T.f(11, "bold"))
-        else:
-            T.round_rect(self, bx, by, bx + 17, by + 17, 5, fill="#FFFFFF", outline="#D6D9E4")
-        self._hits.append((x[0] - 4, x[0] + w[0], "sel"))
-        # 排序
-        import warnings
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            seq = str(self.panel.rows and "" or "")
-        seq = ex.dws.row_value(self.row, "排序") or ""
-        self.create_text(x[1], cy, text=seq, anchor="w", fill=T.T3, font=T.fm(11.5))
-        # 图
-        ti = x[2] + 2
-        if self._thumb is not None:
-            self.create_image(ti, cy, image=self._thumb, anchor="w")
-        else:
-            T.round_rect(self, ti, cy - 21, ti + 42, cy + 21, 8, fill="#F2F3F8", outline="")
-            self.create_text(ti + 21, cy, text="❔", fill="#C3C7D2", font=T.f(14))
-        # 款号
-        kh = self.panel._row_kh.get(self.rid) or "-"
-        self.create_text(x[3], cy, text=kh, anchor="w", fill=T.TEXT, font=T.f(12, "bold"))
-        # 标题 / 正文
-        title = (ex.dws.row_value(self.row, "标题") or "").strip() or "（标题为空）"
-        body = (ex.dws.row_value(self.row, "正文") or "").strip()
-        maxw = w[4] - 8
-        self.create_text(x[4], cy - 9, text=_clip(title, T.f(12, "bold"), maxw), anchor="w",
-                         fill=T.TEXT, font=T.f(12, "bold"))
-        self.create_text(x[4], cy + 9, text=_clip(body or "（正文为空）", T.f(11.5), maxw),
-                         anchor="w", fill=T.T3, font=T.f(11.5))
-        # 平台胶囊
-        for i, key in enumerate(PLAT_SEL[:2]):
-            can, on, why = self.panel.plat_label(self.rid, key)
-            label = PLAT_LABEL[key] if can else f"{PLAT_LABEL[key]}（不可）"
-            fnt = T.f(10.5)
-            pw = T.text_w(label, fnt) + 12 + (10 if can else 0)
-            px = x[5 + i]
-            if can and on:
-                fill, fg, line = T.PRIMARY_SOFT, T.PRIMARY, T.PRIMARY_LINE
-            elif can:
-                fill, fg, line = "#FFFFFF", T.T3, T.LINE
+        try:
+            self.delete("all")
+            self._hits = []
+            W, H = self.winfo_width(), self.winfo_height()
+            if W < 40:
+                return
+            x, w = self._geom()
+            cy = H / 2
+            sel = bool(self.panel.checked.get(self.rid))
+            if sel:
+                self.create_rectangle(0, 0, W, H, fill="#F8F6FF", outline="")
+                self.create_rectangle(0, 0, 3, H, fill=T.PRIMARY, outline="")
+            # 发
+            bx, by = x[0] + 4, cy - 8.5
+            if sel:
+                T.round_rect(self, bx, by, bx + 17, by + 17, 5, fill=T.PRIMARY, outline=T.PRIMARY)
+                self.create_text(bx + 8.5, by + 9, text="✓", fill="#FFFFFF", font=T.f(11, "bold"))
             else:
-                fill, fg, line = "#F6F7FA", "#B9BDC9", "#F0F1F6"
-            T.round_rect(self, px, cy - 12, px + pw, cy + 12, 12, fill=fill, outline=line)
-            if can:
-                dotx = px + 7
-                self.create_oval(dotx, cy - 3, dotx + 6, cy + 3,
-                                 fill=T.PRIMARY if on else "#D6D9E4", outline="")
-                self.create_text(px + 18, cy, text=label, anchor="w", fill=fg, font=fnt)
+                T.round_rect(self, bx, by, bx + 17, by + 17, 5, fill="#FFFFFF", outline="#D6D9E4")
+            self._hits.append((x[0] - 4, x[0] + w[0], "sel"))
+            # 排序
+            import warnings
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                seq = str(self.panel.rows and "" or "")
+            seq = ex.dws.row_value(self.row, "排序") or ""
+            self.create_text(x[1], cy, text=seq, anchor="w", fill=T.T3, font=T.fm(11.5))
+            # 图
+            ti = x[2] + 2
+            if self._thumb is not None:
+                self.create_image(ti, cy, image=self._thumb, anchor="w")
             else:
-                self.create_text(px + 7, cy, text=label, anchor="w", fill=fg, font=fnt)
-            self._hits.append((px - 2, px + pw, f"plat:{key}"))
-        # 定时
-        raw = (ex.dws.row_value(self.row, "定时发布") or "").replace("T", " ")
-        when = raw[5:16] if len(raw) >= 16 else "-"
-        self.create_text(x[7], cy, text=when, anchor="w",
-                         fill=T.T3 if when != "-" else T.T4, font=T.fm(11))
-        # 校验（两行）
-        lines = []
-        for key in PLAT_SEL[:2]:
-            per = self.panel.plans.get(self.rid, {}).get(key) or {}
-            if per.get("action") == "run":
-                lines.append((f"{PLAT_LABEL[key]}:✓", True))
-            else:
-                lines.append((f"{PLAT_LABEL[key]}:{self.panel._short_why(key, per.get('reason') or '')}",
-                              False))
-        # 固定两行（光合 / 抖音 各一行，行距 15），不拼成一行
-        vy = cy - 14
-        for i, (txt, ok) in enumerate(lines):
-            self.create_text(x[8], vy + i * 15, text=_clip(txt, T.f(10.8), w[8] - 8),
-                             anchor="w", fill="#12795A" if ok else T.RED, font=T.f(10.8))
-        self.create_line(0, H - 1, W, H - 1, fill=T.LINE2)
+                T.round_rect(self, ti, cy - 21, ti + 42, cy + 21, 8, fill="#F2F3F8", outline="")
+                self.create_text(ti + 21, cy, text="❔", fill="#C3C7D2", font=T.f(14))
+            # 款号
+            kh = self.panel._row_kh.get(self.rid) or "-"
+            self.create_text(x[3], cy, text=kh, anchor="w", fill=T.TEXT, font=T.f(12, "bold"))
+            # 标题 / 正文
+            title = (ex.dws.row_value(self.row, "标题") or "").strip() or "（标题为空）"
+            body = (ex.dws.row_value(self.row, "正文") or "").strip()
+            maxw = w[4] - 8
+            self.create_text(x[4], cy - 9, text=_clip(title, T.f(12, "bold"), maxw), anchor="w",
+                             fill=T.TEXT, font=T.f(12, "bold"))
+            self.create_text(x[4], cy + 9, text=_clip(body or "（正文为空）", T.f(11.5), maxw),
+                             anchor="w", fill=T.T3, font=T.f(11.5))
+            # 平台胶囊
+            for i, key in enumerate(PLAT_SEL[:2]):
+                can, on, why = self.panel.plat_label(self.rid, key)
+                label = PLAT_LABEL[key] if can else f"{PLAT_LABEL[key]}（不可）"
+                fnt = T.f(10.5)
+                pw = T.text_w(label, fnt) + 12 + (10 if can else 0)
+                px = x[5 + i]
+                if can and on:
+                    fill, fg, line = T.PRIMARY_SOFT, T.PRIMARY, T.PRIMARY_LINE
+                elif can:
+                    fill, fg, line = "#FFFFFF", T.T3, T.LINE
+                else:
+                    fill, fg, line = "#F6F7FA", "#B9BDC9", "#F0F1F6"
+                T.round_rect(self, px, cy - 12, px + pw, cy + 12, 12, fill=fill, outline=line)
+                if can:
+                    dotx = px + 7
+                    self.create_oval(dotx, cy - 3, dotx + 6, cy + 3,
+                                     fill=T.PRIMARY if on else "#D6D9E4", outline="")
+                    self.create_text(px + 18, cy, text=label, anchor="w", fill=fg, font=fnt)
+                else:
+                    self.create_text(px + 7, cy, text=label, anchor="w", fill=fg, font=fnt)
+                self._hits.append((px - 2, px + pw, f"plat:{key}"))
+            # 定时
+            raw = (ex.dws.row_value(self.row, "定时发布") or "").replace("T", " ")
+            when = raw[5:16] if len(raw) >= 16 else "-"
+            self.create_text(x[7], cy, text=when, anchor="w",
+                             fill=T.T3 if when != "-" else T.T4, font=T.fm(11))
+            # 校验（两行）
+            lines = []
+            for key in PLAT_SEL[:2]:
+                per = self.panel.plans.get(self.rid, {}).get(key) or {}
+                if per.get("action") == "run":
+                    lines.append((f"{PLAT_LABEL[key]}:✓", True))
+                else:
+                    lines.append((f"{PLAT_LABEL[key]}:{self.panel._short_why(key, per.get('reason') or '')}",
+                                  False))
+            # 固定两行（光合 / 抖音 各一行，行距 15），不拼成一行
+            vy = cy - 14
+            for i, (txt, ok) in enumerate(lines):
+                self.create_text(x[8], vy + i * 15, text=_clip(txt, T.f(10.8), w[8] - 8),
+                                 anchor="w", fill="#12795A" if ok else T.RED, font=T.f(10.8))
+            self.create_line(0, H - 1, W, H - 1, fill=T.LINE2)
+        except (tk.TclError, RuntimeError):
+            return
 
     def _click(self, e):
         for x1, x2, action in self._hits:

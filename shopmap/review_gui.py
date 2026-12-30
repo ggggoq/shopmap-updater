@@ -91,8 +91,25 @@ class ReviewStep:
         return out, dropped_pub
 
     # ---------- 空态 ----------
+    def _cancel_view_job(self) -> None:
+        job = getattr(self, "_view_job", None)
+        self._view_job = None
+        if job is not None and T._alive(getattr(self, "rows", None)):
+            try:
+                self.rows.after_cancel(job)
+            except Exception:
+                pass
+
     def _empty(self, text: str) -> None:
+        self._cancel_view_job()
         self._day_rows = []
+        widgets = getattr(self, "_widgets", None)
+        if widgets:
+            for w in list(widgets):
+                self._remove_editor(w)
+            widgets.clear()
+        if not T._alive(getattr(self, "rows", None)):
+            return
         self.rows.inner.configure(height=1)
         for w in self.rows.inner.winfo_children():
             w.destroy()
@@ -116,8 +133,14 @@ class ReviewStep:
         self.app.status("读取主表标题/正文…")
 
         def work():
+            from .lifecycle import WorkStopped
             try:
                 rows, err = content_review.load(), None
+            except WorkStopped:
+                if not self.app.workers.stop.is_set():
+                    err = RuntimeError("后台任务已中断，部分操作结果待核对（请勿盲目重复提交）")
+                    self.app._ui(lambda e=err: self._render_loaded(None, e))
+                raise
             except Exception as exc:  # noqa: BLE001
                 rows, err = None, exc
             self.app._ui(lambda: self._render_loaded(rows, err))
@@ -126,6 +149,8 @@ class ReviewStep:
 
     def _render_loaded(self, rows, err) -> None:
         self._loading = False
+        if not (T._alive(getattr(self, "rows", None)) and T._alive(getattr(self, "day_box", None))):
+            return
         if err is not None:
             self.app.status_done("读表失败")
             self._empty(f"读表失败：{err}\n{diag.report_hint('读取待审文案', err)}")
@@ -138,9 +163,11 @@ class ReviewStep:
         self.day_box.current(0)
         self._drafts.clear()
         self._loaded_once = True
+        for w in self._widgets:
+            self._remove_editor(w)
+        self._widgets.clear()
         for w in self.rows.inner.winfo_children():
             w.destroy()
-        self._widgets.clear()
         if not self._rows:
             if self._skipped:
                 self._empty(f"本批 {self._skipped} 行都已经发布过了，没有要检查的内容。\n"
@@ -159,6 +186,9 @@ class ReviewStep:
         self.app.status_done(f"读到 {len(self._rows)} 行")
 
     def _display_day(self):
+        self._cancel_view_job()
+        if not (T._alive(getattr(self, "rows", None)) and T._alive(getattr(self, "day_box", None))):
+            return
         for w in self._widgets:
             self._drafts[w["item"]["recordId"]] = (
                 w["title_var"].get(), w["body"].get("1.0","end-1c"), w["topic"].get())
@@ -175,38 +205,64 @@ class ReviewStep:
         self._prefetch()
 
     def _queue_view(self, *_):
+        if not T._alive(getattr(self, "rows", None)):
+            return
         if self._view_job is None:
-            self._view_job = self.rows.after_idle(self._scroll_view)
+            try:
+                self._view_job = self.rows.after_idle(self._scroll_view)
+            except (tk.TclError, RuntimeError):
+                self._view_job = None
 
     def _scroll_view(self):
         self._view_job = None
         self._render_view()
 
     def _render_view(self):
-        cv = self.rows.canvas
-        first = max(0, int(cv.canvasy(0))//196 - 1)
-        stop = min(len(self._day_rows), int(cv.canvasy(cv.winfo_height()))//196 + 2)
-        kept = []
-        for w in self._widgets:
-            if first <= w["index"] < stop:
-                kept.append(w)
-            else:
-                self._drafts[w["item"]["recordId"]] = (
-                    w["title_var"].get(), w["body"].get("1.0","end-1c"), w["topic"].get())
-                self._remove_editor(w)
-        self._widgets = kept
-        drawn = {w["index"] for w in kept}
-        for idx in range(first, stop):
-            if idx not in drawn:
-                self._add_row(self._day_rows[idx], idx)
-        self._widgets.sort(key=lambda r:r["index"])
+        rows = getattr(self, "rows", None)
+        cv = getattr(rows, "canvas", None)
+        if not (T._alive(rows) and T._alive(cv)):
+            return
+        try:
+            first = max(0, int(cv.canvasy(0))//196 - 1)
+            stop = min(len(self._day_rows), int(cv.canvasy(cv.winfo_height()))//196 + 2)
+            kept = []
+            for w in self._widgets:
+                if first <= w["index"] < stop:
+                    kept.append(w)
+                else:
+                    self._drafts[w["item"]["recordId"]] = (
+                        w["title_var"].get(), w["body"].get("1.0","end-1c"), w["topic"].get())
+                    self._remove_editor(w)
+            self._widgets = kept
+            drawn = {w["index"] for w in kept}
+            for idx in range(first, stop):
+                if idx not in drawn:
+                    self._add_row(self._day_rows[idx], idx)
+            self._widgets.sort(key=lambda r:r["index"])
+        except (tk.TclError, RuntimeError):
+            return
 
     @staticmethod
     def _remove_editor(editor):
-        # StringVar 的 Tcl 回调属于解释器，而非 Entry；滚出视口时也需解绑。
-        for var, trace in editor["traces"]:
-            var.trace_remove("write", trace)
-        editor["frame"].destroy()
+        # StringVar 的 Tcl 回调属于解释器，而非 Entry；滚出视口时也需解绑并显式释放 PhotoImage/StringVar。
+        for var, trace in editor.pop("traces", ()):
+            try:
+                var.trace_remove("write", trace)
+            except Exception:
+                pass
+        frame = editor.pop("frame", None)
+        if frame is not None:
+            try:
+                frame.destroy()
+            except Exception:
+                pass
+        editor.pop("photo", None)
+        editor.pop("title_var", None)
+        editor.pop("topic", None)
+        editor.pop("body", None)
+        editor.pop("cnt", None)
+        editor.pop("img", None)
+        editor.clear()
 
     def _prefetch(self) -> None:
         kuanhaos = []
@@ -376,8 +432,14 @@ class ReviewStep:
         self.app.status(f"写回 {len(items)} 行到钉钉表格…")
 
         def work():
+            from .lifecycle import WorkStopped
             try:
                 res, err = content_review.save(items), None
+            except WorkStopped:
+                if not self.app.workers.stop.is_set():
+                    err = RuntimeError("后台任务已中断，部分操作结果待核对（请勿盲目重复提交）")
+                    self.app._ui(lambda e=err: self._after_save(None, e, items))
+                raise
             except Exception as exc:  # noqa: BLE001
                 res, err = None, exc
             self.app._ui(lambda: self._after_save(res, err, items))
@@ -481,14 +543,38 @@ class LightBox(tk.Toplevel):
             pass
 
     def _go(self, d: int) -> None:
+        step = self.step
+        idx = self.idx
         self.close()
-        n = len(self.step._day_rows)
-        self.step._lightbox((self.idx + d) % n)
+        if step is not None and step._day_rows:
+            n = len(step._day_rows)
+            step._lightbox((idx + d) % n)
 
     def close(self) -> None:
         try:
             self.grab_release()
         except Exception:
             pass
-        self.mask.destroy()
-        self.destroy()
+        try:
+            self.withdraw()
+        except Exception:
+            pass
+        try:
+            T.Modal._detach_descendants(self)
+        except Exception:
+            pass
+        mask = getattr(self, "mask", None)
+        self.mask = None
+        if mask is not None:
+            try:
+                mask.destroy()
+            except Exception:
+                pass
+        try:
+            self.destroy()
+        except Exception:
+            pass
+        self._img = None
+        self.app = None
+        self.step = None
+        self.it = None

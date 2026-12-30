@@ -13,7 +13,7 @@ import subprocess
 from pathlib import Path
 
 from ..settings import NO_WINDOW, chromium_path, mpau_dir, mpau_prefix
-from ..owned_process import run as run_owned
+from ..owned_process import ProcessCleanupError, run as run_owned
 
 
 def _env() -> dict:
@@ -33,8 +33,8 @@ def runtime_status() -> tuple[bool, str]:
     try:
         r = run_owned(mpau_prefix() + ["--help"], cwd=mpau_dir(), env=_env(),
                            capture_output=True, text=True, encoding="utf-8", errors="replace",
-                           timeout=30, creationflags=NO_WINDOW)
-    except (OSError, subprocess.TimeoutExpired) as exc:
+                           timeout=30, stop_on_error=False, creationflags=NO_WINDOW)
+    except (OSError, subprocess.TimeoutExpired, ProcessCleanupError) as exc:
         return False, f"mpau 无法启动：{exc}"
     if r.returncode:
         lines = (r.stderr or r.stdout).strip().splitlines()

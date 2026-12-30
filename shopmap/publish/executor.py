@@ -21,8 +21,10 @@ from __future__ import annotations
 
 import hashlib
 import re
+import threading
 import traceback
 import subprocess
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -172,7 +174,7 @@ def plan_for(row: dict, platform: str, *, ignore_status: bool = False) -> dict:
     if platform == "tmall" and (
             status == "需人工处理" and _cell(row, pf["fail"]).startswith(_VERIFY_HINT)
             or status == "发布中" and _cell(row, pf["fail"]).startswith(_SUBMIT_MARK)):
-        plan["reason"] = "上一轮光合正在提交或待核对，程序会每半小时复查，不重复发布。"
+        plan["reason"] = "上一轮光合正在提交或待核对，请核对原记录，不重复发布。"
         return plan
     if not video:
         plan["reason"] = "视频绝对路径为空"
@@ -271,8 +273,44 @@ def verification_identity(row):
     return hashlib.sha256("\0".join(values).encode()).hexdigest()[:16]
 
 
-def pending_note(marker, reason):
-    return f"{_VERIFY_HINT}{marker}；最近核对 {_now_str()}：{reason}；每半小时自动复查，不重发。"
+def pending_note(marker, reason, *, auto_recheck: bool = True):
+    tail = "每半小时自动复查，不重发。" if auto_recheck else "不再自动复查，请人工核对原记录，不重发。"
+    return f"{_VERIFY_HINT}{marker}；最近核对 {_now_str()}：{reason}；{tail}"
+
+
+def _has_pending_marker(row: dict, platform: str) -> bool:
+    if platform != "tmall":
+        return False
+    pf = PLATFORMS[platform]
+    status = _cell(row, pf["status"])
+    fail = _cell(row, pf["fail"])
+    return bool(
+        (status == "需人工处理" and fail.startswith(_VERIFY_HINT))
+        or (status == "发布中" and fail.startswith(_SUBMIT_MARK))
+    )
+
+
+def _extract_marker(row: dict, platform: str, fallback: str = "") -> str:
+    pf = PLATFORMS[platform]
+    fail = _cell(row, pf["fail"])
+    m = re.search(re.escape(_SUBMIT_MARK) + r"\d{4}-\d{2}-\d{2} \d{2}:\d{2} \[[0-9a-f]{16}\]", fail)
+    if m:
+        return m.group(0)
+    if fail.startswith(_SUBMIT_MARK):
+        return fail.split("；", 1)[0].strip()
+    return fallback or f"{_SUBMIT_MARK}{_now_str()} [{verification_identity(row)}]"
+
+
+def _sync_row_cells(row: dict, platform: str, status: str, *, work_id: str = "", note: str = "",
+                    link: dict | None = None) -> dict:
+    pf = PLATFORMS[platform]
+    cells = {pf["status"]: status, pf["fail"]: note[:900]}
+    if work_id:
+        cells[pf["workid"]] = work_id
+    if link and pf.get("link"):
+        cells[pf["link"]] = link
+    row.setdefault("cells", {}).update(cells)
+    return cells
 
 
 def confirmed_tmall(row, hit, commit):
@@ -309,8 +347,59 @@ def _log_fail_detail(log_path, markers) -> dict:
         return {"text": "", "goods_issue": False}
 
 
-def _tmall_failure(result, account):
-    """日志里的普通商品 ID 和 /tmp 路径都不是失败原因。"""
+_TMALL_NET_RE = re.compile(
+    r"TMALL_NETWORK_ERROR|"
+    r"net::ERR_(?:CONNECTION(?:_[A-Z0-9_]+)?|TIMED_OUT|NAME_NOT_RESOLVED|NETWORK_CHANGED|SOCKET_NOT_CONNECTED)|"
+    r"Page\.goto:\s*Timeout",
+    re.I,
+)
+_TMALL_LOGIN_RE = re.compile(
+    r"cookie is missing or expired|cookie文件已失效|光合登录已失效",
+    re.I,
+)
+
+_ACTIVE_PUBLISH_LOCK = threading.Lock()
+_ACTIVE_PUBLISH_COUNT = 0
+
+
+def is_publishing() -> bool:
+    """前台是否正在执行发布任务（供后台光合自动复查主动让路）。"""
+    with _ACTIVE_PUBLISH_LOCK:
+        return _ACTIVE_PUBLISH_COUNT > 0
+
+
+@contextmanager
+def _publishing_scope():
+    global _ACTIVE_PUBLISH_COUNT
+    with _ACTIVE_PUBLISH_LOCK:
+        _ACTIVE_PUBLISH_COUNT += 1
+    try:
+        yield
+    finally:
+        with _ACTIVE_PUBLISH_LOCK:
+            _ACTIVE_PUBLISH_COUNT = max(0, _ACTIVE_PUBLISH_COUNT - 1)
+
+
+def _short_pause_reason(text: str, limit: int = 80) -> str:
+    """去掉冗长日志/截图路径并压平空白，输出 <= 80 字的精炼暂停首因摘要。"""
+    cleaned = re.sub(r"\s+", " ", str(text or "")).strip()
+    cleaned = re.split(r"｜(?:日志|截图)[：:]", cleaned, maxsplit=1)[0].strip()
+    return cleaned[:limit]
+
+
+def _classify_pause_kind(text: str, *, is_network_exc: bool = False) -> str:
+    if is_network_exc:
+        return "network"
+    raw = str(text or "")
+    if _TMALL_NET_RE.search(raw) or "两次连接光合" in raw or "无法连接光合" in raw:
+        return "network"
+    if _TMALL_LOGIN_RE.search(raw) or "登录校验未通过" in raw:
+        return "login"
+    return ""
+
+
+def _tmall_failure_detail(result, account) -> tuple[str, bool, str, str]:
+    """解析光合发布失败日志，返回 (完整备注, pause_account, pause_kind, pause_reason)。"""
     try:
         text = Path(result["log"]).read_text(encoding="utf-8", errors="replace")
     except (OSError, TypeError, KeyError):
@@ -323,28 +412,45 @@ def _tmall_failure(result, account):
     else:
         errors = re.findall(r"^(?:[\w.]*Error|Exception)[:：]\s*([^\r\n]+)", text, re.M)
         cause = errors[-1].strip() if errors else ""
-    net_re = r"net::ERR_(?:CONNECTION|TIMED_OUT|NAME_NOT_RESOLVED)|Page\.goto: Timeout"
-    cause_is_net = bool(re.search(net_re, cause, re.I))
-    cause_is_cookie = "cookie is missing or expired" in cause.lower() or "cookie文件已失效" in cause
+    cause_is_net = bool(_TMALL_NET_RE.search(cause))
+    cause_is_cookie = bool(_TMALL_LOGIN_RE.search(cause))
     pause = False
-    if has_upload_failed and cause and not cause_is_net and not cause_is_cookie:
+    pause_kind = ""
+    if cause_is_net:
+        reason = "无法连接光合页面，请先在这台电脑的浏览器打开光合创作者中心，检查网络。"
+        pause = True
+        pause_kind = "network"
+    elif has_upload_failed and cause and not cause_is_cookie:
         if "在本店商品库中搜索不到" in cause:
             reason = f"{MAP_FIX_HINT} {cause[:240]}"
         else:
             reason = cause[:240]
-    elif re.search(net_re, text, re.I):
-        reason = "无法连接光合页面，请先在这台电脑的浏览器打开光合创作者中心，检查网络。"
-        pause = True
-    elif "cookie is missing or expired" in text.lower() or "cookie文件已失效" in text:
+    elif cause_is_cookie and "cookie 校验时出错" not in text:
         reason = f"光合账号「{account}」的登录校验未通过。确认网络正常后，请在新电脑为同一账号扫码登录。"
         pause = True
+        pause_kind = "login"
+    elif _TMALL_NET_RE.search(text):
+        reason = "无法连接光合页面，请先在这台电脑的浏览器打开光合创作者中心，检查网络。"
+        pause = True
+        pause_kind = "network"
+    elif _TMALL_LOGIN_RE.search(text):
+        reason = f"光合账号「{account}」的登录校验未通过。确认网络正常后，请在新电脑为同一账号扫码登录。"
+        pause = True
+        pause_kind = "login"
     elif "在本店商品库中搜索不到" in cause:
         reason = f"{MAP_FIX_HINT} {cause[:240]}"
     else:
         reason = cause[:240] or f"mpau 退出码 {result['exit']}，未获得明确原因"
+    short_reason = _short_pause_reason(reason) if pause else ""
     if result.get("screenshot"):
         reason += f"｜截图：{result['screenshot']}"
-    return f"{reason}｜日志：{result.get('log') or '无'}", pause
+    return f"{reason}｜日志：{result.get('log') or '无'}", pause, pause_kind, short_reason
+
+
+def _tmall_failure(result, account):
+    """日志里的普通商品 ID 和 /tmp 路径都不是失败原因。"""
+    note, pause, _pause_kind, _short_reason = _tmall_failure_detail(result, account)
+    return note, pause
 
 
 def _execute_douyin_doudian(row: dict, plan: dict, *, dry_run: bool, commit: bool) -> dict:
@@ -478,7 +584,14 @@ def write_platform(row: dict, platform: str, status: str, *, work_id: str = "", 
         cells[pf["workid"]] = work_id
     if link and pf.get("link"):
         cells[pf["link"]] = link
-    if work_id or note.startswith(_VERIFY_HINT):
+    # 防重保护态（已有作品 ID / 提交起点 / 待核对）：无论钉钉网络写回最终成功还是失败，
+    # 立即先同步本地内存 row，保证同一进程内再调 plan_for(ignore_status=True) 必命中防重拦截。
+    is_guard_state = bool(
+        work_id
+        or note.startswith(_VERIFY_HINT)
+        or (status == "发布中" and note.startswith(_SUBMIT_MARK))
+    )
+    if is_guard_state:
         row.setdefault("cells", {}).update(cells)
     try:
         result = dws.write_cells(row["recordId"], cells, allow_write=True)
@@ -512,6 +625,9 @@ def write_platform(row: dict, platform: str, status: str, *, work_id: str = "", 
         else:
             context = note or status
         raise PlatformWriteError(f"{context}｜钉钉写回未确认：{exc}", status, work_id, platform) from exc
+    else:
+        if not is_guard_state:
+            row.setdefault("cells", {}).update(cells)
 
 
 def execute_platform(row: dict, platform: str, *, mode: str, commit: bool,
@@ -522,6 +638,15 @@ def execute_platform(row: dict, platform: str, *, mode: str, commit: bool,
     commit=True 表示把结果写回主表（用户可以关掉，只看界面结果）。
     ignore_status=True 时不看主表里的「待发布」状态 —— 由 GUI 的勾选来授权。
     """
+    with _publishing_scope():
+        return _execute_platform_impl(
+            row, platform, mode=mode, commit=commit,
+            confirm_public=confirm_public, ignore_status=ignore_status,
+        )
+
+
+def _execute_platform_impl(row: dict, platform: str, *, mode: str, commit: bool,
+                           confirm_public: bool, ignore_status: bool = False) -> dict:
     rid = row["recordId"]
     pf = PLATFORMS[platform]
 
@@ -574,6 +699,7 @@ def execute_platform(row: dict, platform: str, *, mode: str, commit: bool,
                 print(f"[{rid}][{pf['label']}] 发布前拦截：{reason}")
                 return {**plan, "ok": False, "error": reason,
                         "display_status": "失败", "pause_account": False,
+                        "pause_kind": "", "pause_reason": "",
                         "precheck_blocked": True}
 
     started = datetime.now(TZ8)
@@ -600,6 +726,7 @@ def execute_platform(row: dict, platform: str, *, mode: str, commit: bool,
             traceback.print_exc()
             return {**plan, "error": f"{type(exc).__name__}: {exc}"}
 
+    commit_started = False
     try:
         decl_flag = ai_flag(row, platform)
         decl_text = declaration_for(platform, decl_flag)
@@ -620,84 +747,128 @@ def execute_platform(row: dict, platform: str, *, mode: str, commit: bool,
         )
         print(f"[{rid}][{pf['label']}] AI标注={decl_flag} → 声明：{plan['声明']}")
         print(f"[{rid}][{pf['label']}] 执行：{' '.join(args[-8:])}")
+        if platform == "tmall" and not dry_run:
+            # 真实发布即将进入上传器阶段：先同步内存防重标记，再置位 commit_started
+            _sync_row_cells(row, platform, "发布中", note=marker)
+            commit_started = True
         # 手动发布模式要等真人点，最长 70 分钟，timeout 必须比 mpau 内部等待长
         result = run_publish(args, log_dir=LOG_DIR, platform=platform,
                              timeout=4500 if manual else 1800)
+    except PlatformWriteError:
+        raise
     except PlatformError as exc:
+        if commit_started:
+            err_note = pending_note(marker, f"上传器异常中断（{type(exc).__name__}: {exc}）"[:360])
+            _sync_row_cells(row, platform, "需人工处理", note=err_note)
+            if commit:
+                write_platform(row, platform, "需人工处理", note=err_note)
+            print(f"[{rid}][{pf['label']}] 提交阶段校验异常（保留防重标记转待核对）：{exc}")
+            return {**plan, "ok": False, "error": err_note, "display_status": "待核对"}
         if commit:
             write_platform(row, platform, "失败", note=f"发布前校验：{exc}")
         print(f"[{rid}][{pf['label']}] 发布前校验失败：{exc}")
         return {**plan, "error": str(exc)}
     except Exception as exc:  # noqa: BLE001
+        if commit_started:
+            err_note = pending_note(marker, f"上传器执行或收尾异常（{type(exc).__name__}: {exc}）"[:360])
+            _sync_row_cells(row, platform, "需人工处理", note=err_note)
+            if commit:
+                write_platform(row, platform, "需人工处理", note=err_note)
+            print(f"[{rid}][{pf['label']}] 提交阶段异常（保留防重标记转待核对）：{exc}")
+            traceback.print_exc()
+            return {**plan, "ok": False, "error": err_note, "display_status": "待核对"}
         if commit:
             write_platform(row, platform, "失败", note=f"{type(exc).__name__}: {exc}"[:500])
         print(f"[{rid}][{pf['label']}] 执行异常：{exc}")
         traceback.print_exc()
         return {**plan, "error": f"{type(exc).__name__}: {exc}"}
 
-    if not result["ok"]:
-        reason = (f"失败，现场截图 {result['screenshot']}" if result.get("screenshot")
-                  else f"mpau 退出码 {result['exit']}，日志 {result['log']}")
-        note = ("[dry-run] " if dry_run else "") + reason
-        pending = pause = False
+    try:
+        if not result["ok"]:
+            reason = (f"失败，现场截图 {result['screenshot']}" if result.get("screenshot")
+                      else f"mpau 退出码 {result['exit']}，日志 {result['log']}")
+            note = ("[dry-run] " if dry_run else "") + reason
+            pending = pause = False
+            pause_kind = ""
+            pause_reason = ""
+            if platform == "tmall":
+                note, pause, pause_kind, pause_reason = _tmall_failure_detail(result, account_for(row, platform))
+                pending = not dry_run and result.get("submit_attempted", False)
+                if pending:
+                    note = pending_note(marker, "上传器已尝试提交；" + note)
+            if commit:
+                write_platform(row, platform, "需人工处理" if pending else "失败", note=note)
+            print(f"[{rid}][{pf['label']}] 命令失败：{note}")
+            return {**plan, "result": result, "ok": False, "error": note, "log": result.get("log"),
+                    "display_status": "待核对" if pending else "失败", "pause_account": pause,
+                    "pause_kind": pause_kind, "pause_reason": pause_reason}
+
+        if dry_run and not manual:
+            if commit:
+                write_platform(row, platform, "需人工处理",
+                               note="dry-run 成功：已上传并填表，未提交。要真发请重新执行")
+            print(f"[{rid}][{pf['label']}] dry-run 成功（未提交）")
+            return {**plan, "result": result, "ok": True, "dry_run": True, "log": result.get("log")}
+
+        # mpau 的"成功"只是走到了某个页面，必须去各自后台反查
         if platform == "tmall":
-            note, pause = _tmall_failure(result, account_for(row, platform))
-            pending = not dry_run and result.get("submit_attempted", False)
-            if pending:
-                note = pending_note(marker, "上传器已尝试提交；" + note)
-        if commit:
-            write_platform(row, platform, "需人工处理" if pending else "失败", note=note)
-        print(f"[{rid}][{pf['label']}] 命令失败：{note}")
-        return {**plan, "result": result, "ok": False, "error": note, "log": result.get("log"),
-                "display_status": "待核对" if pending else "失败", "pause_account": pause}
+            try:
+                hit = lookup_by_title(plan["标题"], account=account_for(row, platform), since=started,
+                                      scheduled=dws._cmp_key(dws.row_value(row, "定时发布")),
+                                      shot=LOG_DIR / f"verify_{platform}_{rid}.png")
+            except Exception as exc:
+                hit = {"found": False, "reason": f"作品管理页核对异常：{str(exc).splitlines()[0] if str(exc) else type(exc).__name__}"}
+            if hit.get("found"):
+                w = hit["hit"]
+                when = getattr(w, "published_at", "") or ""
+                wid = w.work_id
+                note = confirmed_tmall(row, w, commit)
+                print(f"[{rid}][光合] 反查命中：作品id={wid} 时间={when}")
+                return {**plan, "result": result, "verify": hit, "ok": True, "work_id": wid,
+                        "display_status": "审核未通过" if note else "成功",
+                        "error": f"作品id={wid}；{note}" if note else ""}
 
-    if dry_run and not manual:
-        if commit:
-            write_platform(row, platform, "需人工处理",
-                           note="dry-run 成功：已上传并填表，未提交。要真发请重新执行")
-        print(f"[{rid}][{pf['label']}] dry-run 成功（未提交）")
-        return {**plan, "result": result, "ok": True, "dry_run": True, "log": result.get("log")}
+            note = pending_note(marker, hit.get("reason"))
+            if commit:
+                write_platform(row, platform, "需人工处理", note=note)
+            print(f"[{rid}][光合] 反查不命中：{hit.get('reason')}")
+            hit_pause = bool(hit.get("pause_account", False))
+            hit_reason = str(hit.get("reason") or "")
+            hit_kind = _classify_pause_kind(hit_reason) if hit_pause else ""
+            if hit_pause and not hit_kind:
+                hit_kind = "network"
+            return {**plan, "result": result, "verify": hit, "ok": False, "error": note,
+                    "log": result.get("log"), "display_status": "待核对",
+                    "pause_account": hit_pause,
+                    "pause_kind": hit_kind,
+                    "pause_reason": _short_pause_reason(hit_reason) if hit_pause else ""}
 
-    # mpau 的"成功"只是走到了某个页面，必须去各自后台反查
-    if platform == "tmall":
-        try:
-            hit = lookup_by_title(plan["标题"], account=account_for(row, platform), since=started,
-                                  scheduled=dws._cmp_key(dws.row_value(row, "定时发布")),
-                                  shot=LOG_DIR / f"verify_{platform}_{rid}.png")
-        except Exception as exc:
-            hit = {"found": False, "reason": f"作品管理页核对异常：{str(exc).splitlines()[0] if str(exc) else type(exc).__name__}"}
+        hit = platform_lookup(platform, plan["标题"], account_for(row, platform))
         if hit.get("found"):
-            w = hit["hit"]
-            when = getattr(w, "published_at", "") or ""
-            wid = w.work_id
-            note = confirmed_tmall(row, w, commit)
-            print(f"[{rid}][光合] 反查命中：作品id={wid} 时间={when}")
-            return {**plan, "result": result, "verify": hit, "ok": True, "work_id": wid,
-                    "display_status": "审核未通过" if note else "成功",
-                    "error": f"作品id={wid}；{note}" if note else ""}
+            if commit:
+                write_platform(row, platform, "成功", work_id=hit.get("work_id", ""), note="")
+            print(f"[{rid}][{pf['label']}] 反查命中：作品id={hit.get('work_id')} 时间={hit.get('when')}")
+            return {**plan, "result": result, "verify": hit, "ok": True,
+                    "work_id": hit.get("work_id", "")}
 
-        note = pending_note(marker, hit.get("reason"))
+        note = f"已提交发布但后台反查不命中：{hit.get('reason')}"
         if commit:
             write_platform(row, platform, "需人工处理", note=note)
-        print(f"[{rid}][光合] 反查不命中：{hit.get('reason')}")
+        print(f"[{rid}][{pf['label']}] 反查不命中：{hit.get('reason')}（状态置「需人工处理」）")
         return {**plan, "result": result, "verify": hit, "ok": False, "error": note,
-                "log": result.get("log"), "display_status": "待核对",
-                "pause_account": hit.get("pause_account", False)}
-
-    hit = platform_lookup(platform, plan["标题"], account_for(row, platform))
-    if hit.get("found"):
-        if commit:
-            write_platform(row, platform, "成功", work_id=hit.get("work_id", ""), note="")
-        print(f"[{rid}][{pf['label']}] 反查命中：作品id={hit.get('work_id')} 时间={hit.get('when')}")
-        return {**plan, "result": result, "verify": hit, "ok": True,
-                "work_id": hit.get("work_id", "")}
-
-    note = f"已提交发布但后台反查不命中：{hit.get('reason')}"
-    if commit:
-        write_platform(row, platform, "需人工处理", note=note)
-    print(f"[{rid}][{pf['label']}] 反查不命中：{hit.get('reason')}（状态置「需人工处理」）")
-    return {**plan, "result": result, "verify": hit, "ok": False, "error": note,
-            "log": result.get("log")}
+                "log": result.get("log")}
+    except PlatformWriteError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        if commit_started:
+            err_note = pending_note(marker, f"提交后结果处理异常（{type(exc).__name__}: {exc}）"[:360])
+            _sync_row_cells(row, platform, "需人工处理", note=err_note)
+            if commit:
+                write_platform(row, platform, "需人工处理", note=err_note)
+            print(f"[{rid}][{pf['label']}] 提交后结果处理异常（保留防重标记转待核对）：{exc}")
+            traceback.print_exc()
+            return {**plan, "ok": False, "error": err_note, "display_status": "待核对"}
+        raise
 
 
 def execute_row(row: dict, *, mode: str, commit: bool, confirm_public: bool,
@@ -705,30 +876,48 @@ def execute_row(row: dict, *, mode: str, commit: bool, confirm_public: bool,
     """按平台顺序执行该行里选中的平台，彼此互不阻断。"""
     rid = row["recordId"]
     outs = {}
-    for key in PLATFORM_ORDER:
-        from ..lifecycle import stopping
-        if stopping():
-            break
-        if platforms is not None and key not in platforms:
-            continue
-        try:
-            outs[key] = execute_platform(row, key, mode=mode, commit=commit,
-                                         confirm_public=confirm_public,
-                                         ignore_status=ignore_status)
-        except PlatformWriteError as exc:
-            print(f"[{rid}][{PLATFORMS[key]['label']}] {exc}")
-            outs[key] = {"ok": bool(exc.work_id), "work_id": exc.work_id, "error": str(exc),
-                         "pause_account": isinstance(exc.__cause__, (DwsNetworkError, subprocess.TimeoutExpired)),
-                         "display_status": "已发布·待补录" if exc.work_id else "回写未确认"}
-        except Exception as exc:  # noqa: BLE001
-            print(f"[{rid}][{PLATFORMS[key]['label']}] 执行异常：{exc}")
-            traceback.print_exc()
+    with _publishing_scope():
+        for key in PLATFORM_ORDER:
+            from ..lifecycle import stopping
+            if stopping():
+                break
+            if platforms is not None and key not in platforms:
+                continue
             try:
-                if commit:
-                    write_platform(row, key, "失败", note=f"执行器异常 {type(exc).__name__}: {exc}")
-            except Exception as exc2:  # noqa: BLE001
-                print(f"  写失败状态也没成功：{exc2}")
-            outs[key] = {"error": str(exc)}
+                outs[key] = execute_platform(row, key, mode=mode, commit=commit,
+                                             confirm_public=confirm_public,
+                                             ignore_status=ignore_status)
+            except PlatformWriteError as exc:
+                print(f"[{rid}][{PLATFORMS[key]['label']}] {exc}")
+                is_net_pause = isinstance(exc.__cause__, (DwsNetworkError, subprocess.TimeoutExpired))
+                outs[key] = {"ok": bool(exc.work_id), "work_id": exc.work_id, "error": str(exc),
+                             "pause_account": is_net_pause,
+                             "pause_kind": "network" if is_net_pause else "",
+                             "pause_reason": _short_pause_reason(str(exc)) if is_net_pause else "",
+                             "display_status": "已发布·待补录" if exc.work_id else "回写未确认"}
+            except Exception as exc:  # noqa: BLE001
+                print(f"[{rid}][{PLATFORMS[key]['label']}] 执行异常：{exc}")
+                traceback.print_exc()
+                existing_wid = _cell(row, PLATFORMS[key]["workid"])
+                if existing_wid:
+                    outs[key] = {"ok": True, "work_id": existing_wid, "error": str(exc)}
+                elif _has_pending_marker(row, key):
+                    existing_marker = _extract_marker(row, key)
+                    guard_note = pending_note(existing_marker, f"执行器异常（{type(exc).__name__}: {exc}）"[:360])
+                    _sync_row_cells(row, key, "需人工处理", note=guard_note)
+                    try:
+                        if commit:
+                            write_platform(row, key, "需人工处理", note=guard_note)
+                    except Exception as exc2:  # noqa: BLE001
+                        print(f"  写待核对状态也没成功：{exc2}")
+                    outs[key] = {"ok": False, "error": guard_note, "display_status": "待核对"}
+                else:
+                    try:
+                        if commit:
+                            write_platform(row, key, "失败", note=f"执行器异常 {type(exc).__name__}: {exc}")
+                    except Exception as exc2:  # noqa: BLE001
+                        print(f"  写失败状态也没成功：{exc2}")
+                    outs[key] = {"error": str(exc)}
     if not outs:
         print(f"[{rid}] 没勾选任何平台，跳过")
     return outs
